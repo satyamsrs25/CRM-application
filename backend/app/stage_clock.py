@@ -53,23 +53,20 @@ Elapsed time is real time between two instants, from one reference time per requ
 worked out as instants and turned into stored server time, so a day across a DST change is still 24 hours. A stored time
 in the repeated autumn hour is read as the first one (as server_instant does).
 """
-import json
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import and_, case, func, null, or_, select, true, union_all
 from sqlalchemy.orm import Session, aliased
 
 from app.constants import LEAD_OPEN_STAGES
-from app.models import AppSetting, Lead, LeadTransfer, Opportunity, StageHistory, User
+from app.models import Lead, LeadTransfer, Opportunity, StageHistory, User
 
 # Lead Status: (needs attention at, stalled at), in days of elapsed time. Below the first: on track.
 STAGE_DAYS = {"New": (2, 5), "Nurturing": (7, 14), "Revisit": (14, 30), "Demo": (5, 10)}
 # Opportunity stages, the same way (agreed separately). Won and Lost aren't rated: they keep a neutral time.
-# These are the defaults: the Admin can change them per open stage (opportunity_limits, the app_settings row below).
+# Both sets of limits are fixed. (For a while the Admin could change them; app_settings rows "lead_stage_days" and
+# "opportunity_stage_days" saved then are kept as they are but no longer read.)
 OPPORTUNITY_STAGE_DAYS = {"Opportunity": (2, 5), "Discovery": (7, 14), "Proposal": (14, 30)}
-OPPORTUNITY_LIMITS_SETTING = "opportunity_stage_days"  # app_settings: {"Proposal": [10, 20]}; no row = the defaults
-LEAD_LIMITS_SETTING = "lead_stage_days"  # the Admin's Lead Status limits, separate from the opportunities' ones
-MAX_LIMIT_DAYS = 365
 CATEGORIES = ("on_track", "attention", "stalled")
 NEUTRAL_ORDER = ("not_started", "not_recorded", "closed")  # after every timed lead, in this order, either way round
 SALESPERSON = "Salesperson"
@@ -94,13 +91,12 @@ def to_stored(instant: datetime, zone=None) -> datetime:
 class Clock:
     """The reference time of one response: every cut-off and every lead's elapsed time come from it."""
 
-    def __init__(self, at: datetime | None = None, zone=None, limits: dict | None = None):
+    def __init__(self, at: datetime | None = None, zone=None):
         self.at = (at or reference_time()).astimezone(timezone.utc)
         self.zone = zone
-        # per open status: (needs attention if it started on or before, stalled if on or before), as stored.
-        # limits: the effective Lead Status limits (lead_clock); the defaults when not given
+        # per open status: (needs attention if it started on or before, stalled if on or before), as stored
         self.cutoffs = {stage: tuple(to_stored(self.at - timedelta(days=days), zone) for days in limits)
-                        for stage, limits in (limits or STAGE_DAYS).items()}
+                        for stage, limits in STAGE_DAYS.items()}
 
     def seconds(self, since: datetime) -> int:
         """Whole seconds from since (stored server time) to the reference time (never below 0)."""
@@ -273,7 +269,6 @@ def opportunity_clocks(db: Session, clock: Clock, opportunity_ids: list[int]) ->
     query for all of them; the list is filtered and paged in the browser from this."""
     if not opportunity_ids:
         return {}
-    limits = opportunity_limits(db)  # the same effective limits for the list, the page, the board and the filters
     h = StageHistory
     status_change = and_(h.from_stage.is_not(None), h.from_stage != h.to_stage)
     history = (select(h.opportunity_id.label("opportunity_id"),
@@ -294,52 +289,13 @@ def opportunity_clocks(db: Session, clock: Clock, opportunity_ids: list[int]) ->
             out[opp_id] = {"state": "not_recorded", "since": None, "seconds": None, "category": None}
         else:
             seconds = clock.seconds(since)
-            out[opp_id] = {"state": "timed", "since": since, "seconds": seconds,
-                           "category": rate(stage, seconds, limits)}
+            out[opp_id] = {"state": "timed", "since": since, "seconds": seconds, "category": rate(stage, seconds)}
     return out
 
 
-def valid_limit(pair) -> bool:
-    """[attention, stalled] whole days: 0 <= attention < stalled <= MAX_LIMIT_DAYS."""
-    return (isinstance(pair, (list, tuple)) and len(pair) == 2
-            and all(isinstance(d, int) and not isinstance(d, bool) for d in pair)
-            and 0 <= pair[0] < pair[1] <= MAX_LIMIT_DAYS)
-
-
-def custom_limits(db: Session, setting: str = OPPORTUNITY_LIMITS_SETTING,
-                  defaults: dict = OPPORTUNITY_STAGE_DAYS) -> dict[str, tuple[int, int]]:
-    """The Admin's own limits of one kind (stages left out, or a stored value that isn't valid any more, aren't
-    included)."""
-    row = db.get(AppSetting, setting)
-    try:
-        saved = json.loads(row.value) if row and row.value else {}
-    except ValueError:
-        saved = {}
-    if not isinstance(saved, dict):
-        return {}
-    return {stage: (pair[0], pair[1]) for stage, pair in saved.items()
-            if stage in defaults and valid_limit(pair)}
-
-
-def lead_limits(db: Session) -> dict[str, tuple[int, int]]:
-    """The effective (attention, stalled) days of each open Lead Status: the Admin's setting, else the default."""
-    return {**STAGE_DAYS, **custom_limits(db, LEAD_LIMITS_SETTING, STAGE_DAYS)}
-
-
-def lead_clock(db: Session, at: datetime | None = None) -> Clock:
-    """The Leads' clock for one response, with the effective limits (the list, its filter, sort and counts, the
-    board and a lead's page all use this)."""
-    return Clock(at, limits=lead_limits(db))
-
-
-def opportunity_limits(db: Session) -> dict[str, tuple[int, int]]:
-    """The effective (attention, stalled) days of each open opportunity stage: the Admin's setting, else the default."""
-    return {**OPPORTUNITY_STAGE_DAYS, **custom_limits(db)}
-
-
-def rate(stage: str, seconds: int, limits: dict | None = None) -> str | None:
-    """An open opportunity's rating for its elapsed time in the stage (None for Won and Lost)."""
-    limits = (limits or OPPORTUNITY_STAGE_DAYS).get(stage)
+def rate(stage: str, seconds: int) -> str | None:
+    """An open opportunity's rating for its elapsed time in the stage (None for Won and Lost), on the fixed limits."""
+    limits = OPPORTUNITY_STAGE_DAYS.get(stage)
     if limits is None:
         return None
     attention, stalled = (days * 86400 for days in limits)

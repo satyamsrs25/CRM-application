@@ -5,10 +5,10 @@
 - Overdue:  once a day, the owner of each open task that is past its due date gets an email and a bell reminder.
 - Demos:    "Conduct demo" and "Prepare for demo" are reminded before the demo only. Once the demo time has passed the
             task shows as overdue in Tasks, but no more bell reminders or emails are sent (DEMO_TASKS).
-- No activity: once a day, a summary of open leads and opportunities untouched for 3+ days (app/idle_reminders.py)
-            to their owners, the owners' Managers and the Admin.
 - Deleted Leads: a deleted lead's copy is deleted for good after 90 days (app/routers/deleted_leads.py).
 Reminders stay on the bell until the task is done (see GET /api/notifications).
+No reminder or email is sent because a lead or opportunity has stayed at its stage without updates: the
+"No Activity (3+ Days)" list views show those records (app/idle_reminders.py) and send nothing.
 """
 import asyncio
 import logging
@@ -19,7 +19,6 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.constants import AUTO_TASKS, DEMO_PREP_TASK
-from app.idle_reminders import send_idle_reminders
 from app.models import Notification, Task
 from app.routers.deleted_leads import purge_expired
 from app.services import notify, now, record_link, start_of_today
@@ -60,12 +59,11 @@ def run_checks(db: Session) -> dict:
                f"{task.title} was due {task.due_date:%d %b %Y} ({days} day{'s' if days != 1 else ''} ago).",
                task_id=task.id, link=record_link(lead_id=task.lead_id, opportunity_id=task.opportunity_id), kind="reminder")
         count += 1
-    idle = send_idle_reminders(db)
     expired = purge_expired(db)
     db.commit()
     if expired:
         log.info("Deleted Leads older than 90 days removed for good: %s", expired)
-    return {"reminders": len(reminders), "overdue": count, "no_activity": idle}
+    return {"reminders": len(reminders), "overdue": count}
 
 
 async def loop(session_factory) -> None:

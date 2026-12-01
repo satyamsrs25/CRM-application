@@ -4,12 +4,13 @@ with several people and the Unassigned Pool, the Stalled count, and saved Leads 
 Opportunities views).
 
 Users: 1 Priya (Manager), 2 Ravi (Salesperson), 3 Asha (Admin). The reference time is fixed (REF). All data is made up."""
+import json
 from datetime import timedelta
 
 import pytest
 
 from app import mailer, stage_clock
-from app.models import Notification, User
+from app.models import AppSetting, Notification, User
 from conftest import login_as
 from test_stage_clock import REF, ago, clock, own_lead, page, set_times
 from test_unassigned_pool import ASHA, PRIYA, RAVI, db, pool_rows, pooled_ids, team, upload  # noqa: F401
@@ -69,49 +70,29 @@ def test_deleting_leads_one_or_several_sends_no_email_but_keeps_the_bell_log_and
     assert any(to == ("priya@crm.test",) for to, _ in mails)
 
 
-# ---------- 4. the Lead Status limits ----------
+# ---------- 4. the Lead Status limits: fixed (the Stage Limits setting is gone) ----------
 
-def limits_put(client, user_id, limits, kind="leads"):
-    return login_as(client, user_id).put(f"/api/{kind}/stage-limits", json={"limits": limits})
-
-
-def test_the_admins_lead_limits_rate_the_list_filter_count_and_page_alike_and_stay_apart_from_opportunities(client):
+def test_saved_lead_limits_no_longer_change_the_list_filter_count_or_page_and_the_endpoints_are_gone(client):
+    with db() as s:  # as the removed Stage Limits dialog saved it: kept, no longer read
+        s.merge(AppSetting(key="lead_stage_days", value=json.dumps({"New": [1, 3]}), updated_by_id=ASHA))
+        s.commit()
     lead = own_lead(client, RAVI, "Nadia")
-    set_times(lead, created=ago(days=3))  # New for 3 days: needs attention by default (2 / 5)
+    set_times(lead, created=ago(days=3))  # New for 3 days: needs attention on the fixed 2 / 5 (stalled on the saved 1 / 3)
     assert clock(client, lead)["category"] == "attention"
-    res = limits_put(client, ASHA, {"New": [1, 3]})
-    assert res.status_code == 200, res.text
-    assert res.json()["limits"] == {"New": [1, 3], "Nurturing": [7, 14], "Revisit": [14, 30], "Demo": [5, 10]}
-    assert clock(client, lead)["category"] == "stalled"  # exactly 3 days: stalled
-    detail = login_as(client, ASHA).get(f"/api/leads/{lead}").json()["in_stage"]
-    assert detail == clock(client, lead)  # the lead's page agrees
-    assert [x["id"] for x in page(client, in_stage="stalled")["items"]] == [lead]
-    assert page(client, with_stalled="true")["stalled"] == 1
-    # the opportunities' limits are separate
-    assert login_as(client, ASHA).get("/api/opportunities/stage-limits").json()["custom"] == []
-    assert login_as(client, RAVI).get("/api/leads/stage-limits").json()["custom"] == ["New"]
-    log = login_as(client, ASHA).get("/api/activity-log").json()
-    assert any(r["action"] == "Lead In stage limits changed" and r["target"] == "Leads" for r in log)
-    assert limits_put(client, ASHA, {"New": None}).json()["custom"] == []
-    assert clock(client, lead)["category"] == "attention"
+    assert login_as(client, ASHA).get(f"/api/leads/{lead}").json()["in_stage"] == clock(client, lead)  # the page agrees
+    assert page(client, in_stage="stalled")["items"] == [] and page(client, with_stalled="true")["stalled"] == 0
+    assert [x["id"] for x in page(client, in_stage="attention")["items"]] == [lead]
+    for method in ("get", "put"):
+        res = login_as(client, ASHA).request(method.upper(), "/api/leads/stage-limits", json={"limits": {}})
+        assert res.status_code in (404, 405, 422), (method, res.status_code)
+    with db() as s:
+        assert s.get(AppSetting, "lead_stage_days").value == json.dumps({"New": [1, 3]})
 
 
-@pytest.mark.parametrize("limits, status", [
-    ({"New": [-1, 5]}, 400), ({"New": [5, 5]}, 400), ({"Demo": [6, 5]}, 400), ({"New": [1, 366]}, 400),
-    ({"Converted": [1, 2]}, 400), ({"Proposal": [1, 2]}, 400), ({"New": [1.5, 3]}, 422), ({"New": ["1", "3"]}, 422),
-])
-def test_lead_limits_are_whole_days_attention_below_stalled_for_rated_statuses(client, limits, status):
-    assert limits_put(client, ASHA, limits).status_code == status
-    for user in (PRIYA, RAVI):
-        assert limits_put(client, user, {"New": [1, 2]}).status_code == 403
-    assert login_as(client, ASHA).get("/api/leads/stage-limits").json()["custom"] == []
-
-
-def test_pooled_waiting_time_is_never_stalled_whatever_the_limits(client, team):
+def test_pooled_waiting_time_is_never_stalled(client, team):
     upload(login_as(client, ASHA), pool_rows(1))
     [pooled] = pooled_ids(client)
     set_times(pooled, created=ago(days=40))
-    limits_put(client, ASHA, {"New": [0, 1]})
     c = clock(client, pooled)
     assert (c["state"], c["category"]) == ("unassigned", None)
     assert page(client, with_stalled="true", owner="unassigned")["stalled"] == 0

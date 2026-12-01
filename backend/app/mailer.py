@@ -102,6 +102,17 @@ def company_name() -> str:
     return os.getenv("COMPANY_NAME", "").strip() or "SalesTrack"
 
 
+def envelope(to: list[str], cc: list[str] | None = None) -> list[str]:
+    """Who the mail server delivers an SMTP email to: every To and Cc address, once each (letter case ignored). Given to
+    the server explicitly, so a Cc address is delivered to, not only shown in the Cc header."""
+    out, seen = [], set()
+    for address in [*to, *(cc or [])]:
+        if address and address.lower() not in seen:
+            seen.add(address.lower())
+            out.append(address)
+    return out
+
+
 def send(to: list[str], subject: str, body: str, *, cc: list[str] | None = None, sender_name: str = SYSTEM_NAME,
          reply_to: str | None = None, attachments: list[tuple[str, str, bytes]] = (), html: str | None = None) -> str | None:
     """Sends one email (html: a formatted version shown by mail apps; body stays the plain-text version).
@@ -135,7 +146,7 @@ def send(to: list[str], subject: str, body: str, *, cc: list[str] | None = None,
                 smtp.starttls()
             if cfg["user"]:
                 smtp.login(cfg["user"], cfg["password"])
-            smtp.send_message(msg)
+            smtp.send_message(msg, to_addrs=envelope(to, cc))  # To and Cc: in the headers and the envelope
         return None
     except (OSError, smtplib.SMTPException) as exc:
         log.warning("Email not sent (%s): %s", subject, exc)

@@ -236,7 +236,8 @@ def test_a_campaign_copies_each_email_to_its_cc(client, outbox):
 
 
 def test_cc_is_in_the_email_header(monkeypatch):
-    """send_one puts the Cc in the message (Outlook shows the Cc line from the header)."""
+    """send_one puts the Cc in the message (Outlook shows the Cc line from the header) and in the envelope (the server
+    delivers to it)."""
     sent = {}
 
     class FakeSMTP:
@@ -255,8 +256,8 @@ def test_cc_is_in_the_email_header(monkeypatch):
         def login(self, *a):
             pass
 
-        def send_message(self, msg):
-            sent["msg"] = msg
+        def send_message(self, msg, to_addrs=None):
+            sent["msg"], sent["to"] = msg, to_addrs
 
     monkeypatch.setenv("SMTP_HOST", "smtp.synthetic.example")
     monkeypatch.setenv("SMTP_PORT", "587")
@@ -265,3 +266,4 @@ def test_cc_is_in_the_email_header(monkeypatch):
     result = campaigns.send_one("mia@bluebird.example", "Hello", "Hi Mia", sender_name="Asha Rao",
                                 reply_to="asha@crm.test", unsubscribe="https://crm.example/u", cc=["boss@bluebird.example"])
     assert result.outcome == "sent" and sent["msg"]["Cc"] == "boss@bluebird.example"
+    assert sent["to"] == ["mia@bluebird.example", "boss@bluebird.example"]

@@ -381,7 +381,7 @@ def test_a_real_email_is_built_and_handed_to_the_mail_server(monkeypatch):
         def login(self, *a):
             pass
 
-        def send_message(self, msg):
+        def send_message(self, msg, to_addrs=None):  # to_addrs: the envelope (the recipient and any Cc)
             handed.append(msg.as_bytes())
 
     monkeypatch.setattr(campaigns.smtplib, "SMTP", FakeSMTP)

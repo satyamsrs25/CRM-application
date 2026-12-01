@@ -42,7 +42,7 @@ const EXCLUDED_HELP = {
   "Hidden by the Owner filter": "Clear the Owner filter to see this column.",
 };
 
-export default function LeadsKanban({ columns, board, user, setModal, size, pages = {}, busy = {}, onPage, tasks = [], limits, openTask, openEmail, onRequest }) {
+export default function LeadsKanban({ columns, board, user, setModal, size, pages = {}, busy = {}, onPage, tasks = [], openTask, openEmail, onRequest }) {
   const [over, setOver] = useState(null);
   const { openId, close, cardProps, infoProps } = useCardDetails();
   // what a card's details offer: the app's own forms, nothing done until they are submitted. A pooled lead has no
@@ -172,7 +172,7 @@ export default function LeadsKanban({ columns, board, user, setModal, size, page
                     </div>
                     <CardAge lead={lead} />
                     {openId === lead.id && (
-                      <LeadCardDetails id={`card-details-${lead.id}`} lead={lead} tasks={tasks} limits={limits} actions={actionsFor(lead)} />
+                      <LeadCardDetails id={`card-details-${lead.id}`} lead={lead} tasks={tasks} actions={actionsFor(lead)} />
                     )}
                   </article>
                 );

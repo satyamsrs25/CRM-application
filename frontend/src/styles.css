@@ -8901,42 +8901,9 @@ button.engagement-tile:disabled {
   border-top: 1px solid var(--border);
 }
 
-/* the Admin's In stage limits */
-.limits-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 13px;
-}
-.limits-table th,
-.limits-table td {
-  padding: 6px 4px;
-  border-bottom: 1px solid var(--border);
-  text-align: left;
-  white-space: nowrap;
-}
-.limits-table th small {
-  display: block;
-  color: var(--text-weak);
-  font-weight: 400;
-}
-.limits-table input {
-  width: 64px;
-  height: 30px;
-  padding: 0 6px;
-  border: 1px solid var(--border-strong);
-  border-radius: 4px;
-}
-.limits-table tr.has-problem input {
-  border-color: var(--error);
-}
-
 @media (max-width: 720px) {
   .opp-row-end {
     margin-left: 0;
-  }
-  .limits-table th,
-  .limits-table td {
-    white-space: normal;
   }
 }
 

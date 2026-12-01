@@ -1,17 +1,19 @@
 // Opportunities and Leads (List and Kanban): the filter rows above both (Opportunities: Owner, Currency, Overdue /
 // Stuck, Closing This Month; Leads: Owner with Unassigned, Stalled; both: Clear All and the saved-view controls), the
-// dialogs for saved views and the Admin's In stage limits, and a board card's details. The filter values are the list's
+// dialogs for saved views, and a board card's details. The filter values are the list's
 // own (useFilters in ListView.jsx), so the column arrows, the summary line, List and Kanban all show the same choices.
+// The In stage limits a card's details show are fixed (listHelpers.js LEAD_STAGE_DAYS / OPPORTUNITY_STAGE_DAYS).
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { api } from "./api";
 import { useDismiss } from "./Header";
 import { maskPhone, shortDate } from "./format";
 import { isPooledLead } from "./domain";
 import {
+  LEAD_STAGE_DAYS,
   matchChoices,
   nextOpenTask,
   opportunityClockSummary,
   stageClockSummary,
+  OPPORTUNITY_STAGE_DAYS,
   opportunityPoc,
   previewPlacement,
   stageLimitText,
@@ -299,113 +301,11 @@ export function SavedViewDialog({ mode, view, onClose, onSubmit }) {
   );
 }
 
-// The Admin's In stage limits for the open stages (whole days; Needs attention below Stalled). The list, an opportunity's
-// page, the board and the filters all use what is saved; Won and Lost have none.
-export function StageLimitsDialog({ limits, onClose, onSaved, onSubmit = api.setOpportunityStageLimits, note }) {
-  const stages = Object.keys(limits.defaults);
-  const [values, setValues] = useState(() => Object.fromEntries(stages.map((s) => [s, limits.limits[s].map(String)])));
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  useEscape(busy, onClose);
-  const problem = (s) => {
-    const [a, b] = values[s];
-    if (!/^\d+$/.test(a) || !/^\d+$/.test(b)) return "Enter whole days (0 or more).";
-    if (Number(a) >= Number(b)) return "Needs attention must be less than Stalled.";
-    if (Number(b) > limits.max_days) return `Stalled can be at most ${limits.max_days} days.`;
-    return "";
-  };
-  const change = (stage, i, v) => setValues((old) => ({ ...old, [stage]: old[stage].map((x, j) => (j === i ? v.trim() : x)) }));
-  const submit = async (e) => {
-    e.preventDefault();
-    const bad = stages.find((s) => problem(s));
-    if (bad) return setError(`${bad}: ${problem(bad)}`);
-    setBusy(true);
-    setError("");
-    try {
-      onSaved(await onSubmit(Object.fromEntries(stages.map((s) => [s, values[s].map(Number)]))));
-    } catch (err) {
-      setError(err.message);
-      setBusy(false);
-    }
-  };
-  return (
-    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && !busy && onClose()}>
-      <section className="modal small-modal" role="dialog" aria-modal="true" aria-labelledby="stage-limits-title">
-        <button className="modal-close" aria-label="Close dialog" onClick={onClose} disabled={busy}>
-          <Icon name="close" size={18} />
-        </button>
-        <header className="modal-header">
-          <h2 id="stage-limits-title">In Stage Limits</h2>
-        </header>
-        <form onSubmit={submit} noValidate>
-          <div className="modal-body">
-            <p className="field-hint">
-              {note ||
-                "Days in an open stage before an opportunity needs attention and when it is stalled. Every list, page, board and filter uses these; Won and Lost are never rated."}
-            </p>
-            <table className="limits-table">
-              <thead>
-                <tr>
-                  <th scope="col">Stage</th>
-                  <th scope="col">Needs attention at</th>
-                  <th scope="col">Stalled at</th>
-                </tr>
-              </thead>
-              <tbody>
-                {stages.map((s) => (
-                  <tr key={s} className={problem(s) ? "has-problem" : ""}>
-                    <th scope="row">
-                      {s}
-                      <small>Default {limits.defaults[s][0]} / {limits.defaults[s][1]}</small>
-                    </th>
-                    {[0, 1].map((i) => (
-                      <td key={i}>
-                        <input
-                          type="number"
-                          inputMode="numeric"
-                          min={0}
-                          max={limits.max_days}
-                          step={1}
-                          value={values[s][i]}
-                          onChange={(e) => change(s, i, e.target.value)}
-                          aria-label={`${s}: ${i ? "stalled" : "needs attention"} at, in days`}
-                          aria-invalid={!!problem(s) || undefined}
-                        />{" "}
-                        days
-                      </td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-            {error && (
-              <p className="form-error" role="alert">
-                {error}
-              </p>
-            )}
-          </div>
-          <div className="modal-footer">
-            <button type="button" className="link" disabled={busy} onClick={() => setValues(Object.fromEntries(stages.map((s) => [s, limits.defaults[s].map(String)])))}>
-              Use the defaults
-            </button>
-            <button type="button" className="sf-button" onClick={onClose} disabled={busy}>
-              Cancel
-            </button>
-            <button type="submit" className="sf-button brand" disabled={busy} aria-busy={busy}>
-              {busy ? "Saving…" : "Save"}
-            </button>
-          </div>
-        </form>
-      </section>
-    </div>
-  );
-}
-
 // A board card's details (hover, keyboard focus or a tap on its details button): the stage time with its rating and
 // limits, the next open task this user can see, the Client POC (masked phone) and Call / Log a call / Email. Built from
 // what the page already has (the opportunity, its contact and the tasks this user can see): nothing is asked for per
 // card. Drawn beside the card (or under / above it on a narrow screen), always inside the window.
-export function CardDetails({ id, record: r, contacts, tasks, limits, actions }) {
+export function CardDetails({ id, record: r, contacts, tasks, actions }) {
   const box = useRef(null);
   const [pos, setPos] = useState(null);
   useLayoutEffect(() => {
@@ -425,7 +325,7 @@ export function CardDetails({ id, record: r, contacts, tasks, limits, actions })
     setPos((old) => (old && old.left === next.left && old.top === next.top ? old : next));
   }, [r.id]);
   const s = opportunityClockSummary(r.in_stage, r.stage);
-  const limit = stageLimitText(limits?.limits, r.stage);
+  const limit = stageLimitText(OPPORTUNITY_STAGE_DAYS, r.stage);
   const task = nextOpenTask(tasks, r.id);
   const poc = opportunityPoc(r, contacts);
   return (
@@ -608,14 +508,14 @@ function usePlacement(box, key) {
 // pooled lead's waiting time is neutral), the earliest open task this user can see, and Call / Log a call / Email. A
 // pooled lead whose contact details this user may not see shows none of them (the server never sent them) and offers
 // Request Assignment where the user may ask for it; follow-ups start once it is assigned.
-export function LeadCardDetails({ id, lead, tasks, limits, actions }) {
+export function LeadCardDetails({ id, lead, tasks, actions }) {
   const box = useRef(null);
   const style = usePlacement(box, lead.id);
   const pooled = isPooledLead(lead);
   const hidden = !!lead.contact_hidden;
   const s = stageClockSummary(lead.in_stage, lead.stage, pooled);
   const rated = lead.in_stage?.state === "timed" && !!lead.in_stage.category;
-  const limit = rated ? stageLimitText(limits?.limits, lead.stage) : null;
+  const limit = rated ? stageLimitText(LEAD_STAGE_DAYS, lead.stage) : null;
   const task = pooled ? null : nextOpenTask(tasks, lead.id, "leads");
   return (
     <div ref={box} id={id} className="card-details" role="dialog" aria-label={`Details: ${lead.name}`} title="" style={style}>

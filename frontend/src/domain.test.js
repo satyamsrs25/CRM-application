@@ -3521,8 +3521,9 @@ test("Opportunities: one filter row above List and Kanban, Clear All keeps the v
   assert.match(source("./Filters.jsx"), /export \{ applyFilters \};/);
   const api = source("./api.js");
   assert.match(api, /savedViews: \(collection\) => apiRequest\(`\/saved-views\?collection=\$\{encodeURIComponent\(collection\)\}`\)/);
-  assert.match(api, /setOpportunityStageLimits: \(limits\) => apiRequest\("\/opportunities\/stage-limits", \{ method: "PUT", body: \{ limits \} \}\)/);
-  assert.match(list, /\{savable && user\.role === "Admin" && limits && \(/); // only the Admin changes the limits (each list its own)
+  // the In stage limits are fixed: no Stage Limits button, dialog or API call
+  assert.doesNotMatch(api, /stage-limits|StageLimits/);
+  assert.doesNotMatch(list, /Stage Limits|StageLimitsDialog|limitsOpen|setLimits/);
 });
 
 // ---------- vikram-dashboard-leads-fixes: Average deal, saved-view management, the Leads workflow ----------
@@ -3608,5 +3609,44 @@ test("Leads board: stalled borders and counts, and card details that keep pooled
   // opening details only shows them: the hook sends nothing
   const hook = tools.slice(tools.indexOf("export function useCardDetails"), tools.indexOf("function usePlacement"));
   assert.doesNotMatch(hook, /api\.|apiRequest|fetch\(/);
-  assert.match(source("./ListView.jsx"), /onSubmit=\{leads \? api\.setLeadStageLimits : api\.setOpportunityStageLimits\}/);
+  assert.match(details, /const limit = rated \? stageLimitText\(LEAD_STAGE_DAYS, lead\.stage\) : null;/); // the fixed limits
+});
+
+// ---------- vikram-stage-cleanup-outlook-cc: fixed In stage limits; Cc in Open in Outlook ----------
+
+test("In stage limits are fixed: the card details show the agreed days, and no Stage Limits control is left", async () => {
+  const { LEAD_STAGE_DAYS, OPPORTUNITY_STAGE_DAYS, stageLimitText } = await import("./listHelpers.js");
+  assert.deepEqual(LEAD_STAGE_DAYS, { New: [2, 5], Nurturing: [7, 14], Revisit: [14, 30], Demo: [5, 10] });
+  assert.deepEqual(OPPORTUNITY_STAGE_DAYS, { Opportunity: [2, 5], Discovery: [7, 14], Proposal: [14, 30] });
+  assert.equal(stageLimitText(OPPORTUNITY_STAGE_DAYS, "Proposal"), "Needs attention from 14 days, stalled from 30");
+  assert.equal(stageLimitText(LEAD_STAGE_DAYS, "Demo"), "Needs attention from 5 days, stalled from 10");
+  assert.equal(stageLimitText(OPPORTUNITY_STAGE_DAYS, "Won"), null); // Won and Lost: neutral, no limits
+  const tools = source("./OpportunityTools.jsx");
+  assert.match(tools, /const limit = stageLimitText\(OPPORTUNITY_STAGE_DAYS, r\.stage\);/);
+  for (const file of ["./ListView.jsx", "./OpportunityTools.jsx", "./LeadsTable.jsx", "./LeadsKanban.jsx", "./api.js"])
+    assert.doesNotMatch(source(file), /StageLimitsDialog|stage-limits|StageLimits\(|limits-table|limits=\{limits\}/, file);
+  assert.doesNotMatch(source("./styles.css"), /\.limits-table/);
+  // the ageing itself stays: badges, stalled borders and counts
+  assert.match(source("./LeadsKanban.jsx"), /className=\{`kanban-card\$\{isStalled\(lead\) \? " stalled" : ""\}`\}/);
+  assert.match(source("./ListView.jsx"), /className=\{`kanban-card\$\{isStalled\(r\) \? " stalled" : ""\}`\}/);
+});
+
+test("Open in Outlook keeps the Cc typed in the composer: several addresses, checked, in the mailto link only", () => {
+  const email = source("./Email.jsx");
+  assert.match(email, /cc: formRef\.current\?\.elements\.cc\?\.value \|\| "",/); // the Cc field goes into the draft
+  assert.match(email, /addressProblem\(draft\.to, "To", true\) \|\| addressProblem\(draft\.cc, "Cc"\)/);
+  assert.equal(addressProblem("ok@acme.example, not-an-address", "Cc"), "Check the Cc address: not-an-address");
+  const draft = { to: "Ana@Acme.example", cc: "o'brien@acme.example;  Mei.Lin+deals@acme.example ,ops@acme.example", subject: "Hi", body: "Hello" };
+  const url = outlookComposeUrl(draft);
+  const link = new URL(url);
+  // the supported Outlook on the web compose page, nothing else: no sign-in data, tokens or other parameters
+  assert.equal(`${link.origin}${link.pathname}`, OUTLOOK_COMPOSE_URL);
+  assert.deepEqual([...link.searchParams.keys()], ["mailtouri"]);
+  assert.doesNotMatch(url, /token|password|secret|access_token/i);
+  // every Cc address, in order, as typed (commas or semicolons), and To kept apart from Cc
+  assert.deepEqual(splitAddresses(readComposeUrl(url).cc), ["o'brien@acme.example", "Mei.Lin+deals@acme.example", "ops@acme.example"]);
+  assert.equal(readComposeUrl(url).to, "Ana@Acme.example");
+  assert.match(link.searchParams.get("mailtouri"), /^mailto:Ana@Acme\.example\?cc=o'brien@acme\.example,Mei\.Lin%2Bdeals@acme\.example,ops@acme\.example&subject=Hi&body=Hello$/);
+  // the copy-and-open fallback for a long message keeps the Cc too
+  assert.match(draftForCopy(draft), /^To: Ana@Acme\.example\nCc: o'brien@acme\.example, Mei\.Lin\+deals@acme\.example, ops@acme\.example\n/);
 });
