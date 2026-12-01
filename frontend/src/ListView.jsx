@@ -32,7 +32,7 @@ import { amount, compactMoneyMix, CURRENCIES, dateTime, DEFAULT_CURRENCY, maskPh
 import { ActionMenu, DateCell, Icon, ObjectIcon, Pagination, PhoneReveal, StageBadge, usePaged } from "./ui";
 import { bulkResultMessage, OpportunityBulkDialog } from "./OpportunityBulk";
 import { api } from "./api";
-import { CardDetails, LeadFilterRow, OpportunityFilterRow, SavedViewDialog, StageLimitsDialog } from "./OpportunityTools";
+import { CardDetails, LeadFilterRow, OpportunityFilterRow, SavedViewDialog } from "./OpportunityTools";
 
 const OPEN_LEAD = LEAD_OPEN_STAGES;
 const OPEN_OPP = OPPORTUNITY_OPEN_STAGES;
@@ -300,7 +300,7 @@ const HOVER_CLOSE = 250;
 // a red border: an open opportunity the server rates Stalled (Won and Lost never are)
 const isStalled = (r) => OPEN_OPP.includes(r.stage) && r.in_stage?.state === "timed" && r.in_stage.category === "stalled";
 
-function Kanban({ records, setModal, contacts = [], tasks = [], limits, openTask, openEmail }) {
+function Kanban({ records, setModal, contacts = [], tasks = [], openTask, openEmail }) {
   const [over, setOver] = useState(null);
   const [drawn, setDrawn] = useState({}); // stage -> how many cards are drawn
   const [details, setDetails] = useState(null); // the card whose details are open: { id, by: "hover" | "focus" | "tap" }
@@ -448,7 +448,7 @@ function Kanban({ records, setModal, contacts = [], tasks = [], limits, openTask
                     <b className="kanban-amount">{amount(r.value, r.currency) || "—"}</b>
                   </div>
                   {details?.id === r.id && (
-                    <CardDetails id={`card-details-${r.id}`} record={r} contacts={contacts} tasks={tasks} limits={limits} actions={actionsFor(r)} />
+                    <CardDetails id={`card-details-${r.id}`} record={r} contacts={contacts} tasks={tasks} actions={actionsFor(r)} />
                   )}
                 </article>
               ))}
@@ -473,15 +473,13 @@ export default function ListView({ collection, data, user, openNew, setModal, qu
   const ticks = collection === "opportunities";
   const opps = collection === "opportunities";
   const dataList = collection === "leads" || collection === "opportunities";
-  // Opportunities and Leads: this user's own saved views of this list (beside the standard ones), the one chosen, its
-  // dialogs, and this list's In stage limits (the card details show them; the Admin changes them)
+  // Opportunities and Leads: this user's own saved views of this list (beside the standard ones), the one chosen and
+  // its dialogs. (The In stage limits are fixed: listHelpers.js LEAD_STAGE_DAYS / OPPORTUNITY_STAGE_DAYS.)
   const savable = opps || collection === "leads";
   const [savedViews, setSavedViews] = useState([]);
   const [viewsLoaded, setViewsLoaded] = useState(false);
   const [savedId, setSavedId] = useState(null);
   const [viewDialog, setViewDialog] = useState(null); // "save" | "rename" | "delete"
-  const [limits, setLimits] = useState(null);
-  const [limitsOpen, setLimitsOpen] = useState(false);
   useEffect(() => {
     if (!savable) return;
     api
@@ -489,7 +487,6 @@ export default function ListView({ collection, data, user, openNew, setModal, qu
       .then(setSavedViews)
       .catch(() => setSavedViews([]))
       .finally(() => setViewsLoaded(true));
-    (opps ? api.opportunityStageLimits() : api.leadStageLimits()).then(setLimits).catch(() => setLimits(null));
   }, [collection]); // eslint-disable-line react-hooks/exhaustive-deps
   const savedView = savedViews.find((v) => v.id === savedId) || null;
   // Leads: the table keeps its own search and sort (LeadsTable.jsx); it tells them here (leadState), and a saved view
@@ -835,11 +832,6 @@ export default function ListView({ collection, data, user, openNew, setModal, qu
                 History
               </button>
             )}
-            {savable && user.role === "Admin" && limits && (
-              <button className="sf-button" onClick={() => setLimitsOpen(true)} title={`When open ${leads ? "leads" : "opportunities"} need attention or are stalled`}>
-                Stage Limits
-              </button>
-            )}
             {collection === "accounts" && canCreateOpportunity(user) && (
               <button className="sf-button" onClick={() => openNew("newOpportunity")}>
                 New Opportunity
@@ -957,7 +949,6 @@ export default function ListView({ collection, data, user, openNew, setModal, qu
           preset={leadPreset}
           onState={setLeadState}
           tasks={data.tasks || []}
-          limits={limits}
           openTask={openTask}
           openEmail={openEmail}
         />
@@ -967,7 +958,6 @@ export default function ListView({ collection, data, user, openNew, setModal, qu
           setModal={setModal}
           contacts={data.contacts || []}
           tasks={data.tasks || []}
-          limits={limits}
           openTask={openTask}
           openEmail={openEmail}
         />
@@ -1087,24 +1077,6 @@ export default function ListView({ collection, data, user, openNew, setModal, qu
         />
       )}
       {viewDialog && <SavedViewDialog mode={viewDialog} view={savedView} onClose={() => setViewDialog(null)} onSubmit={submitView} />}
-      {limitsOpen && limits && (
-        <StageLimitsDialog
-          limits={limits}
-          onSubmit={leads ? api.setLeadStageLimits : api.setOpportunityStageLimits}
-          note={
-            leads
-              ? "Days at an open Lead Status before a lead needs attention and when it is stalled. The list, its filters and counts, the board and each lead's page use these. A pooled lead's waiting time is never rated, and closed leads aren't timed."
-              : undefined
-          }
-          onClose={() => setLimitsOpen(false)}
-          onSaved={(saved) => {
-            setLimits(saved);
-            setLimitsOpen(false);
-            notify?.("In stage limits saved. The ratings use them now.");
-            reload?.().catch(() => {});
-          }}
-        />
-      )}
       {files === "download" && <DownloadLeads object={collection} notify={notify} onClose={() => setFiles(null)} />}
       {files === "history" && <TransferHistory object={collection} onClose={() => setFiles(null)} />}
     </div>

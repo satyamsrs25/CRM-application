@@ -5,12 +5,13 @@ keep counting from when they were reached, and history that doesn't explain the 
 are rated (stage_clock.OPPORTUNITY_STAGE_DAYS); Won, Lost and Not recorded aren't.
 
 Users: 1 Priya (Manager), 2 Ravi (Salesperson), 3 Asha (Admin). The reference time is fixed (REF). All data is made up."""
+import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from app import stage_clock
-from app.models import Opportunity, StageHistory
+from app.models import AppSetting, Opportunity, StageHistory
 from app.stage_clock import OPPORTUNITY_STAGE_DAYS, to_stored
 from conftest import finish_stage_tasks, login_as
 from test_new_stages import NOTE, TASK, opportunity
@@ -180,44 +181,24 @@ def test_won_lost_and_not_recorded_stay_unrated_and_the_rating_filters_nothing_e
     assert clock(client, stalled)["category"] == "stalled"
 
 
-# ---------- the Admin's limits (app_settings; defaults when unset) ----------
+# ---------- fixed limits: the Stage Limits setting is gone ----------
 
-def limits_put(client, user_id, limits):
-    return login_as(client, user_id).put("/api/opportunities/stage-limits", json={"limits": limits})
+def saved_override(key, value):
+    """A limits row as the removed Stage Limits dialog saved it (kept in the database, no longer read)."""
+    with db() as s:
+        s.merge(AppSetting(key=key, value=json.dumps(value), updated_by_id=ASHA))
+        s.commit()
 
 
-def test_the_admins_limits_rate_the_list_and_the_page_and_null_restores_the_default(client):
+def test_saved_limits_no_longer_change_the_rating_and_the_settings_endpoints_are_gone(client):
+    saved_override("opportunity_stage_days", {"Proposal": [10, 12], "Opportunity": [0, 1]})
     opp = at_stage(client, "Proposal", timedelta(days=12))
-    assert clock(client, opp)["category"] == "on_track"  # the default: needs attention at 14 days
-    res = limits_put(client, ASHA, {"Proposal": [10, 12]})
-    assert res.status_code == 200, res.text
-    body = res.json()
-    assert (body["limits"], body["custom"]) == ({"Opportunity": [2, 5], "Discovery": [7, 14], "Proposal": [10, 12]},
-                                                ["Proposal"])
-    assert body["defaults"]["Proposal"] == [14, 30] and body["updated_by"] == "Asha Rao"
-    assert clock(client, opp)["category"] == "stalled"  # exactly 12 days: stalled; the list and the page agree
-    assert clock(client, at_stage(client, "Proposal", timedelta(days=12) - timedelta(seconds=1)))["category"] == "attention"
-    for user in (PRIYA, RAVI):  # everyone reads the same effective limits
-        assert login_as(client, user).get("/api/opportunities/stage-limits").json()["limits"]["Proposal"] == [10, 12]
-    # the same values as the defaults are not kept as custom; null puts a stage back to its default
-    assert limits_put(client, ASHA, {"Proposal": None, "Discovery": [7, 14]}).json()["custom"] == []
-    assert clock(client, opp)["category"] == "on_track"
-
-
-@pytest.mark.parametrize("limits, status", [
-    ({"Proposal": [-1, 5]}, 400), ({"Proposal": [5, 5]}, 400), ({"Proposal": [6, 5]}, 400),
-    ({"Proposal": [1, 366]}, 400), ({"Proposal": [1]}, 400), ({"Won": [1, 2]}, 400), ({"Lost": None}, 400),
-    ({"Proposal": [1.5, 3]}, 422), ({"Proposal": ["1", "3"]}, 422), ({"Proposal": [True, 3]}, 422),
-])
-def test_limits_are_whole_days_attention_below_stalled_for_open_stages_only(client, limits, status):
-    assert limits_put(client, ASHA, limits).status_code == status
-    assert login_as(client, ASHA).get("/api/opportunities/stage-limits").json()["custom"] == []  # nothing saved
-
-
-def test_only_the_admin_changes_the_limits_and_zero_days_is_allowed(client):
-    for user in (PRIYA, RAVI):
-        res = limits_put(client, user, {"Opportunity": [1, 2]})
-        assert res.status_code == 403 and "Only the Admin" in res.json()["detail"]
-    assert limits_put(client, ASHA, {"Opportunity": [0, 1]}).json()["limits"]["Opportunity"] == [0, 1]
-    opp = at_stage(client, "Opportunity", timedelta(seconds=1))
-    assert clock(client, opp)["category"] == "attention"  # needs attention from 0 days: at once
+    assert clock(client, opp)["category"] == "on_track"  # the fixed 14 / 30, not the saved 10 / 12
+    assert clock(client, at_stage(client, "Opportunity", timedelta(hours=12)))["category"] == "on_track"
+    assert clock(client, at_stage(client, "Proposal", timedelta(days=30)))["category"] == "stalled"
+    for user in (ASHA, PRIYA, RAVI):
+        for method in ("get", "put"):
+            res = login_as(client, user).request(method.upper(), "/api/opportunities/stage-limits", json={"limits": {}})
+            assert res.status_code in (404, 405, 422), (user, method, res.status_code)  # no such setting any more
+    with db() as s:  # the stored row is left as it was (nothing deleted just to remove the feature)
+        assert json.loads(s.get(AppSetting, "opportunity_stage_days").value)["Proposal"] == [10, 12]

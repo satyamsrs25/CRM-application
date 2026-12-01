@@ -506,7 +506,12 @@ export function boardColumns(rows, stages, openStages = OPPORTUNITY_OPEN_STAGES)
   });
 }
 
-// "Needs attention from 14 days, stalled from 30" (an open stage's effective limits); null for Won and Lost
+// The In stage limits, fixed: [needs attention at, stalled at] in days, the same as the server's
+// (backend/app/stage_clock.py STAGE_DAYS and OPPORTUNITY_STAGE_DAYS). A card's details show them.
+export const LEAD_STAGE_DAYS = { New: [2, 5], Nurturing: [7, 14], Revisit: [14, 30], Demo: [5, 10] };
+export const OPPORTUNITY_STAGE_DAYS = { Opportunity: [2, 5], Discovery: [7, 14], Proposal: [14, 30] };
+
+// "Needs attention from 14 days, stalled from 30" (an open stage's limits); null for Won, Lost and closed statuses
 export function stageLimitText(limits, stage) {
   const pair = limits?.[stage];
   if (!pair) return null;

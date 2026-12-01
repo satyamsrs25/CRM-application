@@ -217,7 +217,7 @@ def test_reminder_and_overdue_checks(client, outbox):
     db.commit()
     outbox.clear()
 
-    assert scheduler.run_checks(db) == {"reminders": 1, "overdue": 1, "no_activity": 0}
+    assert scheduler.run_checks(db) == {"reminders": 1, "overdue": 1}
     # both are reminders on the bell (they stay until the task is done)
     bell = client.get("/api/notifications").json()
     assert sorted(n["title"] for n in bell) == ["Task overdue", "Task reminder"] and {n["kind"] for n in bell} == {"reminder"}
@@ -225,7 +225,7 @@ def test_reminder_and_overdue_checks(client, outbox):
     assert {"Task reminder", "Task overdue"} <= set(titles)
     assert {m["subject"] for m in outbox} == {"[SalesTrack] Task Reminder", "[SalesTrack] Task Overdue"}
     # second run on the same day: nothing new
-    assert scheduler.run_checks(db) == {"reminders": 0, "overdue": 0, "no_activity": 0}
+    assert scheduler.run_checks(db) == {"reminders": 0, "overdue": 0}
     # a new reminder time sends a new reminder
     client.put(f"/api/tasks/{task['id']}", json={"reminder_at": datetime.now().replace(microsecond=0).isoformat()})
     assert scheduler.run_checks(db)["reminders"] == 1

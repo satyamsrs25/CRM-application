@@ -24,7 +24,6 @@ from app.routers.attachments import (MAX_REQUEST_BYTES, checked_type, clean_file
                                      locked_opportunity, read_upload)
 from app.serializers import account_out, contact_out, history_out, opportunity_detail, opportunity_out, task_out
 from app.stage_clock import Clock, opportunity_clocks
-from app.stage_limits import StageLimitsIn, limits_out, save_limits
 from app.services import (
     add_stage_task,
     confirm_skipped,
@@ -176,22 +175,6 @@ def create_opportunity(data: schemas.OpportunityCreate, db: Session = Depends(ge
     return {"opportunity": opportunity_out(opp), "account": account_out(account), "contact": contact_out(contact),
             "new_task": task_out(task) if task else None,
             "reused": {"account": reused_account, "contact": reused_contact}}
-
-
-# ---------- In stage limits (the Admin's setting; defaults in app/stage_clock.py) ----------
-
-@router.get("/stage-limits")
-def get_stage_limits(db: Session = Depends(get_db)):
-    """When an open opportunity needs attention and when it is stalled (days in its stage): the same limits the list,
-    its page, the board and the filters use. Everyone reads them; Won and Lost have none."""
-    return limits_out(db, "opportunity")
-
-
-@router.put("/stage-limits")
-def set_stage_limits(data: StageLimitsIn, db: Session = Depends(get_db)):
-    """The Admin changes the limits of the open stages (whole days, 0 <= needs attention < stalled). A stage sent as
-    null, or left out, goes back to its default. Nothing is saved on the opportunities: the ratings follow at once."""
-    return save_limits(db, "opportunity", data)
 
 
 @router.get("/{opportunity_id}", response_model=schemas.OpportunityDetail)

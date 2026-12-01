@@ -490,9 +490,7 @@ export const api = {
   // open and click tracking: the Admin's setting (everyone reads it for New Campaign; only the Admin changes it)
   trackingSettings: () => apiRequest("/campaigns/tracking"),
   setTracking: (enabled) => apiRequest("/campaigns/tracking", { method: "PUT", body: { enabled } }),
-  // Opportunities: the In stage limits (everyone reads them; the Admin changes them) and each user's own saved views
-  opportunityStageLimits: () => apiRequest("/opportunities/stage-limits"),
-  setOpportunityStageLimits: (limits) => apiRequest("/opportunities/stage-limits", { method: "PUT", body: { limits } }),
+  // each user's own saved views (Opportunities and Leads)
   savedViews: (collection) => apiRequest(`/saved-views?collection=${encodeURIComponent(collection)}`),
   createSavedView: (view) => apiRequest("/saved-views", { method: "POST", body: view }),
   // collection: the list the change comes from (the server refuses another list's view)
@@ -500,8 +498,6 @@ export const api = {
   updateSavedView: (id, view) => apiRequest(`/saved-views/${id}`, { method: "PATCH", body: view }),
   deleteSavedView: (id, collection) =>
     apiRequest(`/saved-views/${id}${collection ? `?collection=${encodeURIComponent(collection)}` : ""}`, { method: "DELETE" }),
-  leadStageLimits: () => apiRequest("/leads/stage-limits"),
-  setLeadStageLimits: (limits) => apiRequest("/leads/stage-limits", { method: "PUT", body: { limits } }),
   setLeadEmailStatus: (id, status, reason) =>
     apiRequest(`/leads/${id}/email-status`, { method: "POST", body: { status, reason: reason || null } }),
   bulkTransferOpportunities: (opportunity_ids, to_user_id, note) =>

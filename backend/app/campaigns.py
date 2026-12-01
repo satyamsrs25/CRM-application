@@ -346,7 +346,9 @@ def send_one(to: str, subject: str, body: str, *, sender_name: str, reply_to: st
              html: str | None = None, cc: list[str] | None = None) -> Result:
     """Sends one campaign email and says what happened (used for every recipient; tests replace it).
     html: the version with the Subscribe / Unsubscribe button; body (plain text) is the fallback.
-    cc: the campaign's Cc addresses, copied on this email (in the Cc header, so Outlook shows them)."""
+    cc: the campaign's Cc addresses, copied on this email: in the Cc header (so Outlook shows them) and in the SMTP
+    envelope (so the server delivers to them); with Graph, the message's ccRecipients. Every recipient's email carries
+    the same Cc, so each Cc address gets one copy per recipient (that is what a campaign's Cc means here)."""
     if mailer.provider() == "graph":
         return _send_graph(to, subject, body, sender_name=sender_name, reply_to=reply_to, html=html, cc=cc)
     cfg = mailer.settings()
@@ -375,7 +377,7 @@ def send_one(to: str, subject: str, body: str, *, sender_name: str, reply_to: st
                 smtp.starttls()
             if cfg["user"]:
                 smtp.login(cfg["user"], cfg["password"])
-            smtp.send_message(msg)
+            smtp.send_message(msg, to_addrs=mailer.envelope([to], cc))  # the recipient and the Cc addresses
         return Result("sent")
     except (OSError, smtplib.SMTPException) as exc:
         return classify_smtp(exc)

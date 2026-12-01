@@ -245,7 +245,6 @@ export default function LeadsTable({
   preset = null, // a saved view or Clear All sets the search (and the sort): { search, sort?, nonce }
   onState, // tells the page the search and sort in use (Save as View, Update View, unsaved changes)
   tasks = [], // the tasks this user can see (the board cards' next task; nothing is asked for per card)
-  limits = null, // the Lead Status limits in use (the board cards' details)
   openTask,
   openEmail,
 }) {
@@ -679,7 +678,6 @@ export default function LeadsTable({
             busy={busyCols}
             onPage={goToColumnPage}
             tasks={tasks}
-            limits={limits}
             openTask={openTask}
             openEmail={openEmail}
             onRequest={canRequestPool(user) ? (lead) => setPoolRequest({ ids: [lead.id], others: 0 }) : null}

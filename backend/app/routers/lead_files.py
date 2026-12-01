@@ -25,8 +25,7 @@ from app.models import Account, ActivityLog, Contact, Lead, LeadTransfer, StageH
 from app.security import acting_user, can_view, require, sees_pool_contacts, team_ids, visible
 from app.regions import country_name, region_from_text, supported
 from app.serializers import lead_out
-from app.stage_clock import CATEGORIES, clock_rows, lead_clock, order_by_clock, stage_clocks
-from app.stage_limits import StageLimitsIn, limits_out, save_limits
+from app.stage_clock import CATEGORIES, Clock, clock_rows, order_by_clock, stage_clocks
 from app.text_rules import has_letter, text_problem
 from app.services import (activity_condition, email_matches_website, is_personal_email, log_activity, notify,
                           notify_data_owners, now, website_host)
@@ -540,9 +539,8 @@ def leads_page(
         raise HTTPException(status_code=400, detail="Unknown sort column")
     if in_stage and in_stage not in CATEGORIES:
         raise HTTPException(status_code=400, detail="Unknown In stage filter")
-    # one reference time and the effective limits for this response: the filter, the sort, the counts and every
-    # lead's In stage
-    clock = lead_clock(db)
+    # one reference time for this response (the fixed limits): the filter, the sort, the counts and every lead's In stage
+    clock = Clock()
     # pooled leads in this list hide their contact details (and aren't searched or sorted on them) for this user
     limited = not sees_pool_contacts(me)
     query = list_query(me, view, owner)
@@ -614,22 +612,6 @@ def leads_page(
                  for lead_id, value in stage_clocks(db, clock, [lead.id for lead in rows]).items()}
     return {"total": total, "offset": offset, "limit": limit, **({"stalled": stalled} if with_stalled else {}),
             "items": [lead_out(l).model_copy(update={"in_stage": in_stages.get(l.id)}) for l in rows]}
-
-
-# ---------- In stage limits for Lead Statuses (the Admin's own setting, separate from the opportunities') ----------
-
-@router.get("/stage-limits")
-def get_lead_stage_limits(db: Session = Depends(get_db)):
-    """When an open lead needs attention and when it is stalled (days at its Lead Status): the limits the list, its
-    filter and counts, the board and a lead's page use. Everyone reads them. Pooled leads' waiting time is never rated;
-    closed leads have none."""
-    return limits_out(db, "lead")
-
-
-@router.put("/stage-limits")
-def set_lead_stage_limits(data: StageLimitsIn, db: Session = Depends(get_db)):
-    """The Admin changes the Lead Status limits (whole days, 0 <= needs attention < stalled; null: the default)."""
-    return save_limits(db, "lead", data)
 
 
 def order_column(sort: str, direction: str, limited: bool):
