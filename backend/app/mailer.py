@@ -287,9 +287,9 @@ def tidy_text(text: str) -> str:
 _DETAIL = re.compile(r"^([A-Z][A-Za-z /]{0,28}): (.+)$")  # "Company: Acme" -> a row of the details table
 
 
-def notification_html(first_name: str, message: str, link_url: str | None, why: str) -> str:
+def notification_html(first_name: str, message: str, link_url: str | None, why: str, *, button: str = BUTTON_LABEL) -> str:
     """The HTML version of a notification email: each line of the message on its own line, "Label: value" lines as a
-    details table, "- " lines as a list, and a View URL button (BUTTON_LABEL)."""
+    details table, "- " lines as a list, and a button (BUTTON_LABEL "View URL", or e.g. "Set your password")."""
     esc = html_text.escape
     parts, rows, items = [], [], []
 
@@ -324,11 +324,11 @@ def notification_html(first_name: str, message: str, link_url: str | None, why: 
             flush()
             parts.append(f'<p style="margin:0 0 10px">{esc(line)}</p>')
     flush()
-    button = (f'<p style="margin:18px 0"><a href="{esc(link_url)}" style="background:#0176d3;color:#ffffff;'
-              f'padding:9px 18px;border-radius:6px;text-decoration:none;font-weight:600">{BUTTON_LABEL}</a></p>'
+    button_html = (f'<p style="margin:18px 0"><a href="{esc(link_url)}" style="background:#0176d3;color:#ffffff;'
+              f'padding:9px 18px;border-radius:6px;text-decoration:none;font-weight:600">{esc(button)}</a></p>'
               if link_url else "")
     return ('<div style="font-family:Segoe UI,Arial,sans-serif;font-size:14px;line-height:1.5;color:#181818">'
-            f'<p style="margin:0 0 12px">Hi {esc(first_name)},</p>{"".join(parts)}{button}'
+            f'<p style="margin:0 0 12px">Hi {esc(first_name)},</p>{"".join(parts)}{button_html}'
             f'<p style="margin:18px 0 0;color:#747474;font-size:12px">{esc(why)}</p></div>')
 
 

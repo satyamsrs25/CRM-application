@@ -58,8 +58,8 @@ export default function EmailDraftAssistant({ target, settings, user, subject, m
 }
 
 // New Campaign: the campaign draft (POST /api/campaigns/draft), which keeps the placeholders ({first_name}, {company},
-// {sender_name}) filled in for each recipient when it is sent. Campaign drafting uses OpenAI only: with another
-// drafting mode Generate / Polish stay disabled, a try says AI drafting is unavailable (campaignDraftAvailability),
+// {sender_name}) filled in for each recipient when it is sent. Campaign drafting uses OpenAI or the local Ollama model:
+// in sample mode Generate / Polish stay disabled, a try says AI drafting is unavailable (campaignDraftAvailability),
 // nothing is requested, and the campaign is written by hand.
 export function CampaignDraftAssistant({ settings, subject, message, sending, onApply, onBusyChange = () => {} }) {
   const availability = campaignDraftAvailability(settings);
@@ -72,7 +72,7 @@ export function CampaignDraftAssistant({ settings, subject, message, sending, on
     contextKey: "campaign",
     context: () => "campaign", // a campaign draft doesn't depend on the recipients (placeholders are filled when sent)
     contextChangedMessage: "",
-    timeoutMs: 50000,
+    timeoutMs: settings?.draft_mode === "ollama" ? 130000 : 50000, // a local model can take up to two minutes
     maxInstructions: 2000, // the server's CampaignDraftRequest.instructions
     request: ({ action, refining, instructions, subject: currentSubject, message: currentBody, freshStart }, signal) =>
       api.draftCampaign(

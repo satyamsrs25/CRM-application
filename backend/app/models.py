@@ -34,6 +34,11 @@ class User(Base):
     reports_to: Mapped["User | None"] = relationship(remote_side=[id])
 
     @property
+    def password_set(self) -> bool:
+        """False until a new user sets their password from the emailed link (app/password_links.py)."""
+        return not (self.password_hash or "").startswith("!unset:")
+
+    @property
     def reports_to_name(self) -> str | None:
         return self.reports_to.full_name if self.reports_to else None
 
@@ -594,6 +599,21 @@ class AssistantFile(Base):
     size_bytes: Mapped[int]
     text: Mapped[str | None] = mapped_column(Text)              # the readable text (documents)
     data: Mapped[bytes | None] = mapped_column(LargeBinary, deferred=True)  # images only
+    created_at: Mapped[datetime | None] = mapped_column(server_default=func.now())
+
+
+class PasswordToken(Base):
+    """A "set your password" (new user) or "reset your password" (Forgot password) link (app/password_links.py).
+    Only the SHA-256 of the link's random token is kept; each link works once and expires."""
+
+    __tablename__ = "password_tokens"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    purpose: Mapped[str] = mapped_column(String(10))  # "setup" or "reset"
+    expires_at: Mapped[datetime]
+    used_at: Mapped[datetime | None]
     created_at: Mapped[datetime | None] = mapped_column(server_default=func.now())
 
 

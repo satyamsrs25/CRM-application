@@ -8,6 +8,8 @@ import Header, { Sidebar } from "./Header";
 import ListView from "./ListView";
 import { linkDestination } from "./linkAccess";
 import Login from "./Login";
+import SetPassword from "./SetPassword";
+import { passwordLinkToken } from "./domain";
 import Modal from "./Modal";
 import RecordPage, { RecordUnavailable } from "./RecordPage";
 import { AccountPage, ContactPage } from "./RelatedPages";
@@ -66,6 +68,13 @@ function Unreachable() {
 export default function App() {
   const [session, setSession] = useState(loadSession);
   const [sessionExpired, setSessionExpired] = useState(false);
+  // re-read the address when it changes, so a password link (#/set-password/...) opens and closes its page
+  const [, setAddress] = useState(readRoute);
+  useEffect(() => {
+    const onHash = () => setAddress(readRoute());
+    addEventListener("hashchange", onHash);
+    return () => removeEventListener("hashchange", onHash);
+  }, []);
   const update = (next) => {
     saveSession(next);
     setSession(next);
@@ -93,6 +102,18 @@ export default function App() {
   }, [session?.token]);
   // Signing in continues to the page in the address bar: the record a link (an assignment email's "Open in
   // SalesTrack") opened while signed out, or the page whose session expired. Log Out starts the next person at Home.
+  // a "Set your password" / reset link from an email opens its own page, signed in or not
+  const passwordToken = passwordLinkToken(readRoute());
+  if (passwordToken)
+    return (
+      <SetPassword
+        token={passwordToken}
+        onDone={() => {
+          window.location.hash = "/";
+          update(null); // sign in again with the new password
+        }}
+      />
+    );
   if (!session)
     return (
       <Login

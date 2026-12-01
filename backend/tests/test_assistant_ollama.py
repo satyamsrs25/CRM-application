@@ -72,7 +72,8 @@ def test_ollama_errors_are_explained(client, ollama, monkeypatch):
     script, _ = ollama
     script.append(Reply(404, {"error": "model 'qwen3.5:9b' not found"}))
     res = client.post("/api/assistant/chat", json={"message": "How many open leads do I have?"})
-    assert res.status_code == 502 and "was not found" in res.json()["detail"]
+    assert res.status_code == 502 and "isn't installed" in res.json()["detail"]
+    assert "ollama pull qwen3.5:9b" in res.json()["detail"]
     script.append(Reply(400, {"error": "registry.ollama.ai/library/gemma:2b does not support tools"}))
     assert "can't use tools" in client.post("/api/assistant/chat", json={"message": "How many open leads do I have?"}).json()["detail"]
     # a model without the thinking switch: asked again without it

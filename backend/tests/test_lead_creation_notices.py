@@ -12,7 +12,7 @@ from app.database import get_db
 from app.main import app
 from app.models import Lead, Notification, RolePermission, User
 from app.routers import leads as leads_router
-from conftest import login_as
+from conftest import alpha, login_as
 from test_assistant import ai, call  # noqa: F401 (the scripted stand-in for the AI model)
 
 PRIYA, RAVI, ASHA = 1, 2, 3
@@ -203,7 +203,7 @@ def test_an_upload_assigns_nobody_and_tells_nobody_then_one_assignment_tells_the
     """Uploads go to the Unassigned Pool: no owner, so no "assigned to you" or "created for your team" notices (and
     no email per row). Assigning one of them tells the new owner once, after the save, by their settings."""
     setup_users({RAVI: {"reports_to_id": PRIYA}, PRIYA: {"email_stage_updates": True}})
-    rows = [[f"Row{i}", f"Synthetic{i}", "Upload Synthetic Co", f"row{i}@upload-synthetic.example", ""] for i in range(5)]
+    rows = [[f"Row{alpha(i)}", f"Synthetic{alpha(i)}", "Upload Synthetic Co", f"row{i}@upload-synthetic.example", ""] for i in range(5)]
     res = upload(login_as(client, ASHA), rows, owner_id=str(RAVI))
     assert res.status_code == 200 and res.json()["created"] == 5, res.text  # phones are optional in uploads
     assert bell(PRIYA) == [] and bell(RAVI) == [] and outbox == []

@@ -37,7 +37,7 @@ from pydantic import BaseModel, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app import schemas
+from app import local_ai, schemas
 from app.assistant_reports import PERIODS, assignment_report, crm_report, deleted_leads_report
 from app.constants import (CURRENCIES, LEAD_FLOW, LEAD_SOURCE_DETAIL_MAX, LEAD_SOURCES, LEAD_STAGES, OPPORTUNITY_FLOW,
                            OPPORTUNITY_STAGES, REVISIT_REASONS, UNQUALIFIED_REASONS)
@@ -57,13 +57,12 @@ MAX_TOOL_CHARS = 12_000  # a tool result the model reads
 def settings() -> dict:
     """Which model the assistant uses: OpenAI (OPENAI_API_KEY) or a local Ollama model (OLLAMA_MODEL)."""
     key = os.getenv("OPENAI_API_KEY", "").strip()
-    local_model = os.getenv("OLLAMA_MODEL", "").strip()
+    local_model = local_ai.assistant_model()
     chosen = os.getenv("ASSISTANT_PROVIDER", "").strip().lower()
     provider = chosen if chosen in ("openai", "ollama") else ("openai" if key or not local_model else "ollama")
     if provider == "ollama":
         return {
-            "provider": "ollama", "key": "", "model": local_model,
-            "base_url": os.getenv("OLLAMA_BASE_URL", "http://host.docker.internal:11434").strip().rstrip("/"),
+            "provider": "ollama", "key": "", "model": local_model, "base_url": local_ai.base_url(),
         }
     return {
         "provider": "openai", "key": key,
@@ -827,7 +826,6 @@ def call_model(messages: list[dict]) -> dict:
 
 # ---------- a local model with Ollama (e.g. Qwen) ----------
 
-THINKING = re.compile(r"<think>.*?(</think>|$)", flags=re.DOTALL | re.IGNORECASE)
 
 
 def to_ollama(messages: list[dict]) -> list[dict]:
@@ -853,15 +851,18 @@ def to_ollama(messages: list[dict]) -> list[dict]:
 
 
 def from_ollama(message: dict) -> dict:
-    """Ollama's reply in OpenAI format: tool calls get ids and JSON arguments; a model's <think> part is left out."""
-    calls = []
-    for i, c in enumerate(message.get("tool_calls") or []):
-        fn = c.get("function") or {}
-        args = fn.get("arguments")
-        calls.append({"id": f"call_{os.urandom(4).hex()}_{i}", "type": "function",
-                      "function": {"name": fn.get("name", ""),
-                                   "arguments": args if isinstance(args, str) else json.dumps(args or {})}})
-    content = THINKING.sub("", message.get("content") or "").strip()
+    """Ollama's reply in OpenAI format: tool calls get ids and JSON arguments; a model's reasoning is left out.
+    Qwen 3.5 sometimes writes a tool call into the text (<tool_call>...) instead of tool_calls: it is read from there,
+    so the action runs instead of the markup being shown (app/local_ai.py)."""
+    raw = [((c.get("function") or {}).get("name", ""), (c.get("function") or {}).get("arguments"))
+           for c in message.get("tool_calls") or []]
+    content = local_ai.without_thinking(message.get("content"))
+    if not raw:
+        written, content = local_ai.text_tool_calls(content)
+        raw = [(c["name"], c["arguments"]) for c in written]
+    calls = [{"id": f"call_{os.urandom(4).hex()}_{i}", "type": "function",
+              "function": {"name": name, "arguments": args if isinstance(args, str) else json.dumps(args or {})}}
+             for i, (name, args) in enumerate(raw) if name]
     return {"role": "assistant", "content": content, **({"tool_calls": calls} if calls else {})}
 
 
@@ -871,29 +872,37 @@ def call_ollama(cfg: dict, messages: list[dict]) -> dict:
             "think": False, "keep_alive": os.getenv("OLLAMA_KEEP_ALIVE", "30m"),
             "options": {"temperature": 0.1, "num_ctx": int(os.getenv("OLLAMA_NUM_CTX", "16384") or 16384)}}
     url = f"{cfg['base_url']}/api/chat"
+    # up to OLLAMA_TIMEOUT_SECONDS for an answer, but only 10 seconds to connect: an Ollama that can't be reached says
+    # so at once instead of after the full wait
+    timeout = httpx.Timeout(float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "300") or 300), connect=10.0)
     try:
-        res = httpx.post(url, json=body, timeout=float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "300") or 300))
-        if res.status_code == 400 and "think" in res.text.lower():  # a model without a thinking switch
+        res = httpx.post(url, json=body, timeout=timeout)
+        if local_ai.refuses_think(res):  # a model without a thinking switch
             body.pop("think")
-            res = httpx.post(url, json=body, timeout=float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "300") or 300))
+            res = httpx.post(url, json=body, timeout=timeout)
+        reply = from_ollama(res.json().get("message") or {}) if res.status_code < 400 else None
+        if reply is not None and not reply["content"] and not reply.get("tool_calls"):
+            # Qwen 3.5 can answer with reasoning only (nothing left once it is removed): asked once more
+            res = httpx.post(url, json={**body, "options": {**body["options"], "temperature": 0}}, timeout=timeout)
+    except httpx.ConnectTimeout as exc:
+        raise HTTPException(status_code=502, detail=f"Ollama could not be reached at {cfg['base_url']} (no answer in 10 "
+                            "seconds). Check that Ollama is running and OLLAMA_BASE_URL in .env.") from exc
     except httpx.TimeoutException as exc:
         raise HTTPException(status_code=504, detail="The local AI model took too long to answer. Try again (the first "
                             "message loads the model), or use a smaller model.") from exc
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail=f"Ollama could not be reached at {cfg['base_url']}. Check that Ollama "
                             "is running and OLLAMA_BASE_URL in .env.") from exc
-    if res.status_code == 404:
-        raise HTTPException(status_code=502, detail=f"The Ollama model {cfg['model']} was not found. Check OLLAMA_MODEL "
-                            "in .env against `ollama list`.")
     if res.status_code >= 400:
-        try:
-            msg = res.json().get("error") or res.text
-        except ValueError:
-            msg = res.text
-        if "does not support tools" in str(msg):
-            msg = f"{cfg['model']} can't use tools, which the assistant needs. Use a model that supports tools (e.g. qwen3)."
-        raise HTTPException(status_code=502, detail=f"Ollama error: {str(msg)[:300]}")
-    return from_ollama(res.json().get("message") or {})
+        raise HTTPException(status_code=502, detail=local_ai.error_message(res, cfg["model"], what="assistant"))
+    try:
+        reply = from_ollama(res.json().get("message") or {})
+    except (ValueError, AttributeError):
+        raise HTTPException(status_code=502, detail="The local AI model sent a reply SalesTrack couldn't read. Try again.") from None
+    if not reply["content"] and not reply.get("tool_calls"):
+        raise HTTPException(status_code=502, detail=f"{cfg['model']} returned an empty answer. Try again, or rephrase "
+                            "the request.")
+    return reply
 
 
 def converse(db: Session, history: list[dict]) -> dict:

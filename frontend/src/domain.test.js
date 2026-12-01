@@ -2,6 +2,7 @@ import "./analyticsCharts.test.js"; // Home > Analytics
 import "./notificationText.test.js"; // the bell: short text and the right "time ago" everywhere
 import "./currencyConvert.test.js"; // Home > Dashboard: one currency for every amount
 import "./idleView.test.js"; // Leads and Opportunities > No Activity (3+ Days)
+import "./passwordLinks.test.js"; // Set your password and Forgot password
 import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
@@ -2754,11 +2755,12 @@ test("Help me write: New Campaign uses the same drafting bar as New Email, with 
   assert.match(campaigns, /if \(aiBusy\) return; \/\/ a draft is being written/);
   assert.match(source("./Email.jsx"), /<EmailDraftAssistant target=\{target\}/); // New Email (leads, opportunities, contacts)
   assert.match(source("./Email.jsx"), /onSubmit=\{openInOutlook\}/); // individual emails still end with Open in Outlook
-  // campaigns: OpenAI only (no fallback); otherwise one short message, without provider or server details
+  // campaigns: OpenAI or the local Ollama model (Phase 2 issue 5); otherwise one short message, without provider details
   assert.equal(CAMPAIGN_AI_UNAVAILABLE, "AI drafting is currently unavailable. You can still write your email.");
   assert.deepEqual(campaignDraftAvailability(null), { available: false, message: "", error: "" });
   assert.deepEqual(campaignDraftAvailability({ draft_mode: "openai", ai_drafting_enabled: true }), { available: true, message: "", error: "" });
-  for (const settings of [{ draft_mode: "ollama", ai_drafting_enabled: true }, { draft_mode: "sample" }, { draft_mode: "openai", ai_drafting_enabled: false }])
+  assert.deepEqual(campaignDraftAvailability({ draft_mode: "ollama", ai_drafting_enabled: true }), { available: true, message: "", error: "" });
+  for (const settings of [{ draft_mode: "sample" }, { draft_mode: "openai", ai_drafting_enabled: false }])
     assert.deepEqual(campaignDraftAvailability(settings), { available: false, message: CAMPAIGN_AI_UNAVAILABLE, error: "" }, JSON.stringify(settings));
   assert.doesNotMatch(source("./domain.js"), /AI drafting for campaigns uses OpenAI|isn't set up on this server|local model/);
   // an actual error loading the settings isn't hidden: it is shown as an error, apart from the explanation
@@ -2773,9 +2775,9 @@ test("Help me write: New Campaign uses the same drafting bar as New Email, with 
   assert.equal(campaignWritingAction("Invite them to a demo", ""), "custom");
   assert.equal(campaignWritingAction("", "Hi {first_name},\n\nWould {company} like a demo?\n\nBest regards,\n{sender_name}"), "formalize");
   assert.equal(campaignWritingAction("", "Hi {first_name},\n\nWould {company} like a demo?", true), "custom"); // a fresh start
-  // the backend still drafts campaigns with OpenAI only (no silent fallback)
+  // the backend drafts campaigns with the configured provider only (OpenAI or Ollama; no silent fallback)
   const backend = readFileSync(new URL("../../backend/app/ai_email.py", import.meta.url), "utf8");
-  assert.match(backend, /if mode\(\) != "openai":\s*raise HTTPException\(422, "AI drafting needs the AI to be set up \(EMAIL_DRAFT_MODE=openai\)\."\)/);
+  assert.match(backend, /local = mode\(\) == "ollama"\s*if mode\(\) not in \{"openai", "ollama"\}:\s*raise HTTPException\(422, "AI drafting needs an AI model/);
 });
 
 test("Help me write: the keyboard hint sits under the open bar, in New Email and New Campaign, also while AI is unavailable", () => {
@@ -2810,8 +2812,8 @@ test("Help me write with AI unavailable: no standing message; Generate / Polish 
   const css = source("./styles.css");
   assert.match(css, /\.email-ai-submit:disabled, \.email-ai-submit\[aria-disabled="true"\] \{ opacity: \.5;/);
   assert.match(css, /\.email-ai-refine button:disabled, \.email-ai-refine button\[aria-disabled="true"\] \{ opacity: \.55;/);
-  // campaigns: the short explanation, no provider details, and still OpenAI only on the server
-  assert.equal(campaignDraftAvailability({ draft_mode: "ollama", ai_drafting_enabled: true }).message, CAMPAIGN_AI_UNAVAILABLE);
+  // campaigns: the short explanation, no provider details (sample mode: no AI provider for campaigns)
+  assert.equal(campaignDraftAvailability({ draft_mode: "sample", ai_drafting_enabled: true }).message, CAMPAIGN_AI_UNAVAILABLE);
 });
 
 // ---------- Vinay's improvements: To Approve's Approve / Reject Selected and the Requested By filter ----------
@@ -2920,7 +2922,9 @@ test("Uploads: the country Region has its own column, Region (Country); State or
   const files = source("./LeadFiles.jsx");
   assert.match(files, /# Employees,City,State,Country,Region \(Country\),Lead Source/);
   assert.match(files, /Region \(Country\) is the country: a name, a code like IN, or \+91 \(State or Region stays the state\)/);
-  assert.match(files, /"Required: First Name or Last Name \(either is enough\), and Company"/);
+  assert.match(files, /"Required: First Name and Company"/);
+  // upload rules (Phase 2 issue 3): a bad name, phone or email skips the row with its reason; spaces are tidied
+  assert.match(files, /Rows with an invalid name, phone or email are skipped and listed with the reason; extra spaces are removed/);
 });
 
 // ---------- Leads: the Region column and filter, and Assign for the ticked pooled leads ----------

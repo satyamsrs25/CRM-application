@@ -384,21 +384,26 @@ export const api = {
       method: "POST",
       body: { email: email.trim(), password },
     }),
+  // Forgot password and the password-link page (no login needed)
+  forgotPassword: (email) => apiRequest("/auth/forgot-password", { method: "POST", body: { email: email.trim() } }),
+  checkPasswordLink: (token) => apiRequest(`/auth/password-link/${encodeURIComponent(token)}`),
+  setPassword: (token, password) => apiRequest("/auth/set-password", { method: "POST", body: { token, password } }),
   search: (q) => apiRequest(`/search?q=${encodeURIComponent(q)}`),
-  // AI Assistant (a reply can take several steps, so it may wait up to 2 minutes)
+  // AI Assistant (a reply can take several steps; a local Ollama model can take minutes, so it waits up to 5 minutes,
+  // like the web server in front of the API: frontend/nginx.conf)
   assistantStatus: () => apiRequest("/assistant/status"),
   // a saved chat: the server keeps its history (conversation_id null = start a new chat)
   assistantChat: (conversationId, message, fileIds = []) =>
     apiRequest("/assistant/chat", {
       method: "POST",
       body: { conversation_id: conversationId, message, file_ids: fileIds },
-      signal: AbortSignal.timeout(120000),
+      signal: AbortSignal.timeout(300000),
     }),
   assistantConfirm: (conversationId, confirmed) =>
     apiRequest("/assistant/confirm", {
       method: "POST",
       body: { conversation_id: conversationId, confirmed },
-      signal: AbortSignal.timeout(120000),
+      signal: AbortSignal.timeout(300000),
     }),
   assistantConversations: () => apiRequest("/assistant/conversations"),
   assistantConversation: (id) => apiRequest(`/assistant/conversations/${id}`),
@@ -430,14 +435,14 @@ export const api = {
       method: "POST",
       body: {
         full_name: v.full_name.trim(),
-        email: v.email.trim(),
-        password: v.password,
+        email: v.email.trim(), // no password: the user gets an email with a link to set their own
         role: v.role || "Salesperson",
         ...(v.reports_to_id ? { reports_to_id: Number(v.reports_to_id) } : {}),
       },
     }),
   updateUser: (id, changes) => apiRequest(`/users/${id}`, { method: "PUT", body: changes }),
-  resetPassword: (id, password) => apiRequest(`/users/${id}/password`, { method: "PUT", body: { password } }),
+  // Reset password / Resend setup link: emails the user a one-time link (Admin, or their Manager)
+  resetPassword: (id) => apiRequest(`/users/${id}/password-link`, { method: "POST" }),
   transferRecords: (id, toUserId, deactivate) =>
     apiRequest(`/users/${id}/transfer`, { method: "POST", body: { to_user_id: Number(toUserId), deactivate } }),
   emailSettings: () => apiRequest("/emails/settings"),

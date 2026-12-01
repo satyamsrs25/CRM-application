@@ -68,9 +68,14 @@ services:
       # New users must have a company email (comma separated list; empty = any domain)
       ALLOWED_EMAIL_DOMAINS: ${ALLOWED_EMAIL_DOMAINS-srsconsultinginc.com}
       SECRET_KEY: ${SECRET_KEY:-salestrack-dev-secret-change-me}
-      EMAIL_DRAFT_MODE: ${EMAIL_DRAFT_MODE:-openai}
+      # emailed password links (new users, Forgot password): how long each works. Links use APP_URL above.
+      PASSWORD_SETUP_HOURS: ${PASSWORD_SETUP_HOURS:-72}
+      PASSWORD_RESET_MINUTES: ${PASSWORD_RESET_MINUTES:-60}
+      # sample, openai or ollama. Empty: ollama when only a local model is set (no OpenAI key), otherwise openai
+      EMAIL_DRAFT_MODE: ${EMAIL_DRAFT_MODE:-}
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
-      OLLAMA_EMAIL_MODEL: ${OLLAMA_EMAIL_MODEL:-qwen3.5:9b}
+      # empty: the assistant's OLLAMA_MODEL, then qwen3.5:9b (lead emails and campaign drafts use the same model)
+      OLLAMA_EMAIL_MODEL: ${OLLAMA_EMAIL_MODEL:-}
       OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:-30m}
       OPENAI_ENV_FILE: /run/secrets/ai_settings
       OPENAI_EMAIL_MODEL: ${OPENAI_EMAIL_MODEL:-gpt-4.1-mini}

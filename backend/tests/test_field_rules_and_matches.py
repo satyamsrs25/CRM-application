@@ -118,7 +118,7 @@ def test_upload_skips_rows_with_unusable_names(client):
     assert res.status_code == 200, res.text
     body = res.json()
     reasons = " ".join(e["reason"] for e in body.get("errors", body.get("skipped", [])))
-    assert "Enter a company name" in reasons and "last name with at least one letter" in reasons
+    assert "Enter a company name" in reasons and "Last name '...' is not valid" in reasons
     assert "title" in " ".join(w["reason"] for w in body.get("warnings", []))
 
 

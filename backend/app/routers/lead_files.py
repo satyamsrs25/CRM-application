@@ -26,7 +26,9 @@ from app.security import acting_user, can_view, require, sees_pool_contacts, tea
 from app.regions import country_name, region_from_text, supported
 from app.serializers import lead_out
 from app.stage_clock import CATEGORIES, Clock, clock_rows, order_by_clock, stage_clocks
-from app.text_rules import has_letter, text_problem
+from pydantic_core import PydanticCustomError
+
+from app.text_rules import has_letter, person_name_problem, text_problem
 from app.services import (activity_condition, email_matches_website, is_personal_email, log_activity, notify,
                           notify_data_owners, now, website_host)
 
@@ -69,7 +71,18 @@ COLUMNS = {
 }
 LOOKUP = {alias: field for field, aliases in COLUMNS.items() for alias in aliases}
 LIMITS = {"first_name": 50, "last_name": 50, "company": 200, "title": 100, "industry": 100, "email": 255, "phone": 30}
-EMAIL_RE = re.compile(r"^[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+$")
+# Upload rules (confirmed with QA, Phase 2 issue 3). A row with an invalid name, phone or email is skipped and listed
+# with its row number and reason; spaces are tidied automatically and listed as Changed.
+#   Name   First Name required, 2+ letters, letters only (spaces, hyphens, apostrophes and dots are fine), as on the
+#          New Lead form. Last Name is optional; a given one follows the same rule.
+#   Phone  optional; a given one is checked like the New Lead form's: valid for the row's Region (Country), India when
+#          the row has none (a number starting with + is checked for its own country code). Saved in international format.
+#   Email  optional; a given one must be name@domain.tld: no commas or spaces, no ".." and no dot at either end of a part,
+#          and a top-level domain of 2+ letters (so "a@b,com", "a@b..com" and "a@b.c" are refused).
+#   Spaces leading, trailing and repeated spaces in every cell are removed.
+EMAIL_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*"
+                      r"@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,24}$")
+NAME_MIN_LETTERS = 2
 # A file's Lead Source (any case); "LinkedIn" is its own source now (it used to become Social Media)
 SOURCE_ALIASES = {s.lower(): s for s in LEAD_SOURCES} | {"web": "Website", "social": "Social Media", "apollo": "Other"}
 
@@ -162,14 +175,44 @@ def number(value: str) -> Decimal | None:
     return amount
 
 
-NAME_MISSING = "Name is missing (a first or last name)"
+NAME_MISSING = "First Name is missing"
+
+
+def name_problem(value: str, label: str) -> str:
+    """Upload rule for a First / Last Name: letters only (as the New Lead form) and at least NAME_MIN_LETTERS letters."""
+    problem = person_name_problem(value, label)
+    if problem:
+        return f"{label[0].upper()}{label[1:]} '{value[:40]}' is not valid: use letters only (spaces, hyphens, apostrophes and dots are fine)."
+    if sum(ch.isalpha() for ch in value) < NAME_MIN_LETTERS:
+        return f"{label[0].upper()}{label[1:]} '{value[:40]}' is too short: use at least {NAME_MIN_LETTERS} letters."
+    return ""
+
+
+def email_problem(email: str) -> str:
+    if len(email) > 255 or not EMAIL_RE.match(email):
+        return f"Email '{email[:60]}' is not a valid email address (like name@company.com)."
+    return ""
+
+
+def upload_phone(value: str, region: str | None) -> tuple[str | None, str]:
+    """(the phone in international format, "") or (None, the reason). Checked like the New Lead form's phone."""
+    try:
+        return schemas.phone_for_region(value, region), ""
+    except PydanticCustomError as error:
+        return None, f"Phone '{value[:30]}': {error.message()}"
+
+
+def tidied(value) -> bool:
+    """True when the cell had spaces to remove (leading, trailing, repeated, tabs or line breaks)."""
+    return isinstance(value, str) and value != text_of(value) and value.strip() != ""
 
 
 def parse(header: list[str], rows: list[list]):
     """Turns the sheet into lead dicts. Returns (leads, errors, warnings, mapped headings, ignored headings).
-    Required: a name (First Name or Last Name: either is enough) and Company. A wrong email, link or number doesn't
-    skip the row (like HubSpot and Salesforce imports); that one value is left blank and listed as a warning so the
-    salesperson can fill it in. Phone is optional."""
+    Required: First Name and Company. A row with an invalid first / last name, company, email or phone is skipped and
+    listed with every reason (see the upload rules at EMAIL_RE). Other wrong values (a link, a number, a title with
+    markup) don't skip the row: that one value is left blank and listed as a warning. Spaces are tidied (a warning too).
+    Email and Phone are optional."""
     fields = [LOOKUP.get(key(h)) for h in header]
     mapped = sorted({h for h, f in zip(header, fields) if f})
     ignored = [h for h, f in zip(header, fields) if not f and h]
@@ -179,29 +222,37 @@ def parse(header: list[str], rows: list[list]):
         raise HTTPException(status_code=400, detail="The file needs a 'Company' column.")
     leads, errors, warnings = [], [], []
     for number_in_file, row in enumerate(rows, start=2):  # row 1 is the heading
-        raw = {}
-        for field, value in zip(fields, row):
+        raw, spaced = {}, []
+        for field, value, heading in zip(fields, row, header):
             if field and field not in raw:
                 raw[field] = text_of(value)
-        if not raw.get("last_name") and raw.get("full_name"):
-            parts = raw["full_name"].split(" ")
-            raw["last_name"] = parts[-1]
-            raw.setdefault("first_name", " ".join(parts[:-1]))
+                if tidied(value):
+                    spaced.append(heading)
+        if not raw.get("first_name") and not raw.get("last_name") and raw.get("full_name"):
+            parts = raw["full_name"].split(" ")  # "Ravi Kumar" -> Ravi / Kumar; a single word is the First Name
+            raw["first_name"], raw["last_name"] = (parts[0], "") if len(parts) == 1 else (" ".join(parts[:-1]), parts[-1])
         first, last = raw.get("first_name") or "", raw.get("last_name") or ""
-        if not (first or last):
+        if not first:
             errors.append({"row": number_in_file, "reason": NAME_MISSING})
             continue
         if not raw.get("company"):
             errors.append({"row": number_in_file, "reason": "Company is missing"})
             continue
-        # a row with an unusable company or last name ("...", "@@") is skipped (app/text_rules.py), as before; other
-        # characters are kept as the file has them (the first name is never checked), so a bulk upload of real-world
-        # data isn't thrown away. Last Name is optional now: only a given one is checked.
-        problem = schemas.company_name_problem(raw["company"])
-        if not problem and last and not has_letter(last):
-            problem = "Enter a last name with at least one letter."
-        if problem:
-            errors.append({"row": number_in_file, "reason": problem})
+        # every problem with the row's name, company, email and phone is listed together, so one fix pass is enough
+        problems = [p for p in (name_problem(first, "first name"), last and name_problem(last, "last name"),
+                                schemas.company_name_problem(raw["company"])) if p]
+        email = (raw.get("email") or "").lower()
+        if email and email_problem(email):
+            problems.append(email_problem(email))
+        region_text = raw.get("region_country") or ""
+        region, ambiguous = region_from_text(region_text)
+        phone = None
+        if raw.get("phone"):
+            phone, phone_issue = upload_phone(raw["phone"], region)
+            if phone_issue:
+                problems.append(phone_issue)
+        if problems:
+            errors.append({"row": number_in_file, "reason": " ".join(problems)})
             continue
         lead = {f: raw[f][:limit] or None for f, limit in LIMITS.items() if raw.get(f)}
         lead["first_name"] = lead.get("first_name") or None
@@ -211,11 +262,8 @@ def parse(header: list[str], rows: list[list]):
             if lead.get(field) and text_problem(lead[field], label):
                 blank.append(f"{label} '{lead[field][:60]}' has characters that aren't allowed")
                 lead[field] = None
-        email = (raw.get("email") or "").lower()
-        if email and not EMAIL_RE.match(email):
-            blank.append(f"email '{email}' is not valid")
-            email = ""
         lead["email"] = email or None
+        lead["phone"] = phone
         salutation = raw.get("salutation", "").title().rstrip(".") + "." if raw.get("salutation") else None
         lead["salutation"] = salutation if salutation in ("Mr.", "Ms.", "Mrs.", "Dr.", "Prof.") else None
         currency = (raw.get("currency") or "").strip().upper()
@@ -229,8 +277,6 @@ def parse(header: list[str], rows: list[list]):
         # Region (Country) column: a cell naming one country (IN, India or +91) is saved as the Region; a code several
         # countries share (+1), or a value that isn't a country, is left blank with a note (nothing is guessed). It is
         # separate from the Location, which is built from Location / City, State (or Region) and Country as before.
-        region_text = raw.get("region_country") or ""
-        region, ambiguous = region_from_text(region_text)
         lead["phone_country"] = region
         if region_text and not region:
             blank.append(f"Region (Country) '{region_text[:30]}': {ambiguous or 'not a country'}")
@@ -264,6 +310,8 @@ def parse(header: list[str], rows: list[list]):
             lead["email"] = None  # personal mailboxes (gmail.com...) aren't lead emails
         if blank:
             warnings.append({"row": number_in_file, "reason": "Left blank: " + "; ".join(blank)})
+        if spaced:
+            warnings.append({"row": number_in_file, "reason": "Extra spaces removed: " + ", ".join(spaced)})
         if lead["source"] == "LinkedIn" and not lead.get("linkedin_url"):
             # uploaded as given (rows aren't skipped for a missing value); the profile can be added on the lead later
             warnings.append({"row": number_in_file, "reason": "Check: Lead Source is LinkedIn but the row has no valid "

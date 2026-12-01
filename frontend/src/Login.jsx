@@ -15,8 +15,8 @@ export function BrandMark({ size = 40 }) {
   );
 }
 
-// Log in. There is no sign up: the Admin creates every account (Users page) and gives you
-// your email and password. The backend checks the password (bcrypt) and returns a login token.
+// Log in. There is no sign up: the Admin creates every account (Users page) and the new user gets an email with a link
+// to set their own password (SetPassword.jsx). Forgot password? emails a reset link. The backend checks the password (bcrypt) and returns a login token.
 // destination: the record a link opened while signed out ("lead"): after signing in, SalesTrack goes straight to it.
 export default function Login({ onLogin, sessionExpired = false, destination = null }) {
   const [values, setValues] = useState({ email: "", password: "" });
@@ -24,7 +24,7 @@ export default function Login({ onLogin, sessionExpired = false, destination = n
   const [problems, setProblems] = useState({}); // per field: "Enter your email address."
   const [busy, setBusy] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
-  const [passwordHelp, setPasswordHelp] = useState(false);
+  const [forgot, setForgot] = useState(false);
   const set = (name) => (e) => {
     setValues((v) => ({ ...v, [name]: e.target.value }));
     setProblems((p) => ({ ...p, [name]: undefined })); // typing clears that field's message
@@ -54,6 +54,36 @@ export default function Login({ onLogin, sessionExpired = false, destination = n
     }
   };
 
+  if (forgot) return <SignInLayout><ForgotPassword initialEmail={values.email} onBack={() => setForgot(false)} /></SignInLayout>;
+
+  return (
+    <SignInLayout>
+          <div className="signin-card">
+            <h2 id="signin-title">Sign in</h2>
+            <p className="signin-intro">Enter your credentials to access the portal</p>
+            {destination && <p className="signin-destination" role="status">Sign in to open the {destination} from your link. You&apos;ll go straight to it.</p>}
+            <form className="signin-form" onSubmit={submit} aria-busy={busy} noValidate>
+              {(error || sessionExpired) && <div id="signin-error" className="signin-error" role="alert">{error || "Your session expired. Please sign in again."}</div>}
+              <div className="signin-control">
+                <label htmlFor="signin-email">Email address</label>
+                <div className={`signin-field${problems.email ? " invalid" : ""}`}><LoginIcon name="mail"/><input id="signin-email" name="email" type="email" placeholder="you@company.com" autoComplete="username" value={values.email} onChange={set("email")} required disabled={busy} aria-invalid={problems.email ? true : undefined} aria-describedby={[problems.email && "signin-email-problem", error && "signin-error"].filter(Boolean).join(" ") || undefined}/></div>
+                {problems.email && <p id="signin-email-problem" className="signin-field-problem">{problems.email}</p>}
+              </div>
+              <div className="signin-control">
+                <div className="signin-label-row"><label htmlFor="signin-password">Password</label><button type="button" className="signin-forgot" onClick={() => setForgot(true)}>Forgot password?</button></div>
+                <div className={`signin-field${problems.password ? " invalid" : ""}`}><LoginIcon name="lock"/><input id="signin-password" name="password" type={showPassword ? "text" : "password"} placeholder="Enter your password" autoComplete="current-password" value={values.password} onChange={set("password")} required disabled={busy} aria-invalid={problems.password ? true : undefined} aria-describedby={[problems.password && "signin-password-problem", error && "signin-error"].filter(Boolean).join(" ") || undefined}/><button className="signin-visibility" type="button" aria-label={showPassword ? "Hide password" : "Show password"} aria-pressed={showPassword} onClick={() => setShowPassword(v => !v)}><LoginIcon name={showPassword ? "eye" : "eyeOff"}/></button></div>
+                {problems.password && <p id="signin-password-problem" className="signin-field-problem">{problems.password}</p>}
+              </div>
+              <button className="signin-submit" type="submit" disabled={busy}>{busy ? "Signing in…" : "Sign in"}</button>
+            </form>
+          </div>
+    </SignInLayout>
+  );
+}
+
+// The sign-in page's frame (the SalesTrack story on the left, the panel on the right) around a card: Sign in, Forgot
+// password, or Set your password (SetPassword.jsx).
+export function SignInLayout({ children }) {
   return (
     <main className="signin-page">
       <section className="signin-story" aria-label="About SalesTrack">
@@ -86,27 +116,8 @@ export default function Login({ onLogin, sessionExpired = false, destination = n
           <img className="signin-srs-logo" src={srsLogo} alt="SRS Consulting Inc" />
         </div>
         <div className="signin-content">
-          <div className="signin-card">
-            <h2 id="signin-title">Sign in</h2>
-            <p className="signin-intro">Enter your credentials to access the portal</p>
-            {destination && <p className="signin-destination" role="status">Sign in to open the {destination} from your link. You&apos;ll go straight to it.</p>}
-            <form className="signin-form" onSubmit={submit} aria-busy={busy} noValidate>
-              {(error || sessionExpired) && <div id="signin-error" className="signin-error" role="alert">{error || "Your session expired. Please sign in again."}</div>}
-              <div className="signin-control">
-                <label htmlFor="signin-email">Email address</label>
-                <div className={`signin-field${problems.email ? " invalid" : ""}`}><LoginIcon name="mail"/><input id="signin-email" name="email" type="email" placeholder="you@company.com" autoComplete="username" value={values.email} onChange={set("email")} required disabled={busy} aria-invalid={problems.email ? true : undefined} aria-describedby={[problems.email && "signin-email-problem", error && "signin-error"].filter(Boolean).join(" ") || undefined}/></div>
-                {problems.email && <p id="signin-email-problem" className="signin-field-problem">{problems.email}</p>}
-              </div>
-              <div className="signin-control">
-                <div className="signin-label-row"><label htmlFor="signin-password">Password</label><button type="button" className="signin-forgot" onClick={() => setPasswordHelp(v => !v)} aria-expanded={passwordHelp} aria-controls="signin-password-help">Forgot password?</button></div>
-                <div className={`signin-field${problems.password ? " invalid" : ""}`}><LoginIcon name="lock"/><input id="signin-password" name="password" type={showPassword ? "text" : "password"} placeholder="Enter your password" autoComplete="current-password" value={values.password} onChange={set("password")} required disabled={busy} aria-invalid={problems.password ? true : undefined} aria-describedby={[problems.password && "signin-password-problem", error && "signin-error", passwordHelp && "signin-password-help"].filter(Boolean).join(" ") || undefined}/><button className="signin-visibility" type="button" aria-label={showPassword ? "Hide password" : "Show password"} aria-pressed={showPassword} onClick={() => setShowPassword(v => !v)}><LoginIcon name={showPassword ? "eye" : "eyeOff"}/></button></div>
-                {problems.password && <p id="signin-password-problem" className="signin-field-problem">{problems.password}</p>}
-                {passwordHelp && <p id="signin-password-help" className="signin-password-help" role="status">Contact your SalesTrack administrator to reset your password.</p>}
-              </div>
-              <button className="signin-submit" type="submit" disabled={busy}>{busy ? "Signing in…" : "Sign in"}</button>
-            </form>
-          </div>
-          <p className="signin-help">Contact your administrator if you need access or have forgotten your password.</p>
+          {children}
+          <p className="signin-help">Contact your administrator if you need access to SalesTrack.</p>
           <p className="signin-account-note"><LoginIcon name="lock"/>Access with your administrator-provided account</p>
         </div>
         <footer className="signin-copyright">© {new Date().getFullYear()} SalesTrack. All rights reserved.</footer>
@@ -115,7 +126,59 @@ export default function Login({ onLogin, sessionExpired = false, destination = n
   );
 }
 
-function LoginIcon({ name }) {
+
+// Forgot password: emails a one-time reset link to the account's registered address. The answer is the same whether or
+// not the email has an account (the API never says which).
+function ForgotPassword({ initialEmail = "", onBack }) {
+  const [email, setEmail] = useState(initialEmail);
+  const [problem, setProblem] = useState("");
+  const [error, setError] = useState("");
+  const [sent, setSent] = useState("");
+  const [busy, setBusy] = useState(false);
+  const submit = async (event) => {
+    event.preventDefault();
+    setError("");
+    const found = signInProblems({ email, password: "x" }).email;
+    setProblem(found || "");
+    if (found) return document.getElementById("forgot-email")?.focus();
+    setBusy(true);
+    try {
+      setSent((await api.forgotPassword(email)).message);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="signin-card">
+      <h2 id="signin-title">Reset your password</h2>
+      {sent ? (
+        <>
+          <p className="signin-password-help" role="status">{sent}</p>
+          <p className="signin-intro">The link works once and expires in 1 hour. Didn&apos;t get it? Wait a minute and try again.</p>
+          <button className="signin-submit" type="button" onClick={onBack}>Back to sign in</button>
+        </>
+      ) : (
+        <>
+          <p className="signin-intro">Enter your registered email address and we&apos;ll email you a link to choose a new password.</p>
+          <form className="signin-form" onSubmit={submit} aria-busy={busy} noValidate>
+            {error && <div id="forgot-error" className="signin-error" role="alert">{error}</div>}
+            <div className="signin-control">
+              <label htmlFor="forgot-email">Email address</label>
+              <div className={`signin-field${problem ? " invalid" : ""}`}><LoginIcon name="mail"/><input id="forgot-email" type="email" placeholder="you@company.com" autoComplete="username" value={email} onChange={(e) => (setEmail(e.target.value), setProblem(""))} required disabled={busy} autoFocus aria-invalid={problem ? true : undefined} aria-describedby={problem ? "forgot-email-problem" : undefined}/></div>
+              {problem && <p id="forgot-email-problem" className="signin-field-problem">{problem}</p>}
+            </div>
+            <button className="signin-submit" type="submit" disabled={busy}>{busy ? "Sending…" : "Email me a reset link"}</button>
+            <button className="signin-forgot signin-back" type="button" onClick={onBack} disabled={busy}>Back to sign in</button>
+          </form>
+        </>
+      )}
+    </div>
+  );
+}
+
+export function LoginIcon({ name }) {
   const paths = {
     person: <><circle cx="12" cy="7" r="4"/><path d="M5 21v-2a7 7 0 0 1 14 0v2"/></>,
     people: <><circle cx="9" cy="7" r="3"/><path d="M3 21v-3a6 6 0 0 1 12 0v3m2-17a3 3 0 0 1 0 6m1 4a5 5 0 0 1 3 5v2"/></>,

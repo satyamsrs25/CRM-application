@@ -59,7 +59,7 @@ def test_a_notification_email_has_a_view_url_button_and_standard_capitals(client
         assert bell[0]["title"] == "Lead assigned to you" and bell[0]["message"].startswith("vikram sake")
 
 
-def test_the_welcome_email_for_a_new_user_has_a_view_url_button(client, monkeypatch):
+def test_the_welcome_email_for_a_new_user_has_a_set_password_button(client, monkeypatch):
     sent = []
     monkeypatch.setattr(mailer, "send", lambda to, subject, body, **kw: sent.append((to, subject, body, kw.get("html"))))
     login_as(client, 3)
@@ -68,6 +68,7 @@ def test_the_welcome_email_for_a_new_user_has_a_view_url_button(client, monkeypa
     assert res.status_code in (200, 201), res.text
     to, subject, body, html = next(m for m in sent if m[0] == ["neha.iyer@company.com"])
     assert subject == "[SalesTrack] Your Account Is Ready"
-    assert body.startswith("Hi Neha Iyer,\n\nAn account was created for you in SalesTrack CRM as Salesperson.\n\nView URL: ")
-    assert "Username: neha.iyer@company.com" in body and "Temporary password: Synthetic@2026" in body
-    assert ">View URL</a>" in html and "Hi Neha Iyer," in html
+    assert body.startswith("Hi Neha Iyer,\n\nAn account was created for you in SalesTrack CRM as Salesperson.\n\nUsername: ")
+    assert "Username: neha.iyer@company.com" in body and "Set your password: " in body and "/#/set-password/" in body
+    assert "Synthetic@2026" not in body and "Synthetic@2026" not in html
+    assert ">Set your password</a>" in html and "Hi Neha Iyer," in html

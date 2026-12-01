@@ -3,7 +3,7 @@ Lead Owner column, or shared evenly), like Salesforce's Data Import Wizard. All 
 import csv
 import io
 
-from tests.conftest import login_as
+from tests.conftest import alpha, login_as
 
 HEADER = ["First Name", "Last Name", "Company", "Email", "Website", "Lead Owner"]
 
@@ -32,7 +32,7 @@ def owners_of(client, *last_names):
 
 
 def rows(n, prefix="Row", owner=""):
-    return [["A", f"{prefix}{i}", "Acme", f"{prefix.lower()}{i}@acme-example.com", "acme-example.com", owner]
+    return [["Ana", f"{prefix}{alpha(i)}", "Acme", f"{prefix.lower()}{i}@acme-example.com", "acme-example.com", owner]
             for i in range(n)]
 
 
@@ -52,9 +52,9 @@ def test_email_on_another_domain_is_kept_with_a_note(client):
 def test_emails_already_in_the_crm_are_skipped_whatever_the_stage(client):
     lead = client.post("/api/leads", json={"first_name": "Test", "source": "Website", "last_name": "Old", "company": "Acme", "email": "old@acme-example.com"}).json()
     client.post(f"/api/leads/{lead['id']}/lost", json={"lost_reason": "Price", "lost_notes": "Synthetic"})
-    res = upload(client, [["A", "Again", "Acme", "OLD@acme-example.com", "acme-example.com", ""],
-                          ["B", "Fresh", "Acme", "fresh@acme-example.com", "acme-example.com", ""],
-                          ["C", "Twice", "Acme", "fresh@acme-example.com", "acme-example.com", ""]], dry_run=True)
+    res = upload(client, [["Ana", "Again", "Acme", "OLD@acme-example.com", "acme-example.com", ""],
+                          ["Ben", "Fresh", "Acme", "fresh@acme-example.com", "acme-example.com", ""],
+                          ["Cal", "Twice", "Acme", "fresh@acme-example.com", "acme-example.com", ""]], dry_run=True)
     body = res.json()
     assert (body["ready"], body["duplicates"]) == (1, 2)
     assert "old@acme-example.com is already in the CRM" in body["errors"][0]["reason"]
@@ -76,8 +76,8 @@ def test_uploads_go_to_the_unassigned_pool_whatever_owner_is_sent(client):
         assert ("owner chosen for this upload was not used" in body["assign_note"]) == bool(form)
     done = upload(ravi, rows(3), owner_id=str(tara), assign="one").json()
     assert done["created"] == 3
-    got = owners_of(client, "Row0", "Row1", "Row2")
-    assert got == {"Row0": None, "Row1": None, "Row2": None}
+    got = owners_of(client, "RowA", "RowB", "RowC")
+    assert got == {"RowA": None, "RowB": None, "RowC": None}
     items = login_as(client, 1).get("/api/leads/page", params={"view": "unassigned"}).json()["items"]
     assert {(l["created_by_id"], l["owner_name"], l["in_pool"]) for l in items} == {(2, None, True)}
     # nobody is told leads were assigned to them (none were)
@@ -88,9 +88,9 @@ def test_uploads_go_to_the_unassigned_pool_whatever_owner_is_sent(client):
 
 def test_a_lead_owner_column_is_not_used(client):
     tara = add_salesperson(client, "Tara Nair", "tara@crm.test")
-    data = [["A", "ByEmail", "Acme", "byemail@acme-example.com", "acme-example.com", "TARA@crm.test"],
-            ["A", "ByName", "Acme", "byname@acme-example.com", "acme-example.com", "ravi kumar"],
-            ["A", "Blank", "Acme", "blank@acme-example.com", "acme-example.com", ""]]
+    data = [["Ana", "ByEmail", "Acme", "byemail@acme-example.com", "acme-example.com", "TARA@crm.test"],
+            ["Ana", "ByName", "Acme", "byname@acme-example.com", "acme-example.com", "ravi kumar"],
+            ["Ana", "Blank", "Acme", "blank@acme-example.com", "acme-example.com", ""]]
     res = upload(login_as(client, 3), data, assign="column", owner_id=str(tara))  # the Admin: the same pool
     assert res.status_code == 200, res.text
     body = res.json()
@@ -102,7 +102,7 @@ def test_a_lead_owner_column_is_not_used(client):
     assert owners_of(client, "ByEmail", "ByName", "Blank") == {"ByEmail": None, "ByName": None, "Blank": None}
     # an upload without that column still works (it was required for the old "column" choice)
     out = io.StringIO()
-    csv.writer(out).writerows([["Last Name", "Company"], ["NoOwner", "Acme"]])
+    csv.writer(out).writerows([["First Name", "Last Name", "Company"], ["Nia", "NoOwner", "Acme"]])
     res = login_as(client, 1).post("/api/leads/import", data={"assign": "column", "dry_run": "true"},
                                    files={"file": ("x.csv", out.getvalue().encode(), "text/csv")})
     assert res.status_code == 200 and res.json()["ready"] == 1
@@ -117,8 +117,8 @@ def test_skipped_rows_are_listed_with_name_company_and_email(client):
     assert body["errors"] == [
         {"row": 2, "type": "Duplicate", "reason": "Email old@acme-example.com is already in the CRM (duplicate)",
          "name": "Asha Iyer", "company": "Acme", "email": "OLD@acme-example.com"},
-        {"row": 3, "type": "Invalid", "reason": "Name is missing (a first or last name)", "name": "", "company": "Acme",
-         "email": "ben@acme-example.com"}]  # a first name alone is enough now (test_optional_fields_and_region.py)
+        {"row": 3, "type": "Invalid", "reason": "First Name is missing", "name": "", "company": "Acme",
+         "email": "ben@acme-example.com"}]  # First Name is required, as on the New Lead form (upload rules, issue 3)
     note = body["warnings"][0]
     assert (note["row"], note["type"], note["name"], note["email"]) == (4, "Changed", "Cara Lee", "cara@gmail.com")
     assert note["reason"].startswith("Left blank: email 'cara@gmail.com' isn't on the company's domain")

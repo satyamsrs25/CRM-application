@@ -9,6 +9,7 @@ from typing import Literal
 import httpx
 from fastapi import HTTPException
 from dotenv import dotenv_values
+from app import local_ai
 from app.email_options import OPTIONS, option_ids
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
@@ -123,7 +124,28 @@ SAMPLE_EMAILS = {
 
 
 def mode() -> str:
-    return os.getenv("EMAIL_DRAFT_MODE", "openai").strip().lower()
+    """sample, openai or ollama. Not set: ollama when only a local model is configured (OLLAMA_MODEL or
+    OLLAMA_EMAIL_MODEL and no OpenAI key), otherwise openai."""
+    chosen = os.getenv("EMAIL_DRAFT_MODE", "").strip().lower()
+    if chosen:
+        return chosen
+    local = os.getenv("OLLAMA_EMAIL_MODEL", "").strip() or os.getenv("OLLAMA_MODEL", "").strip()
+    return "ollama" if local and not api_key() else "openai"
+
+
+NOT_CONFIGURED = ("AI drafting is not configured. Ask your administrator to set OPENAI_API_KEY on the backend, or "
+                  "EMAIL_DRAFT_MODE=ollama with OLLAMA_EMAIL_MODEL (e.g. qwen3.5:9b) for a local model.")
+
+
+def local_messages(system: str, *user: str) -> list[dict]:
+    """A local (Ollama) chat: the instructions and the user parts, then a reminder to answer in JSON only (added to the
+    last part when there are several) (Qwen 3.5 may ignore Ollama's "format" schema when thinking is off; app/local_ai.py)."""
+    if len(user) == 1:  # one part (the scope check's JSON): the reminder is its own message
+        return [{"role": "system", "content": system}, {"role": "user", "content": user[0]},
+                {"role": "user", "content": local_ai.JSON_ONLY}]
+    *earlier, last = user
+    return [{"role": "system", "content": system}, *({"role": "user", "content": u} for u in earlier),
+            {"role": "user", "content": f"{last}\n\n{local_ai.JSON_ONLY}"}]
 
 
 def sample_draft(context: dict, sender_name: str, sender_email: str, action: str = "stage") -> EmailDraft:
@@ -601,7 +623,7 @@ async def generate_draft(data: DraftRequest, context: dict, sender_name: str, se
         raise HTTPException(503, "Invalid EMAIL_DRAFT_MODE. Use sample, openai or ollama.")
     key = "" if local else api_key()
     if not local and not key:
-        raise HTTPException(503, "AI drafting is not configured. Ask your administrator to set OPENAI_API_KEY on the backend.")
+        raise HTTPException(503, NOT_CONFIGURED)
     instructions = writing_request(data.instructions, revising, draft_stage)
     keep_subject = bool(data.current_subject) and (refining or not asks_for_subject(data.instructions))
     subject_policy = "preserve" if keep_subject else "rewrite" if data.current_subject else "generate"
@@ -644,13 +666,11 @@ async def generate_draft(data: DraftRequest, context: dict, sender_name: str, se
         if revising:
             local_content["existing_message"] = without_signature(data.current_body, sender_name, sender_email)
         payload = {
-            "model": os.getenv("OLLAMA_EMAIL_MODEL", "qwen3.5:9b"),
-            "messages": [
-                {"role": "system", "content": EDIT_INSTRUCTIONS if revising else LOCAL_DRAFT_INSTRUCTIONS},
-                {"role": "user", "content": json.dumps(local_content)},
-                {"role": "user", "content": "Please perform this customer sales email task using the reference data above:\n"
-                 + local_content["user_request"] + "\nSubject instruction: " + subject_policy},
-            ],
+            "model": local_ai.email_model(),
+            "messages": local_messages(
+                EDIT_INSTRUCTIONS if revising else LOCAL_DRAFT_INSTRUCTIONS, json.dumps(local_content),
+                "Please perform this customer sales email task using the reference data above:\n"
+                + local_content["user_request"] + "\nSubject instruction: " + subject_policy),
             "format": DRAFT_SCHEMA,
             "stream": False,
             "think": False,
@@ -683,9 +703,20 @@ async def generate_draft(data: DraftRequest, context: dict, sender_name: str, se
         raise HTTPException(502, UNUSABLE) from None
 
 
+def local_reply_is_json(response) -> bool:
+    """A finished Ollama reply whose text holds a JSON object (after reasoning and fences are removed)."""
+    try:
+        result = response.json()
+        if result.get("done") is not True:
+            return True  # incomplete: reported as unusable below, not asked again
+        return isinstance(json.loads(local_ai.json_text(result["message"]["content"])), dict)
+    except (ValueError, TypeError, AttributeError, KeyError):
+        return False
+
+
 def provider_endpoint(local: bool) -> str:
     if local:
-        return os.getenv("OLLAMA_BASE_URL", "http://host.docker.internal:11434").rstrip("/") + "/api/chat"
+        return local_ai.base_url() + "/api/chat"
     return "https://api.openai.com/v1/responses"
 
 
@@ -694,8 +725,8 @@ async def check_scope(question: dict, endpoint: str, key: str, local: bool) -> N
     as drafting; a separate short call, so the drafting context can't turn an unrelated request into a sales email."""
     if local:
         payload = {
-            "model": os.getenv("OLLAMA_EMAIL_MODEL", "qwen3.5:9b"),
-            "messages": [{"role": "system", "content": SCOPE_INSTRUCTIONS}, {"role": "user", "content": json.dumps(question)}],
+            "model": local_ai.email_model(),
+            "messages": local_messages(SCOPE_INSTRUCTIONS, json.dumps(question)),
             "format": SCOPE_SCHEMA,
             "stream": False,
             "think": False,
@@ -731,9 +762,21 @@ async def provider_text(endpoint: str, payload: dict, key: str, local: bool, pur
         raise HTTPException(503, "AI provider URL is invalid. Ask your administrator to check the backend configuration.") from None
     started = time.monotonic()
     try:
-        async with httpx.AsyncClient(timeout=120.0 if local else 40.0) as client:
+        # a local model may take two minutes to answer, but has 10 seconds to accept the connection
+        async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0) if local else 40.0) as client:
             # Local inference never receives the OpenAI key, including in request headers.
             response = await client.post(endpoint, headers={} if local else {"Authorization": f"Bearer {key}"}, json=payload)
+            if local and local_ai.refuses_think(response):  # a model without a thinking switch
+                payload = {k: v for k, v in payload.items() if k != "think"}
+                response = await client.post(endpoint, json=payload)
+            if local and response.is_success and not local_reply_is_json(response):
+                # Qwen 3.5 can ignore the JSON format with thinking off: asked once more, more strictly
+                payload = {**payload, "options": {**payload.get("options", {}), "temperature": 0}}
+                response = await client.post(endpoint, json=payload)
+    except httpx.ConnectTimeout:
+        raise HTTPException(502, "Cannot reach the AI service (no answer in 10 seconds). Check that Ollama is running and "
+                                 "OLLAMA_BASE_URL. Your email is unchanged." if local else
+                                 "Cannot reach the AI service. Your email is unchanged; please try again.") from None
     except httpx.TimeoutException:
         raise HTTPException(504, "AI drafting took too long. Your email is unchanged; please try again.") from None
     except httpx.RequestError:
@@ -741,8 +784,12 @@ async def provider_text(endpoint: str, payload: dict, key: str, local: bool, pur
     log.info("draft_provider provider=%s purpose=%s status=%s elapsed_ms=%d", "ollama" if local else "openai", purpose,
              response.status_code, int((time.monotonic() - started) * 1000))
     if local and not response.is_success:
-        detail = ("The Ollama model was not found. Check OLLAMA_EMAIL_MODEL against ollama list."
-                  if response.status_code == 404 else "Ollama could not generate a draft. Check that the local model is running and has enough memory.")
+        model = payload.get("model") or local_ai.email_model()
+        if response.status_code == 404:
+            detail = (f"The Ollama model was not found: {model} isn't installed. Run `ollama pull {model}`, or set "
+                      "OLLAMA_EMAIL_MODEL to one from `ollama list`.")
+        else:
+            detail = local_ai.error_message(response, model, what="email drafting")
         raise HTTPException(502, detail)
     if response.status_code == 401:
         try:
@@ -777,7 +824,7 @@ async def provider_text(endpoint: str, payload: dict, key: str, local: bool, pur
         if local:
             if result.get("done") is not True or result.get("done_reason") == "length":
                 raise ValueError("Incomplete local response")
-            content = [{"type": "output_text", "text": result["message"]["content"]}]
+            content = [{"type": "output_text", "text": local_ai.json_text(result["message"]["content"])}]
         else:
             if result.get("status") != "completed":
                 raise ValueError("Incomplete response")
@@ -791,7 +838,7 @@ async def provider_text(endpoint: str, payload: dict, key: str, local: bool, pur
     return text
 
 
-# ---------- Email Campaigns: AI drafting (the same OpenAI setup as lead emails) ----------
+# ---------- Email Campaigns: AI drafting (the same provider as lead emails: OpenAI or a local Ollama model) ----------
 
 CAMPAIGN_FIELDS = ("first_name", "company", "sender_name")
 CAMPAIGN_INSTRUCTIONS = """You write B2B sales campaign emails for SalesTrack CRM. One email goes to many people, so
@@ -863,41 +910,31 @@ async def generate_campaign_draft(data: CampaignDraftRequest) -> EmailDraft:
         raise HTTPException(422, "Describe the email you want, e.g. invite them to a 20-minute demo next week.")
     if not refining and OFF_TOPIC.search(text):
         raise HTTPException(422, OUT_OF_SCOPE)
-    if mode() != "openai":
-        raise HTTPException(422, "AI drafting needs the AI to be set up (EMAIL_DRAFT_MODE=openai).")
-    key = api_key()
-    if not key:
-        raise HTTPException(503, "AI drafting is not configured. Ask your administrator to set OPENAI_API_KEY on the backend.")
+    local = mode() == "ollama"
+    if mode() not in {"openai", "ollama"}:
+        raise HTTPException(422, "AI drafting needs an AI model: set EMAIL_DRAFT_MODE=openai (with OPENAI_API_KEY) or "
+                                 "EMAIL_DRAFT_MODE=ollama (with OLLAMA_EMAIL_MODEL, e.g. qwen3.5:9b).")
+    key = "" if local else api_key()
+    if not local and not key:
+        raise HTTPException(503, NOT_CONFIGURED)
     request_input = json.dumps({
         "task": "revise_campaign_email" if refining or data.current_body.strip() else "new_campaign_email",
         "user_request": CAMPAIGN_REFINE.get(data.action) or text,
         "existing_subject": data.current_subject,
         "existing_message": data.current_body,
     })
-    payload = {"model": os.getenv("OPENAI_EMAIL_MODEL", "gpt-4.1-mini"), "store": False, "max_output_tokens": 1200,
-               "instructions": CAMPAIGN_INSTRUCTIONS, "input": request_input,
-               "text": {"format": {"type": "json_schema", "name": "email_draft", "strict": True, "schema": DRAFT_SCHEMA}}}
+    if local:  # the same local model as lead emails (Qwen 3.5 by default), with its JSON fixes (app/local_ai.py)
+        payload = {"model": local_ai.email_model(), "messages": local_messages(CAMPAIGN_INSTRUCTIONS, request_input),
+                   "format": DRAFT_SCHEMA, "stream": False, "think": False,
+                   "keep_alive": os.getenv("OLLAMA_KEEP_ALIVE", "30m"),
+                   "options": {"num_ctx": 8192, "num_predict": 1200, "temperature": 0.2}}
+    else:
+        payload = {"model": os.getenv("OPENAI_EMAIL_MODEL", "gpt-4.1-mini"), "store": False, "max_output_tokens": 1200,
+                   "instructions": CAMPAIGN_INSTRUCTIONS, "input": request_input,
+                   "text": {"format": {"type": "json_schema", "name": "email_draft", "strict": True, "schema": DRAFT_SCHEMA}}}
+    reply_text = await provider_text(provider_endpoint(local), payload, key, local, "campaign")
     try:
-        async with httpx.AsyncClient(timeout=40.0) as client:
-            response = await client.post("https://api.openai.com/v1/responses", headers={"Authorization": f"Bearer {key}"},
-                                         json=payload)
-    except httpx.TimeoutException:
-        raise HTTPException(504, "AI drafting took too long. Your email is unchanged; please try again.") from None
-    except httpx.RequestError:
-        raise HTTPException(502, "Cannot reach the AI service. Your email is unchanged; please try again.") from None
-    if response.status_code == 429:
-        raise HTTPException(429, "AI drafting is temporarily unavailable due to usage limits. Please try again later.")
-    if not response.is_success:
-        raise HTTPException(502, "The AI service could not generate a draft. Ask your administrator to check its API key and model access.")
-    try:
-        result = response.json()
-        content = [part for item in result.get("output", []) if item.get("type") == "message" for part in item.get("content", [])]
-        if any(part.get("type") == "refusal" for part in content):
-            raise HTTPException(422, "The AI service could not draft that request. Try describing the email differently.")
-        reply_text = "".join(part.get("text", "") for part in content if part.get("type") == "output_text")
         reply = ModelReply.model_validate_json(reply_text)
-    except HTTPException:
-        raise
     except (ValueError, TypeError, KeyError, ValidationError):
         raise HTTPException(502, "The AI service returned an unusable draft. Your email is unchanged; please try again.") from None
     if reply.outcome == "unsupported":

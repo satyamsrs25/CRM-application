@@ -213,6 +213,12 @@ def upgrade_database() -> None:
             kind VARCHAR(10) NOT NULL CHECK (kind IN ('text','image')), size_bytes INT NOT NULL, text TEXT, data BYTEA,
             created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"""))
         conn.execute(text("CREATE INDEX IF NOT EXISTS idx_assistant_files_user ON assistant_files (user_id)"))
+        # "Set your password" (new user) and Forgot password links: only a hash of each link's token (app/password_links.py)
+        conn.execute(text("""CREATE TABLE IF NOT EXISTS password_tokens (
+            id SERIAL PRIMARY KEY, user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            token_hash VARCHAR(64) NOT NULL UNIQUE, purpose VARCHAR(10) NOT NULL CHECK (purpose IN ('setup','reset')),
+            expires_at TIMESTAMP NOT NULL, used_at TIMESTAMP, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"""))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_password_tokens_user ON password_tokens (user_id)"))
         # Unqualified is now a closed outcome (not eligible, with a reason); Revisit has a date; Discovery its details
         for table, column, kind in (
             ("leads", "unqualified_reason", "VARCHAR(20)"), ("leads", "unqualified_notes", "TEXT"),

@@ -105,6 +105,22 @@ export function signInProblems({ email = "", password = "" }) {
   if (!password) problems.password = "Enter your password.";
   return problems;
 }
+// Set your password (a new user's link) and Reset your password (Forgot password): the same rule as the API's
+// strong_enough (8+ characters, with letters and numbers), and both boxes must match.
+export function newPasswordProblems({ password = "", confirm = "" }) {
+  const problems = {};
+  if (!password) problems.password = "Enter a new password.";
+  else if (password.length < 8 || !/[A-Za-z]/.test(password) || !/\d/.test(password))
+    problems.password = "Use at least 8 characters, with letters and numbers.";
+  if (!confirm) problems.confirm = "Enter the new password again.";
+  else if (password && confirm !== password) problems.confirm = "The passwords don't match.";
+  return problems;
+}
+// The token in a password link's address (#/set-password/<token>), or "" for any other page.
+export function passwordLinkToken(route = "") {
+  const match = /^\/set-password\/([A-Za-z0-9_-]{10,200})\/?$/.exec(route);
+  return match ? match[1] : "";
+}
 // Opportunity path: Opportunity -> Discovery -> Proposal -> Won, or Lost from any open stage
 export const OPPORTUNITY_STAGES = ["Opportunity", "Discovery", "Proposal", "Won", "Lost"];
 export const OPPORTUNITY_OPEN_STAGES = ["Opportunity", "Discovery", "Proposal"];
@@ -839,14 +855,16 @@ export function campaignProgress(campaign) {
 }
 export const CAMPAIGN_SUCCESS_CLOSE_MS = 2500; // every email sent: "All N emails sent" shows briefly, then the pop-up closes
 
-// New Campaign's "Help me write" (EmailDraftAssistant.jsx CampaignDraftAssistant). Campaign drafting uses OpenAI only
-// (backend/app/ai_email.py generate_campaign_draft): with any other drafting mode it isn't available and never falls
-// back to another provider. message: what a try to generate then says (nothing is requested); error: an actual error
+// New Campaign's "Help me write" (EmailDraftAssistant.jsx CampaignDraftAssistant). Campaign drafting uses the configured
+// provider, OpenAI or a local Ollama model (backend/app/ai_email.py generate_campaign_draft): in sample mode it isn't
+// available, and it never falls back to another provider. message: what a try to generate then says (nothing is requested); error: an actual error
 // loading the settings, shown as it is. settings: GET /api/emails/settings (null while loading).
 export const CAMPAIGN_AI_UNAVAILABLE = "AI drafting is currently unavailable. You can still write your email.";
 export function campaignDraftAvailability(settings) {
   if (!settings) return { available: false, message: "", error: "" };
-  if (settings.draft_mode === "openai" && settings.ai_drafting_enabled !== false) return { available: true, message: "", error: "" };
+  // OpenAI or a local Ollama model (Qwen 3.5 by default); sample mode can't write campaign emails
+  if (["openai", "ollama"].includes(settings.draft_mode) && settings.ai_drafting_enabled !== false)
+    return { available: true, message: "", error: "" };
   return { available: false, message: CAMPAIGN_AI_UNAVAILABLE, error: settings.settings_error || "" };
 }
 // A campaign message is a draft to refine once it has words besides "Hi {first_name}," and the sign-off with
