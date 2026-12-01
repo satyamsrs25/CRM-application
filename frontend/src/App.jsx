@@ -24,7 +24,10 @@ import { Icon } from "./ui";
 import { useWorkspace } from "./useWorkspace";
 
 const SESSION_KEY = "crm-session";
+const SESSION_ACTIVITY_KEY = "crm-last-activity";
 const SCOPE_KEY = "crm-home-scope";
+const SESSION_WARNING_MS = 30 * 60 * 1000;
+const SESSION_HEARTBEAT_MS = 5 * 60 * 1000;
 
 // The login (user + token) is remembered in this browser until Log Out or until the token expires.
 function loadSession() {
@@ -51,6 +54,110 @@ function saveSession(session) {
 }
 
 const readRoute = () => location.hash.slice(1) || "/";
+
+function SessionIdleMonitor({ idleTimeoutMinutes = 60 }) {
+  const idleTimeoutMs = Math.max(1, Number(idleTimeoutMinutes) || 60) * 60 * 1000;
+  const warningWindowMs = Math.min(SESSION_WARNING_MS, idleTimeoutMs / 2);
+  const warningAfterMs = idleTimeoutMs - warningWindowMs;
+  const lastActivity = React.useRef(Date.now());
+  const lastHeartbeat = React.useRef(Date.now());
+  const expired = React.useRef(false);
+  const [remainingMs, setRemainingMs] = useState(idleTimeoutMs);
+  const [warning, setWarning] = useState(false);
+
+  useEffect(() => {
+    const markActivity = (event) => {
+      // Interacting with the warning itself must not dismiss it; its explicit action renews the session.
+      if (event?.target?.closest?.("[data-session-warning]")) return;
+      const now = Date.now();
+      lastActivity.current = now;
+      setWarning(false);
+      try { localStorage.setItem(SESSION_ACTIVITY_KEY, String(now)); } catch { /* storage may be disabled */ }
+    };
+    const onOtherTabActivity = (event) => {
+      const stamp = Number(event.newValue);
+      if (event.key === SESSION_ACTIVITY_KEY && Number.isFinite(stamp) && stamp > lastActivity.current) {
+        lastActivity.current = stamp;
+        setWarning(false);
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") markActivity();
+    };
+    const events = ["pointerdown", "keydown", "touchstart", "wheel"];
+    events.forEach((name) => document.addEventListener(name, markActivity, true));
+    window.addEventListener("storage", onOtherTabActivity);
+    document.addEventListener("visibilitychange", onVisibility);
+
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      const idleFor = now - lastActivity.current;
+      if (idleFor >= idleTimeoutMs) {
+        if (!expired.current) {
+          expired.current = true;
+          window.dispatchEvent(new Event("crm-logout"));
+        }
+        return;
+      }
+      if (idleFor >= warningAfterMs) {
+        setWarning(true);
+        setRemainingMs(idleTimeoutMs - idleFor);
+      } else if (warning) {
+        setWarning(false);
+      }
+      // Keep the server's idle timer aligned with real user activity, including typing on a page
+      // that doesn't otherwise make an API call. Never heartbeat an idle tab.
+      if (idleFor < warningAfterMs && now - lastHeartbeat.current >= SESSION_HEARTBEAT_MS) {
+        lastHeartbeat.current = now;
+        api.me().catch(() => {});
+      }
+    }, 1000);
+
+    return () => {
+      window.clearInterval(timer);
+      events.forEach((name) => document.removeEventListener(name, markActivity, true));
+      window.removeEventListener("storage", onOtherTabActivity);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [idleTimeoutMs, warning, warningAfterMs]);
+
+  const staySignedIn = async () => {
+    const now = Date.now();
+    lastActivity.current = now;
+    lastHeartbeat.current = now;
+    try { localStorage.setItem(SESSION_ACTIVITY_KEY, String(now)); } catch { /* storage may be disabled */ }
+    try {
+      await api.me();
+      setWarning(false);
+    } catch {
+      // A 401 triggers the app's sign-out event; network errors leave the warning available for retry.
+    }
+  };
+  const signOut = () => {
+    api.logout().catch(() => {});
+    window.dispatchEvent(new Event("crm-logout"));
+  };
+
+  if (!warning) return null;
+  const minutes = Math.floor(remainingMs / 60000);
+  const seconds = Math.floor((remainingMs % 60000) / 1000);
+  return (
+    <div className="modal-backdrop session-warning-backdrop">
+      <section className="modal small-modal" role="dialog" aria-modal="true" aria-labelledby="session-warning-title" data-session-warning>
+        <header className="modal-header"><h2 id="session-warning-title">Are you still there?</h2></header>
+        <div className="modal-body">
+          <p>You haven&apos;t been active for {Math.ceil(warningAfterMs / 60000)} minutes. For your security, SalesTrack will sign you out in</p>
+          <p className="session-warning-countdown" aria-live="polite">{minutes}:{String(seconds).padStart(2, "0")}</p>
+          <p>Select <b>Stay signed in</b> to continue your session.</p>
+        </div>
+        <footer className="modal-footer">
+          <button type="button" className="sf-button" onClick={signOut}>Sign out</button>
+          <button type="button" className="sf-button brand" onClick={staySignedIn}>Stay signed in</button>
+        </footer>
+      </section>
+    </div>
+  );
+}
 
 // SalesTrack's server didn't answer (no network, timed out, a gateway page instead of the API): a connection problem,
 // never reported as "no access". The alert above it says what happened and offers Reload data.
@@ -119,23 +226,27 @@ export default function App() {
       <Login
         sessionExpired={sessionExpired}
         destination={linkDestination(readRoute())}
-        onLogin={(user, token) => {
+        onLogin={(user, token, idleTimeoutMinutes) => {
           setSessionExpired(false);
-          update({ user, token });
+          update({ user, token, idleTimeoutMinutes });
         }}
       />
     );
   return (
-    <Workspace
-      key={session.user.id}
-      user={session.user}
-      onLogout={() => {
-        window.location.hash = "/";
-        update(null);
-      }}
-      onSwitchAccount={() => update(null)} // signs out here only; the same link opens after the next sign-in
-      onUserChanged={(user) => update({ ...session, user })}
-    />
+    <>
+      <SessionIdleMonitor idleTimeoutMinutes={session.idleTimeoutMinutes} />
+      <Workspace
+        key={session.user.id}
+        user={session.user}
+        onLogout={() => {
+          api.logout().catch(() => {});
+          window.location.hash = "/";
+          update(null);
+        }}
+        onSwitchAccount={() => update(null)} // signs out here only; the same link opens after the next sign-in
+        onUserChanged={(user) => update({ ...session, user })}
+      />
+    </>
   );
 }
 

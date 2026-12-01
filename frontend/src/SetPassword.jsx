@@ -43,6 +43,10 @@ export default function SetPassword({ token, onDone }) {
     }
   };
   const setup = link?.purpose === "setup";
+  const liveProblems = newPasswordProblems(values);
+  const passwordRule = values.password
+    ? liveProblems.password || "Password meets all requirements."
+    : "At least 8 characters, including an uppercase letter, a number, and a special character.";
   const field = (name, id, label, autoComplete) => (
     <div className="signin-control">
       <label htmlFor={id}>{label}</label>
@@ -85,9 +89,9 @@ export default function SetPassword({ token, onDone }) {
             <form className="signin-form" onSubmit={submit} aria-busy={busy} noValidate>
               {error && <div className="signin-error" role="alert">{error}</div>}
               {field("password", "new-password", "New password", "new-password")}
-              <p id="new-password-rule" className="signin-rule">At least 8 characters, with letters and numbers.</p>
+              <p id="new-password-rule" className={`signin-rule${values.password && liveProblems.password ? " signin-password-invalid" : ""}`} role="status">{passwordRule}</p>
               {field("confirm", "confirm-password", "Confirm new password", "new-password")}
-              <button className="signin-submit" type="submit" disabled={busy}>{busy ? "Saving…" : setup ? "Set password" : "Reset password"}</button>
+              <button className="signin-submit" type="submit" disabled={busy || Boolean(liveProblems.password || liveProblems.confirm)}>{busy ? "Saving…" : setup ? "Set password" : "Reset password"}</button>
             </form>
           </>
         )}

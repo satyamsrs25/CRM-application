@@ -219,6 +219,19 @@ def upgrade_database() -> None:
             token_hash VARCHAR(64) NOT NULL UNIQUE, purpose VARCHAR(10) NOT NULL CHECK (purpose IN ('setup','reset')),
             expires_at TIMESTAMP NOT NULL, used_at TIMESTAMP, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"""))
         conn.execute(text("CREATE INDEX IF NOT EXISTS idx_password_tokens_user ON password_tokens (user_id)"))
+        # Login throttling: hashes email identifiers so registered and unknown addresses get the same lockout behavior.
+        conn.execute(text("""CREATE TABLE IF NOT EXISTS login_attempts (
+            email_hash VARCHAR(64) PRIMARY KEY, failed_attempts INT NOT NULL DEFAULT 0,
+            lockout_level INT NOT NULL DEFAULT 0, locked_until TIMESTAMP,
+            last_attempt_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"""))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_login_attempts_last_attempt ON login_attempts (last_attempt_at)"))
+        # Server-side sessions enforce idle timeout and explicit sign-out; tokens store only a random session id.
+        conn.execute(text("""CREATE TABLE IF NOT EXISTS auth_sessions (
+            session_hash VARCHAR(64) PRIMARY KEY, user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            issued_at TIMESTAMP NOT NULL, last_activity_at TIMESTAMP NOT NULL, expires_at TIMESTAMP NOT NULL,
+            revoked_at TIMESTAMP)"""))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions (user_id)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_auth_sessions_expires ON auth_sessions (expires_at)"))
         # Unqualified is now a closed outcome (not eligible, with a reason); Revisit has a date; Discovery its details
         for table, column, kind in (
             ("leads", "unqualified_reason", "VARCHAR(20)"), ("leads", "unqualified_notes", "TEXT"),

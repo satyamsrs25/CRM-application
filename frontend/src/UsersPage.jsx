@@ -11,18 +11,21 @@ import { dateTime } from "./format";
 import { Avatar, Icon, Pagination, usePaged } from "./ui";
 import { Th } from "./Filters";
 import { filterText } from "./listHelpers";
+import { newPasswordProblems } from "./domain";
 
 // People > Status column filter (the arrow in the column header, as on the other lists): All, Active or Inactive
 const STATUS_FILTER = { key: "status", label: "Status", options: [["active", "Active"], ["inactive", "Inactive"]] };
 
 const ROLES = ["Admin", "Manager", "Salesperson"];
 
-// A random temporary password with letters and numbers (no look-alike characters)
+// A random temporary password meeting the password policy (no look-alike characters).
 const generatePassword = () => {
-  const letters = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ";
+  const lower = "abcdefghjkmnpqrstuvwxyz";
+  const upper = "ABCDEFGHJKLMNPQRSTUVWXYZ";
   const digits = "23456789";
+  const symbols = "!@#$%";
   const pick = (set, n) => Array.from(crypto.getRandomValues(new Uint32Array(n)), (x) => set[x % set.length]).join("");
-  return pick(letters, 4) + pick(digits, 3) + pick(letters, 3);
+  return pick(upper, 1) + pick(lower, 3) + pick(digits, 3) + pick(symbols, 1);
 };
 
 // Temporary password field with Generate and Copy, used when adding a user and resetting a password
@@ -125,7 +128,7 @@ function useSave(close, notify) {
   return { busy, error, save };
 }
 
-const PASSWORD_HINT = "At least 8 characters, with letters and numbers.";
+const PASSWORD_HINT = "At least 8 characters, including an uppercase letter, a number, and a special character.";
 
 export function ChangePassword({ close, notify }) {
   const { busy, error, save } = useSave(close, notify);
@@ -138,7 +141,9 @@ export function ChangePassword({ close, notify }) {
       error={mismatch || error}
       submitLabel="Change password"
       onSubmit={(form) => {
-        if (form.get("new") !== form.get("confirm")) return setMismatch("The new passwords don't match.");
+        const passwordProblems = newPasswordProblems({ password: form.get("new"), confirm: form.get("confirm") });
+        if (passwordProblems.password || passwordProblems.confirm)
+          return setMismatch(passwordProblems.password || passwordProblems.confirm);
         setMismatch("");
         save(() => api.changePassword(form.get("current"), form.get("new")), "Your password was changed.");
       }}

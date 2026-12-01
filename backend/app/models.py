@@ -617,6 +617,31 @@ class PasswordToken(Base):
     created_at: Mapped[datetime | None] = mapped_column(server_default=func.now())
 
 
+class LoginAttempt(Base):
+    """Rate-limit login attempts by a keyed hash of the email, including addresses without an account."""
+
+    __tablename__ = "login_attempts"
+
+    email_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    failed_attempts: Mapped[int] = mapped_column(default=0, server_default="0")
+    lockout_level: Mapped[int] = mapped_column(default=0, server_default="0")
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime)
+    last_attempt_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
+class AuthSession(Base):
+    """Server-side session state for idle timeout and explicit sign-out."""
+
+    __tablename__ = "auth_sessions"
+
+    session_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    issued_at: Mapped[datetime] = mapped_column(DateTime)
+    last_activity_at: Mapped[datetime] = mapped_column(DateTime)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
 class SavedView(Base):
     """A user's own named list view (the Opportunities list for now): the built-in view it starts from, its filters, search
     and sort. Only its owner lists, renames or deletes it. It never widens what anyone sees: the records always come from

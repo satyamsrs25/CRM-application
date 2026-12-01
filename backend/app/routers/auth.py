@@ -6,24 +6,34 @@ Passwords are stored as bcrypt hashes. Login returns a token the app sends on ev
 """
 import os
 import re
-from datetime import datetime
+import hashlib
+import secrets
+from datetime import datetime, timedelta, timezone
 
 import bcrypt
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session, selectinload
 
 from app import mailer, password_links, schemas
 from app.constants import LEAD_OPEN_STAGES, OPPORTUNITY_OPEN_STAGES
 from app.database import get_db
 from app.models import Account, Contact, Lead, LeadTransfer, Opportunity, Task, User
-from app.models import ActivityLog, PasswordToken, RolePermission
+from app.models import ActivityLog, AuthSession, LoginAttempt, PasswordToken, RolePermission
 from app.security import (PERMISSION_GROUPS, PERMISSIONS, ROLES, acting_user, default_permissions, authenticate, make_token, require, require_admin, team_ids,
                           role_permissions, user_permissions)
 from app.services import get_or_404, log_activity, notify
 
 router = APIRouter(prefix="/api", tags=["Login and users"])
 protected = APIRouter(prefix="/api", tags=["Login and users"], dependencies=[Depends(authenticate)])
+
+LOGIN_ATTEMPT_LIMIT = 3
+LOGIN_LOCK_MINUTES = (5, 15, 30, 60)
+LOGIN_ATTEMPTS_RETENTION_DAYS = 30
+GENERIC_LOGIN_ERROR = "Wrong email or password. Check your details and try again."
+DUMMY_PASSWORD_HASH = bcrypt.hashpw(b"not-a-real-password", bcrypt.gensalt(rounds=10)).decode()
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
@@ -58,8 +68,11 @@ def check_password(password: str, stored: str | None) -> bool:
 
 
 def strong_enough(password: str) -> str:
-    if len(password) < 8 or not (re.search(r"[A-Za-z]", password) and re.search(r"\d", password)):
-        raise HTTPException(status_code=422, detail="Password must have at least 8 characters, with letters and numbers")
+    if (len(password) < 8 or not re.search(r"[A-Z]", password) or not re.search(r"\d", password)
+            or not re.search(r"[^A-Za-z0-9]", password)):
+        raise HTTPException(status_code=422, detail=(
+            "Password must have at least 8 characters, including an uppercase letter, a number, and a special character"
+        ))
     return password
 
 
@@ -99,6 +112,7 @@ def set_password(data: schemas.SetPassword, db: Session = Depends(get_db)):
         raise HTTPException(status_code=410 if row is not None else 404, detail=problem)
     user = db.get(User, row.user_id)
     user.password_hash = hash_password(strong_enough(data.password))
+    password_links.clear_login_attempts(db, user.email)
     row.used_at = password_links.now_utc()
     db.execute(update(PasswordToken).where(PasswordToken.user_id == user.id, PasswordToken.used_at.is_(None))
                .values(used_at=row.used_at))
@@ -110,12 +124,68 @@ def set_password(data: schemas.SetPassword, db: Session = Depends(get_db)):
 
 @router.post("/auth/login", response_model=schemas.LoginResponse)
 def login(data: schemas.LoginRequest, db: Session = Depends(get_db)):
-    user = db.scalar(select(User).where(User.email == data.email.strip().lower()))
-    if user is None or not check_password(data.password, user.password_hash):
-        raise HTTPException(status_code=401, detail="Wrong email or password")
-    if not user.is_active:
-        raise HTTPException(status_code=403, detail="This account is deactivated. Contact your Admin.")
-    return {"message": "Login successful", "user": with_permissions(db, user), "token": make_token(user.id)}
+    email = data.email.strip().lower()
+    now = datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
+    email_hash = password_links.login_attempt_key(email)
+    db.execute(delete(LoginAttempt).where(
+        LoginAttempt.last_attempt_at < now - timedelta(days=LOGIN_ATTEMPTS_RETENTION_DAYS)))
+    attempt = db.get(LoginAttempt, email_hash)
+    if attempt and attempt.locked_until and attempt.locked_until > now:
+        seconds = max(1, int((attempt.locked_until - now).total_seconds() + 0.999))
+        minutes = max(1, (seconds + 59) // 60)
+        raise HTTPException(status_code=429,
+                            detail=f"Too many sign-in attempts. Wait {minutes} minute(s), or use Forgot password.",
+                            headers={"Retry-After": str(seconds)})
+
+    user = db.scalar(select(User).where(User.email == email))
+    stored_hash = user.password_hash if user and user.password_hash and not user.password_hash.startswith("!unset:") else DUMMY_PASSWORD_HASH
+    password_ok = check_password(data.password, stored_hash)
+    if user is None or not user.is_active or not password_ok:
+        if db.bind.dialect.name == "postgresql":
+            ensure_attempt = pg_insert(LoginAttempt).values(email_hash=email_hash, failed_attempts=0,
+                                                              lockout_level=0, last_attempt_at=now).on_conflict_do_nothing(
+                                                                  index_elements=[LoginAttempt.email_hash])
+            db.execute(ensure_attempt)
+        elif db.bind.dialect.name == "sqlite":
+            ensure_attempt = sqlite_insert(LoginAttempt).values(email_hash=email_hash, failed_attempts=0,
+                                                                  lockout_level=0, last_attempt_at=now).on_conflict_do_nothing(
+                                                                      index_elements=[LoginAttempt.email_hash])
+            db.execute(ensure_attempt)
+        attempt = db.scalar(select(LoginAttempt).where(LoginAttempt.email_hash == email_hash).with_for_update())
+        if attempt.locked_until and attempt.locked_until <= now:
+            attempt.locked_until = None
+            attempt.failed_attempts = 0
+        attempt.failed_attempts += 1
+        attempt.last_attempt_at = now
+        if attempt.failed_attempts >= LOGIN_ATTEMPT_LIMIT:
+            lock_minutes = LOGIN_LOCK_MINUTES[min(attempt.lockout_level, len(LOGIN_LOCK_MINUTES) - 1)]
+            attempt.lockout_level = min(attempt.lockout_level + 1, len(LOGIN_LOCK_MINUTES) - 1)
+            attempt.failed_attempts = 0
+            attempt.locked_until = now + timedelta(minutes=lock_minutes)
+            db.commit()
+            raise HTTPException(status_code=429,
+                                detail=f"Too many sign-in attempts. Wait {lock_minutes} minutes, or use Forgot password.",
+                                headers={"Retry-After": str(lock_minutes * 60)})
+        db.commit()
+        raise HTTPException(status_code=401, detail=GENERIC_LOGIN_ERROR)
+
+    password_links.clear_login_attempts(db, email)
+    session_id = secrets.token_urlsafe(32)
+    now = datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
+    # Keep the session table bounded without doing a cleanup scan on every API request.
+    db.execute(delete(AuthSession).where(
+        (AuthSession.expires_at < now - timedelta(days=30)) |
+        (AuthSession.revoked_at.is_not(None) & (AuthSession.revoked_at < now - timedelta(days=30)))
+    ))
+    absolute_hours = max(1, float(os.getenv("TOKEN_HOURS", "12")))
+    db.add(AuthSession(
+        session_hash=hashlib.sha256(session_id.encode()).hexdigest(), user_id=user.id,
+        issued_at=now, last_activity_at=now, expires_at=now + timedelta(hours=absolute_hours),
+    ))
+    db.commit()
+    return {"message": "Login successful", "user": with_permissions(db, user),
+            "token": make_token(user.id, session_id),
+            "idle_timeout_minutes": max(1, int(float(os.getenv("TOKEN_IDLE_MINUTES", "60"))))}
 
 
 def with_permissions(db: Session, user: User) -> schemas.UserOut:
@@ -127,6 +197,16 @@ def with_permissions(db: Session, user: User) -> schemas.UserOut:
 def me(db: Session = Depends(get_db)):
     """The logged-in user and their permissions (the app calls this to check the saved login is still valid)."""
     return with_permissions(db, db.get(User, acting_user().id))
+
+
+@protected.post("/auth/logout")
+def logout(db: Session = Depends(get_db)):
+    """Revoke this browser's server-side session."""
+    session = db.get(AuthSession, acting_user().session_hash)
+    if session and session.revoked_at is None:
+        session.revoked_at = datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
+        db.commit()
+    return {"message": "Signed out"}
 
 
 @protected.put("/auth/me", response_model=schemas.UserOut)
@@ -149,6 +229,7 @@ def change_my_password(data: schemas.PasswordChange, db: Session = Depends(get_d
     if not check_password(data.current_password, user.password_hash):
         raise HTTPException(status_code=400, detail="Current password is wrong")
     user.password_hash = hash_password(strong_enough(data.new_password))
+    password_links.clear_login_attempts(db, user.email)
     db.commit()
     return {"message": "Password changed"}
 

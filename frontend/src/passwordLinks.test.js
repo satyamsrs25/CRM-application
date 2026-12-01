@@ -5,12 +5,12 @@ import { readFileSync } from "node:fs";
 import { newPasswordProblems, passwordLinkToken } from "./domain.js";
 
 test("New password: same rule as the API, and both boxes must match", () => {
-  assert.deepEqual(newPasswordProblems({ password: "Neha2026go", confirm: "Neha2026go" }), {});
+  assert.deepEqual(newPasswordProblems({ password: "Neha2026!go", confirm: "Neha2026!go" }), {});
   assert.equal(newPasswordProblems({ password: "", confirm: "" }).password, "Enter a new password.");
   assert.match(newPasswordProblems({ password: "short1", confirm: "short1" }).password, /at least 8/);
-  assert.match(newPasswordProblems({ password: "lettersonly", confirm: "lettersonly" }).password, /letters and numbers/);
-  assert.match(newPasswordProblems({ password: "12345678", confirm: "12345678" }).password, /letters and numbers/);
-  assert.equal(newPasswordProblems({ password: "Neha2026go", confirm: "Neha2026gx" }).confirm, "The passwords don't match.");
+  assert.match(newPasswordProblems({ password: "manip@123", confirm: "manip@123" }).password, /uppercase letter/);
+  assert.match(newPasswordProblems({ password: "Neha2026", confirm: "Neha2026" }).password, /special character/);
+  assert.equal(newPasswordProblems({ password: "Neha2026!go", confirm: "Neha2026!gx" }).confirm, "The passwords don't match.");
 });
 
 test("Password link: the token comes only from #/set-password/<token>", () => {

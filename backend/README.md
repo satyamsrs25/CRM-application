@@ -175,6 +175,7 @@ see `.env.example` in the main folder):
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | The default Admin created on the first start |
 | `SECRET_KEY` | Signs the login tokens (set your own) |
 | `TOKEN_HOURS` | How long a login lasts (default 12) |
+| `TOKEN_IDLE_MINUTES` | Sign out after this many minutes without authenticated API activity (default 60) |
 | `APP_URL` | Link to the app inside notification emails |
 | `CHECK_INTERVAL_SECONDS` | How often reminders are checked (default 60, 0 = off) |
 

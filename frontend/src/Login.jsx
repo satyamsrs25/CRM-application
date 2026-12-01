@@ -41,8 +41,8 @@ export default function Login({ onLogin, sessionExpired = false, destination = n
     }
     setBusy(true);
     try {
-      const { user, token } = await api.login(values.email, values.password);
-      onLogin(user, token);
+      const { user, token, idle_timeout_minutes } = await api.login(values.email, values.password);
+      onLogin(user, token, idle_timeout_minutes);
     } catch (err) {
       setError(
         /wrong email or password/i.test(err.message)
@@ -130,7 +130,8 @@ export function SignInLayout({ children }) {
 // Forgot password: emails a one-time reset link to the account's registered address. The answer is the same whether or
 // not the email has an account (the API never says which).
 function ForgotPassword({ initialEmail = "", onBack }) {
-  const [email, setEmail] = useState(initialEmail);
+  const email = initialEmail.trim();
+  const hasEmail = Boolean(email);
   const [problem, setProblem] = useState("");
   const [error, setError] = useState("");
   const [sent, setSent] = useState("");
@@ -161,15 +162,19 @@ function ForgotPassword({ initialEmail = "", onBack }) {
         </>
       ) : (
         <>
-          <p className="signin-intro">Enter your registered email address and we&apos;ll email you a link to choose a new password.</p>
+          <p className="signin-intro">
+            {hasEmail
+              ? "The reset link can only be requested for the email you entered on the sign-in screen. To use a different account, go back and change the sign-in email first."
+              : "No email was entered. Go back to sign in and enter the email registered to your account first."}
+          </p>
           <form className="signin-form" onSubmit={submit} aria-busy={busy} noValidate>
             {error && <div id="forgot-error" className="signin-error" role="alert">{error}</div>}
             <div className="signin-control">
               <label htmlFor="forgot-email">Email address</label>
-              <div className={`signin-field${problem ? " invalid" : ""}`}><LoginIcon name="mail"/><input id="forgot-email" type="email" placeholder="you@company.com" autoComplete="username" value={email} onChange={(e) => (setEmail(e.target.value), setProblem(""))} required disabled={busy} autoFocus aria-invalid={problem ? true : undefined} aria-describedby={problem ? "forgot-email-problem" : undefined}/></div>
+              <div className={`signin-field${problem ? " invalid" : ""}`}><LoginIcon name="mail"/><input id="forgot-email" type="email" placeholder="you@company.com" autoComplete="username" value={email} readOnly required disabled={busy} autoFocus aria-invalid={problem ? true : undefined} aria-describedby={problem ? "forgot-email-problem" : undefined}/></div>
               {problem && <p id="forgot-email-problem" className="signin-field-problem">{problem}</p>}
             </div>
-            <button className="signin-submit" type="submit" disabled={busy}>{busy ? "Sending…" : "Email me a reset link"}</button>
+            <button className="signin-submit" type="submit" disabled={busy || !hasEmail}>{busy ? "Sending…" : "Email me a reset link"}</button>
             <button className="signin-forgot signin-back" type="button" onClick={onBack} disabled={busy}>Back to sign in</button>
           </form>
         </>

@@ -2676,6 +2676,17 @@ a.pill:hover {
 .small-modal {
   width: min(520px, 100%);
 }
+.session-warning-backdrop {
+  z-index: 1000;
+}
+.session-warning-countdown {
+  margin: 12px 0;
+  color: var(--brand);
+  font-size: 30px;
+  font-weight: 700;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
 .check-field {
   display: flex;
   align-items: center;

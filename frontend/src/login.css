@@ -41,6 +41,9 @@
 .signin-label-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
 .signin-field { display: flex; align-items: center; gap: 10px; min-height: 46px; margin-top: 6px; padding: 0 14px; border: 1px solid #d7dbe2; border-radius: 10px; background: #fff; color: #7b7e85; box-shadow: 0 1px 3px #18264404; }
 .signin-field input { width: 100%; min-width: 0; height: 44px; padding: 0; border: 0; outline: 0; background: transparent; font-size: 15px; color: #182644; }
+.signin-field input[type="password"]::-ms-reveal,
+.signin-field input[type="password"]::-ms-clear,
+.signin-field input[type="password"]::-webkit-password-reveal-button { display: none !important; width: 0; height: 0; }
 .signin-field input::placeholder { color: #878990; opacity: 1; }
 /* Edge adds its own reveal (eye) and clear buttons to password fields: the app's Show / Hide password button is the
    only one here */
@@ -98,3 +101,4 @@
 .signin-back { align-self: center; margin-top: 2px; }
 .signin-after { width: 100%; margin-top: 16px; }
 .signin-rule { margin: -8px 0 0; color: #747780; font-size: 12px; }
+.signin-password-invalid { color: #b52a20; }

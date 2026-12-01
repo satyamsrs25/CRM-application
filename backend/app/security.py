@@ -23,16 +23,17 @@ import json
 import logging
 import os
 import time
+from datetime import datetime, timedelta, timezone
 from contextvars import ContextVar
 from dataclasses import dataclass
 
 from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import Lead, User
+from app.models import AuthSession, Lead, User
 
 log = logging.getLogger("crm.security")
 
@@ -119,22 +120,22 @@ def _unb64(text: str) -> bytes:
     return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
 
 
-def make_token(user_id: int) -> str:
+def make_token(user_id: int, session_id: str) -> str:
     hours = float(os.getenv("TOKEN_HOURS", "12"))
-    payload = _b64(json.dumps({"uid": user_id, "exp": int(time.time() + hours * 3600)}).encode())
+    payload = _b64(json.dumps({"uid": user_id, "sid": session_id, "exp": int(time.time() + hours * 3600)}).encode())
     signature = _b64(hmac.new(_secret(), payload.encode(), hashlib.sha256).digest())
     return f"{payload}.{signature}"
 
 
-def read_token(token: str) -> int | None:
-    """The user id in a valid, unexpired token; otherwise None."""
+def read_token(token: str) -> dict | None:
+    """Claims in a valid, unexpired token; otherwise None."""
     try:
         payload, signature = token.split(".")
         expected = _b64(hmac.new(_secret(), payload.encode(), hashlib.sha256).digest())
         if not hmac.compare_digest(signature, expected):
             return None
         data = json.loads(_unb64(payload))
-        return int(data["uid"]) if data["exp"] > time.time() else None
+        return data if data["exp"] > time.time() and data.get("sid") else None
     except (ValueError, KeyError, TypeError):
         return None
 
@@ -147,6 +148,7 @@ class Acting:
     full_name: str
     email: str
     permissions: frozenset = frozenset()
+    session_hash: str = ""
 
     def can(self, permission: str) -> bool:
         return permission in self.permissions
@@ -170,12 +172,29 @@ async def authenticate(request: Request, credentials: HTTPAuthorizationCredentia
     """Dependency on every protected API: checks the token and remembers the user for this request.
     (async on purpose: the user is then visible to the sync endpoint that runs after it.)"""
     token = credentials.credentials if credentials else request.query_params.get("token", "")
-    user_id = read_token(token) if token else None
+    claims = read_token(token) if token else None
+    user_id = int(claims["uid"]) if claims else None
+    session_id = str(claims["sid"]) if claims else ""
+    session_hash = hashlib.sha256(session_id.encode()).hexdigest() if session_id else ""
     user = db.get(User, user_id) if user_id is not None else None
     if user is None or not user.is_active:
         raise HTTPException(status_code=401, detail="Please log in again", headers={"WWW-Authenticate": "Bearer"})
+    now = datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0)
+    idle_minutes = max(1, int(float(os.getenv("TOKEN_IDLE_MINUTES", "60"))))
+    refreshed = db.execute(update(AuthSession).where(
+        AuthSession.session_hash == session_hash,
+        AuthSession.user_id == user.id,
+        AuthSession.revoked_at.is_(None),
+        AuthSession.expires_at > now,
+        AuthSession.last_activity_at > now - timedelta(minutes=idle_minutes),
+    ).values(last_activity_at=now))
+    if refreshed.rowcount != 1:
+        db.rollback()
+        raise HTTPException(status_code=401, detail="Your session expired. Please log in again",
+                            headers={"WWW-Authenticate": "Bearer"})
+    db.commit()
     acting = Acting(id=user.id, role=user.role, full_name=user.full_name, email=user.email,
-                    permissions=frozenset(user_permissions(db, user)))
+                    permissions=frozenset(user_permissions(db, user)), session_hash=session_hash)
     _acting.set(acting)
     return acting
 

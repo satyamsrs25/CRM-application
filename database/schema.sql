@@ -8,6 +8,8 @@
 
 -- Drop in reverse order so the script can be re-run (CASCADE also drops the home page views)
 DROP TABLE IF EXISTS password_tokens CASCADE;
+DROP TABLE IF EXISTS auth_sessions CASCADE;
+DROP TABLE IF EXISTS login_attempts CASCADE;
 DROP TABLE IF EXISTS saved_views CASCADE;
 DROP TABLE IF EXISTS assistant_files CASCADE;
 DROP TABLE IF EXISTS assistant_conversations CASCADE;
@@ -573,6 +575,26 @@ CREATE TABLE password_tokens (
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX idx_password_tokens_user ON password_tokens (user_id);
+-- Rate limits sign-in attempts without storing submitted email addresses.
+CREATE TABLE login_attempts (
+  email_hash      VARCHAR(64) PRIMARY KEY,
+  failed_attempts INT NOT NULL DEFAULT 0,
+  lockout_level   INT NOT NULL DEFAULT 0,
+  locked_until    TIMESTAMP,
+  last_attempt_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX idx_login_attempts_last_attempt ON login_attempts (last_attempt_at);
+-- Active login sessions: idle timeout, absolute expiry, and server-side sign-out.
+CREATE TABLE auth_sessions (
+  session_hash      VARCHAR(64) PRIMARY KEY,
+  user_id           INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  issued_at         TIMESTAMP NOT NULL,
+  last_activity_at  TIMESTAMP NOT NULL,
+  expires_at        TIMESTAMP NOT NULL,
+  revoked_at        TIMESTAMP
+);
+CREATE INDEX idx_auth_sessions_user ON auth_sessions (user_id);
+CREATE INDEX idx_auth_sessions_expires ON auth_sessions (expires_at);
 -- Saved list views (Opportunities > Save as View): each user's own; filters are stored as choices ("This month")
 CREATE TABLE saved_views (
   id         SERIAL PRIMARY KEY,

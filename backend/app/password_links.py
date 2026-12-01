@@ -10,19 +10,32 @@
   out who has an account. At most one reset email per user per RESET_COOLDOWN_SECONDS.
 """
 import hashlib
+import hmac
+from html import escape as html_escape
 import os
 import secrets
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
 from app import mailer
-from app.models import PasswordToken, User
+from app.models import LoginAttempt, PasswordToken, User
 
 SETUP = "setup"
 RESET = "reset"
 RESET_COOLDOWN_SECONDS = 60
+
+
+def login_attempt_key(email: str) -> str:
+    """Keep attempt records private while applying the same throttle to registered and unknown emails."""
+    pepper = os.getenv("SECRET_KEY", "salestrack-dev-secret-change-me").encode()
+    normalized = (email or "").strip().lower().encode()
+    return hmac.new(pepper, normalized, hashlib.sha256).hexdigest()
+
+
+def clear_login_attempts(db: Session, email: str) -> None:
+    db.execute(delete(LoginAttempt).where(LoginAttempt.email_hash == login_attempt_key(email)))
 
 LINK_INVALID = "This link is not valid. Ask for a new one from the sign-in page (Forgot password?)."
 LINK_USED = "This link was already used. Sign in with your password, or ask for a new link from Forgot password?."
@@ -81,6 +94,42 @@ def _lifetime_text(purpose: str) -> str:
     return f"{int(minutes)} minutes" if minutes % 60 else (f"{int(minutes // 60)} hour" + ("s" if minutes != 60 else ""))
 
 
+def _password_email_html(first_name: str, email: str, intro: str, link: str, button: str,
+                         lifetime: str, safety_note: str) -> str:
+    """Outlook-friendly HTML for the setup and reset messages; action labels and URLs stay caller-controlled."""
+    esc = html_escape
+    return f'''<!doctype html>
+<html lang="en"><body style="margin:0;padding:0;background:#f2f5f9;font-family:Arial,Helvetica,sans-serif;color:#202b3c">
+<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="background:#f2f5f9">
+  <tr><td align="center" style="padding:32px 12px">
+    <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="600" style="width:100%;max-width:600px;background:#ffffff;border:1px solid #e2e8f0;border-radius:8px">
+      <tr><td style="padding:22px 32px;background:#0868c9;color:#ffffff;font-size:20px;font-weight:bold">SalesTrack</td></tr>
+      <tr><td style="padding:32px">
+        <h1 style="margin:0 0 20px;font-size:24px;line-height:1.3;color:#152238">{esc(button)}</h1>
+        <p style="margin:0 0 16px;font-size:15px;line-height:1.6">Hello {esc(first_name)},</p>
+        <p style="margin:0 0 20px;font-size:15px;line-height:1.6">{esc(intro)}</p>
+        <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="margin:0 0 20px;background:#f7f9fc;border:1px solid #e3e9f1">
+          <tr><td style="padding:14px 16px;font-size:13px;line-height:1.5;color:#526174">Account email</td></tr>
+          <tr><td style="padding:0 16px 14px;font-size:15px;line-height:1.5;font-weight:bold;color:#202b3c">{esc(email)}</td></tr>
+        </table>
+        <p style="margin:0 0 20px;font-size:14px;line-height:1.6;color:#526174">This secure link works once and expires in {esc(lifetime)}.</p>
+        <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 22px">
+          <tr><td align="center" bgcolor="#0868c9" style="border-radius:6px">
+            <a href="{esc(link)}" style="display:inline-block;padding:13px 22px;color:#ffffff;text-decoration:none;font-size:15px;font-weight:bold">{esc(button)}</a>
+          </td></tr>
+        </table>
+        <p style="margin:0 0 12px;font-size:13px;line-height:1.6;color:#526174">{esc(safety_note)}</p>
+        <p style="margin:0;font-size:13px;line-height:1.6;color:#526174">If the button doesn&apos;t work, copy and paste this address into your browser:<br>
+          <a href="{esc(link)}" style="color:#0868c9;word-break:break-all">{esc(link)}</a>
+        </p>
+      </td></tr>
+      <tr><td style="padding:18px 32px;border-top:1px solid #e8edf3;font-size:12px;line-height:1.5;color:#718096">This is an automated message from SalesTrack. Please do not reply.</td></tr>
+    </table>
+  </td></tr>
+</table>
+</body></html>'''
+
+
 def send_setup_link(db: Session, user: User) -> None:
     """Welcome email for a new user (or a fresh copy from the Admin): a link to set their own password.
     No password is ever emailed."""
@@ -91,10 +140,11 @@ def send_setup_link(db: Session, user: User) -> None:
     details = (f"Username: {user.email}\n\nSet your password with the button below. "
                f"The link works once and expires in {_lifetime_text(SETUP)}. "
                "If it expires, use Forgot password? on the sign-in page to get a new one.")
-    why = "This is an automatic email. Please don't reply to it."
+    why = "If you weren't expecting a SalesTrack account, contact your administrator."
     body = f"Hi {name},\n\n{intro}\n\n{details}\n\nSet your password: {link}\n\n{why}"
     mailer.queue(db, user.email, mailer.title_case("[SalesTrack] Your account is ready"), body,
-                 html=mailer.notification_html(name, f"{intro}\n\n{details}", link, why, button="Set your password"))
+                 html=_password_email_html(name, user.email, intro, link, "Set your password",
+                                           _lifetime_text(SETUP), why))
 
 
 def send_reset_link(db: Session, user: User) -> None:
@@ -104,10 +154,11 @@ def send_reset_link(db: Session, user: User) -> None:
     intro = "We received a request to reset your SalesTrack CRM password."
     details = (f"Username: {user.email}\n\nChoose a new password with the button below. "
                f"The link works once and expires in {_lifetime_text(RESET)}.")
-    why = "If you didn't ask for this, you can ignore this email: your password stays the same."
+    why = "If you didn't request this change, ignore this email. Your password will stay the same. Never share this link."
     body = f"Hi {name},\n\n{intro}\n\n{details}\n\nReset your password: {link}\n\n{why}"
     mailer.queue(db, user.email, mailer.title_case("[SalesTrack] Reset your password"), body,
-                 html=mailer.notification_html(name, f"{intro}\n\n{details}", link, why, button="Reset your password"))
+                 html=_password_email_html(name, user.email, intro, link, "Reset your password",
+                                           _lifetime_text(RESET), why))
 
 
 def send_link_for(db: Session, user: User) -> str:

@@ -7,6 +7,7 @@ is still saved but never emailed. Logged in the Activity Log.
 """
 import secrets
 import string
+import re
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy import func, select
@@ -40,11 +41,12 @@ SAMPLE = "Full Name,Email,Role\nPriya Menon,priya.menon@srsconsultinginc.com,Sal
 
 
 def temporary_password() -> str:
-    """10 characters with letters and numbers (the user changes it after logging in)."""
-    while True:
-        value = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(10))
-        if any(c.isalpha() for c in value) and any(c.isdigit() for c in value):
-            return value
+    """A 10-character temporary password meeting the same policy as normal password setup."""
+    chars = [secrets.choice(string.ascii_uppercase), secrets.choice(string.ascii_lowercase),
+             *(secrets.choice(string.digits) for _ in range(3)), secrets.choice("!@#$%"),
+             *(secrets.choice(string.ascii_lowercase) for _ in range(4))]
+    secrets.SystemRandom().shuffle(chars)
+    return "".join(chars)
 
 
 @router.post("/import")
@@ -87,9 +89,10 @@ async def import_users(file: UploadFile = File(...), dry_run: bool = Form(True),
             problem = f"{email} is not a company email (" + " or ".join("@" + d for d in domains) + ")"
         elif role is None:
             problem = f"Role '{raw.get('role')}' is not Salesperson, Manager or Admin"
-        elif password and (len(password) < 8 or not (any(c.isalpha() for c in password)
-                                                       and any(c.isdigit() for c in password))):
-            problem = "Password must have at least 8 characters, with letters and numbers"
+        elif password and (len(password) < 8 or not re.search(r"[A-Z]", password)
+                           or not re.search(r"\d", password) or not re.search(r"[^A-Za-z0-9]", password)):
+            problem = ("Password must have at least 8 characters, including an uppercase letter, a number, "
+                       "and a special character")
         if problem:
             errors.append({"row": number_in_file, "reason": problem})
         elif email in taken:

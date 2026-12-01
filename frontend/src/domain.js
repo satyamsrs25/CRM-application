@@ -105,13 +105,12 @@ export function signInProblems({ email = "", password = "" }) {
   if (!password) problems.password = "Enter your password.";
   return problems;
 }
-// Set your password (a new user's link) and Reset your password (Forgot password): the same rule as the API's
-// strong_enough (8+ characters, with letters and numbers), and both boxes must match.
+// Password setup/reset links: keep this aligned with the API's strong_enough rule.
 export function newPasswordProblems({ password = "", confirm = "" }) {
   const problems = {};
   if (!password) problems.password = "Enter a new password.";
-  else if (password.length < 8 || !/[A-Za-z]/.test(password) || !/\d/.test(password))
-    problems.password = "Use at least 8 characters, with letters and numbers.";
+  else if (password.length < 8 || !/[A-Z]/.test(password) || !/\d/.test(password) || !/[^A-Za-z0-9]/.test(password))
+    problems.password = "Use at least 8 characters, including an uppercase letter, a number, and a special character.";
   if (!confirm) problems.confirm = "Enter the new password again.";
   else if (password && confirm !== password) problems.confirm = "The passwords don't match.";
   return problems;

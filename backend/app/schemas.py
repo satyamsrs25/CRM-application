@@ -130,7 +130,7 @@ class ForgotPassword(BaseModel):
 class SetPassword(BaseModel):
     """The page a password link opens: the link's token and the new password (typed twice in the app)."""
     token: str = Field(..., min_length=1, max_length=200)
-    password: str = Field(..., max_length=128)
+    password: str = Field(..., min_length=8, max_length=128)
 
 
 class PasswordChange(BaseModel):
@@ -153,6 +153,7 @@ class LoginResponse(BaseModel):
     message: str
     user: UserOut
     token: str  # send as "Authorization: Bearer <token>" on every request
+    idle_timeout_minutes: int = 60
 
 
 # ---------- History, tasks, notes (shown on record pages) ----------

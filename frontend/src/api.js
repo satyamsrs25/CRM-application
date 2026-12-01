@@ -384,6 +384,7 @@ export const api = {
       method: "POST",
       body: { email: email.trim(), password },
     }),
+  logout: () => apiRequest("/auth/logout", { method: "POST" }),
   // Forgot password and the password-link page (no login needed)
   forgotPassword: (email) => apiRequest("/auth/forgot-password", { method: "POST", body: { email: email.trim() } }),
   checkPasswordLink: (token) => apiRequest(`/auth/password-link/${encodeURIComponent(token)}`),
