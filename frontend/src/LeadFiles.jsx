@@ -31,9 +31,12 @@ const OBJECTS = {
     sample: SAMPLE_LEADS,
     intro: "Import leads from an Excel (.xlsx) or CSV file.",
     rules: [
-      "Required: First Name or Last Name (either is enough), and Company",
-      "Phone is optional; Region (Country) is the country: a name, a code like IN, or +91 (State or Region stays the state)",
-      "Email must match the company website",
+      "Required: First Name and Company",
+      "Names: at least 2 letters, letters only (spaces, hyphens, apostrophes and dots are fine)",
+      "Phone is optional; a given one must be valid for the row's Region (Country), India when blank",
+      "Region (Country) is the country: a name, a code like IN, or +91 (State or Region stays the state)",
+      "Email must be a valid address (name@company.com) and match the company website",
+      "Rows with an invalid name, phone or email are skipped and listed with the reason; extra spaces are removed",
       "Emails already in the CRM are skipped",
       "Leads start at New, in the Unassigned Pool",
     ],
@@ -608,7 +611,7 @@ export function UploadUsers({ onClose, onDone, notify }) {
     >
       <p className="upload-intro">Add many users from an Excel (.xlsx) or CSV file.</p>
       <ul className="upload-rules">
-        {["Required: Full Name, Email", "Role: Salesperson (default), Manager or Admin", "Company emails only", "Each user gets a welcome email"].map((rule) => (
+        {["Required: Full Name, Email", "Role: Salesperson (default), Manager or Admin", "Company emails only", "Each user gets an email with a link to set their password"].map((rule) => (
           <li key={rule}>{rule}</li>
         ))}
       </ul>

@@ -67,6 +67,7 @@ class UserOut(Out):
     email_assignments: bool = True
     email_reminders: bool = True
     team_access: bool = False
+    password_set: bool = True  # False until a new user sets it from their link (the Users page says "Invite pending")
     created_at: datetime | None = None
     role_changed_at: datetime | None = None
     access_changed_at: datetime | None = None
@@ -87,7 +88,9 @@ class UserCreate(BaseModel):
     """Admin adds a user (there is no public sign up)."""
     full_name: UserFullName = Field(..., min_length=2, max_length=100)
     email: str = Field(..., max_length=255)
-    password: str = Field(..., min_length=8, max_length=128)
+    # Not needed: the user gets an email with a link to set their own password (app/password_links.py). A password
+    # sent here (older screens, scripts) is still saved, but it is never emailed.
+    password: str | None = Field(None, min_length=8, max_length=128)
     role: UserRole = "Salesperson"
     reports_to_id: int | None = None  # a Salesperson's Manager (a Manager adding someone: always themselves)
 
@@ -119,9 +122,15 @@ class PermissionChange(BaseModel):
     allowed: bool
 
 
-class PasswordReset(BaseModel):
-    """Admin sets a new password for a user."""
-    password: str = Field(..., min_length=8, max_length=128)
+class ForgotPassword(BaseModel):
+    """Sign-in page > Forgot password?: the account's email."""
+    email: str = Field(..., max_length=255)
+
+
+class SetPassword(BaseModel):
+    """The page a password link opens: the link's token and the new password (typed twice in the app)."""
+    token: str = Field(..., min_length=1, max_length=200)
+    password: str = Field(..., max_length=128)
 
 
 class PasswordChange(BaseModel):

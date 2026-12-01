@@ -306,20 +306,21 @@ def csv_file(rows, name="followups.csv"):
 
 def test_upload_keeps_linkedin_and_other_descriptions_without_making_them_up(client):
     rows = [["First Name", "Last Name", "Company", "Email", "Person Linkedin Url", "Lead Source", "Lead Source Details"],
-            ["Ana", "Upload1", "Up One", "ana.up1@example.test", "linkedin.com/in/ana-up1", "LinkedIn", ""],
-            ["Ben", "Upload2", "Up Two", "ben.up2@example.test", "", "linkedin", ""],
-            ["Cy", "Upload3", "Up Three", "cy.up3@example.test", "", "Other", "  Partner list  "],
-            ["Di", "Upload4", "Up Four", "di.up4@example.test", "", "Other", ""],
-            ["", "Upload5", "Up Five", "eve.up5@example.test", "", "", ""]]
+            ["Ana", "UploadOne", "Up One", "ana.up1@example.test", "linkedin.com/in/ana-up1", "LinkedIn", ""],
+            ["Ben", "UploadTwo", "Up Two", "ben.up2@example.test", "", "linkedin", ""],
+            ["Cy", "UploadThree", "Up Three", "cy.up3@example.test", "", "Other", "  Partner list  "],
+            ["Di", "UploadFour", "Up Four", "di.up4@example.test", "", "Other", ""],
+            ["", "UploadFive", "Up Five", "eve.up5@example.test", "", "", ""]]
     done = client.post("/api/leads/import", files=csv_file(rows), data={"dry_run": "false"}).json()
-    assert done["created"] == 5, done  # uploads keep their own rules: no row is skipped for these
+    # a missing source detail or LinkedIn URL never skips a row; a missing First Name does (upload rules, issue 3)
+    assert done["created"] == 4, done
+    assert [(e["row"], e["reason"]) for e in done["errors"]] == [(6, "First Name is missing")]
     assert any("Lead Source is LinkedIn but the row has no valid LinkedIn profile URL" in w["reason"] for w in done["warnings"])
     with db_session() as db:
         got = {l.last_name: (l.source, l.source_detail, l.first_name)
                for l in db.scalars(select(Lead).where(Lead.last_name.like("Upload%")))}
-    assert got == {"Upload1": ("LinkedIn", None, "Ana"), "Upload2": ("LinkedIn", None, "Ben"),
-                   "Upload3": ("Other", "Partner list", "Cy"), "Upload4": ("Other", None, "Di"),
-                   "Upload5": ("Upload", None, None)}
+    assert got == {"UploadOne": ("LinkedIn", None, "Ana"), "UploadTwo": ("LinkedIn", None, "Ben"),
+                   "UploadThree": ("Other", "Partner list", "Cy"), "UploadFour": ("Other", None, "Di")}
 
 
 def test_download_includes_the_source_details(client):

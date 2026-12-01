@@ -7,6 +7,7 @@
 -- =====================================================
 
 -- Drop in reverse order so the script can be re-run (CASCADE also drops the home page views)
+DROP TABLE IF EXISTS password_tokens CASCADE;
 DROP TABLE IF EXISTS saved_views CASCADE;
 DROP TABLE IF EXISTS assistant_files CASCADE;
 DROP TABLE IF EXISTS assistant_conversations CASCADE;
@@ -561,6 +562,17 @@ CREATE TABLE assistant_files (
   created_at      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX idx_assistant_files_user ON assistant_files (user_id);
+-- "Set your password" (new user) and Forgot password links: only the SHA-256 of each link's token is kept
+CREATE TABLE password_tokens (
+  id         SERIAL PRIMARY KEY,
+  user_id    INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  token_hash VARCHAR(64) NOT NULL UNIQUE,
+  purpose    VARCHAR(10) NOT NULL CHECK (purpose IN ('setup','reset')),
+  expires_at TIMESTAMP NOT NULL,
+  used_at    TIMESTAMP,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX idx_password_tokens_user ON password_tokens (user_id);
 -- Saved list views (Opportunities > Save as View): each user's own; filters are stored as choices ("This month")
 CREATE TABLE saved_views (
   id         SERIAL PRIMARY KEY,

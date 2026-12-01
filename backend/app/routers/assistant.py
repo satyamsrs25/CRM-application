@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 from app import assistant, assistant_store as store
 from app.database import get_db
 from app.models import AssistantConversation, AssistantFile
-from app.security import acting_user
+from app.security import acting_user, require_admin
 
 router = APIRouter(prefix="/api/assistant", tags=["AI Assistant"])
 
@@ -47,10 +47,36 @@ def require_enabled():
 
 
 @router.get("/status")
-def status():
-    """Is the assistant switched on? (The page shows a setup message when it isn't.)"""
+def status(check: bool = False):
+    """Is the assistant switched on? (The page shows a setup message when it isn't.)
+    check=true also verifies the setup (Admin): for Ollama, that it is reachable and the model is installed and can use
+    tools; the email drafting model is checked too. Problems come back as clear messages."""
     cfg = assistant.settings()
-    return {"enabled": assistant.enabled(), "model": cfg["model"], "provider": cfg["provider"]}
+    out = {"enabled": assistant.enabled(), "model": cfg["model"], "provider": cfg["provider"]}
+    if check:
+        require_admin("check the AI setup")
+        out["check"] = assistant_check(cfg)
+    return out
+
+
+def assistant_check(cfg: dict) -> dict:
+    from app import ai_email, local_ai
+
+    if cfg["provider"] == "ollama":
+        result = {"assistant": local_ai.check(cfg["model"], tools=True, url=cfg["base_url"])}
+    else:
+        result = {"assistant": {"ok": bool(cfg["key"]), "model": cfg["model"],
+                                "problems": [] if cfg["key"] else ["OPENAI_API_KEY is not set (or set OLLAMA_MODEL to use a "
+                                                                   "local model)."]}}
+    mode = ai_email.mode()
+    if mode == "ollama":
+        result["email_drafting"] = local_ai.check(local_ai.email_model(), tools=False)
+    else:
+        ready = mode == "sample" or bool(ai_email.api_key())
+        result["email_drafting"] = {"ok": ready, "mode": mode, "problems": [] if ready else [
+            "Email drafting uses OpenAI but OPENAI_API_KEY is not set. Set it, or EMAIL_DRAFT_MODE=ollama for a local model."]}
+    result["ok"] = all(part["ok"] for part in result.values() if isinstance(part, dict))
+    return result
 
 
 # ---------- saved chats (history panel) ----------

@@ -122,7 +122,7 @@ def test_every_role_uploads_into_the_pool_and_existing_owners_stay(client, team,
     assert all(t not in ("Leads assigned to you", "Leads created for your team") for u in (PRIYA, RAVI) for t, _ in bell(u))
     # duplicate detection still sees pooled leads
     again = login_as(client, RAVI).post("/api/leads/import", data={"dry_run": "true"}, files={
-        "file": ("again.csv", b"Last Name,Company,Email\nAgain,Pool Synthetic Co,seller0@pool-synthetic.example\n", "text/csv")})
+        "file": ("again.csv", b"First Name,Last Name,Company,Email\nAna,Again,Pool Synthetic Co,seller0@pool-synthetic.example\n", "text/csv")})
     assert again.json()["duplicates"] == 1
 
 

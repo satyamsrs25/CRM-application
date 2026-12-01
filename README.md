@@ -176,7 +176,8 @@ email, tasks and reminders, notifications, lead conversion, closing a deal, and 
 
 **Administration**
 - User management: create users, assign roles, reset passwords, deactivate users and transfer their records.
-- Welcome email with login details for new users; self-service profile and password change.
+- Welcome email with a one-time link to set the password (no password is ever emailed); self-service profile and
+  password change; **Forgot password?** on the sign-in page emails a one-time reset link (expires in 60 minutes).
 
 ## Tech stack
 
@@ -391,7 +392,8 @@ See [backend/README.md](backend/README.md) and [frontend/README.md](frontend/REA
 - Production email requires a Microsoft 365 mailbox (SMTP or Graph with an Azure app registration).
 - Campaign emails are plain text; a mailbox can send to about 2,000 external recipients a day.
 - Customer replies are not synced back into the CRM.
-- Self-service password reset is not available; passwords are reset by an Admin.
+- Password links (new user setup: 72 hours, Forgot password: 60 minutes) work once; change the times with
+  `PASSWORD_SETUP_HOURS` / `PASSWORD_RESET_MINUTES`. Links open `APP_URL`, so set it to the address people use.
 
 **Roadmap**
 - AI assistant to draft follow-up emails from a previous conversation
@@ -472,14 +474,23 @@ sends an email or changes the CRM.
 
 ### Test email drafting locally with Ollama
 
-Install and run `qwen3.5:9b` in Ollama. For Docker Desktop on macOS, set these in the root `.env`:
+Install and run `qwen3.5:9b` in Ollama (`ollama pull qwen3.5:9b`). For Docker Desktop, set these in the root `.env`:
 
 ```dotenv
-EMAIL_DRAFT_MODE=ollama
+OLLAMA_MODEL=qwen3.5:9b          # AI Assistant
+EMAIL_DRAFT_MODE=ollama          # lead email drafts and campaign drafts
 OLLAMA_BASE_URL=http://host.docker.internal:11434
-OLLAMA_EMAIL_MODEL=qwen3.5:9b
+OLLAMA_EMAIL_MODEL=qwen3.5:9b    # optional: defaults to OLLAMA_MODEL
 OLLAMA_KEEP_ALIVE=30m
 ```
+
+Check the setup as the Admin: `GET /api/assistant/status?check=true` says whether Ollama is reachable, the model is
+installed and it supports tools, with a clear message for each problem.
+
+Qwen 3.5 on Ollama has known quirks that the backend handles (`backend/app/local_ai.py`): it can ignore the JSON
+format when thinking is off (the JSON is pulled out of the reply, and the model is asked once more if there is none),
+it can leave its reasoning in the reply (removed), and it sometimes writes a tool call as text instead of calling the
+tool (read and run). Campaign drafts use the local model too.
 
 Run `docker compose up -d --build`, reopen New Email, choose **Help me write**, describe the email, and click the blue arrow.
 The local model needs no OpenAI key; email drafting in Ollama mode does not read or send that key.

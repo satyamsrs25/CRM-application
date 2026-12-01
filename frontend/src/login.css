@@ -94,3 +94,7 @@
 .signin-forgot { color: #0176d3; }
 /* a record link opened while signed out (an assignment email's Open in SalesTrack): signing in goes straight to it */
 .signin-destination { margin: 14px 0 0; padding: 10px 12px; border: 1px solid #b9d7f5; border-radius: 10px; color: #0b4a8b; background: #eef6ff; font-size: 14px; line-height: 1.45; }
+/* Forgot password / Set your password (SetPassword.jsx) */
+.signin-back { align-self: center; margin-top: 2px; }
+.signin-after { width: 100%; margin-top: 16px; }
+.signin-rule { margin: -8px 0 0; color: #747780; font-size: 12px; }

@@ -313,7 +313,9 @@ function NewUser({ admin, me, managers, close, notify }) {
       onSubmit={(form) =>
         save(
           () => api.createUser(Object.fromEntries(form)),
-          (user) => `${user.full_name} was added as ${user.role}${user.reports_to_name ? ` in ${user.reports_to_name}'s team` : ""}.`,
+          (user) =>
+            `${user.full_name} was added as ${user.role}${user.reports_to_name ? ` in ${user.reports_to_name}'s team` : ""}. ` +
+            `A link to set their password was emailed to ${user.email}.`,
         )
       }
     >
@@ -329,8 +331,10 @@ function NewUser({ admin, me, managers, close, notify }) {
         </span>
         <input name="email" type="email" required autoComplete="off" placeholder="name@srsconsultinginc.com" />
       </label>
-      <PasswordField label="Temporary Password" />
-      <p className="field-hint">{PASSWORD_HINT} It's emailed to the user, who can change it after signing in.</p>
+      <p className="field-hint">
+        The user gets an email with a link to set their own password. The link works once and expires in 72 hours;
+        you can send a new one from the user&apos;s menu (Resend setup link).
+      </p>
       {admin ? (
         <>
           <label className="field">
@@ -356,20 +360,26 @@ function NewUser({ admin, me, managers, close, notify }) {
   );
 }
 
+// Reset password: emails the user a one-time link to choose a new password (the Admin never sets or sees it). A user
+// who hasn't set a password yet (invite pending) gets a fresh setup link instead. Earlier links stop working.
 function ResetPassword({ target, close, notify }) {
   const { busy, error, save } = useSave(close, notify);
+  const pending = target.password_set === false;
   return (
     <Dialog
-      title={`Reset Password for ${target.full_name}`}
-      subtitle="The new password is emailed to the user."
+      title={pending ? `Resend Setup Link to ${target.full_name}` : `Reset Password for ${target.full_name}`}
+      subtitle={`A one-time link is emailed to ${target.email}.`}
       onClose={() => close()}
       busy={busy}
       error={error}
-      submitLabel="Reset password"
-      onSubmit={(form) => save(() => api.resetPassword(target.id, form.get("password")), `Password reset for ${target.full_name}.`)}
+      submitLabel={pending ? "Send setup link" : "Send reset link"}
+      onSubmit={() => save(() => api.resetPassword(target.id), (res) => res.message)}
     >
-      <PasswordField label="New Password" autoFocus />
-      <p className="field-hint">{PASSWORD_HINT}</p>
+      <p className="field-hint">
+        {pending
+          ? "They haven't set a password yet. The new link expires in 72 hours; any earlier link stops working."
+          : "They choose their own new password from the link, which expires in 60 minutes. Their current password keeps working until then."}
+      </p>
     </Dialog>
   );
 }
@@ -575,11 +585,17 @@ function PeopleTab({ user, data, reload, notify, onSelfChanged }) {
     if (admin) {
       items.push(
         { label: "Edit details", onClick: () => setDialog({ type: "edit", target: u }) },
-        { label: "Reset password", onClick: () => setDialog({ type: "reset", target: u }) },
         { label: "Transfer leads", onClick: () => setDialog({ type: "transfer", target: u }) },
       );
     } else if (mine) {
       items.push({ label: "Transfer leads", onClick: () => setDialog({ type: "transfer", target: u }) });
+    }
+    // Reset password emails a reset link (or a fresh setup link while the invite is pending); earlier links stop working
+    if ((admin || mine) && u.is_active && !self) {
+      items.splice(admin ? 1 : 0, 0, {
+        label: u.password_set === false ? "Resend setup link" : "Reset password",
+        onClick: () => setDialog({ type: "reset", target: u }),
+      });
     }
     if (u.role === "Salesperson" && u.is_active && can(user, "grant_team_access")) {
       if (items.length) items.push("-");
@@ -691,6 +707,11 @@ function PeopleTab({ user, data, reload, notify, onSelfChanged }) {
                   </td>
                   <td>
                     <span className={`pill ${u.is_active ? "pill-ok" : "pill-off"}`}>{u.is_active ? "Active" : "Inactive"}</span>
+                    {u.is_active && u.password_set === false && (
+                      <span className="pill pill-warn" title="They haven't set their password from the welcome email yet">
+                        Invite pending
+                      </span>
+                    )}
                   </td>
                   <td className="num">{openLeadsCell(u)}</td>
                   <td className="actions-col">{items.length ? <RowMenu label={`Actions for ${u.full_name}`} items={items} /> : null}</td>

@@ -44,7 +44,7 @@ def test_people_count_matches_my_open_leads_including_uploads(client):
     new_lead(client)
     new_lead(client)
     # uploads go to the Unassigned Pool: they count for nobody (not the uploader, not the owner sent with them)
-    upload(client, RAVI, [[f"Up{i}", f"Loaded{i}", "Upload Synthetic Co", f"up{i}@upload-synthetic.example"] for i in range(3)])
+    upload(client, RAVI, [[f"Up{alpha(i)}", f"Loaded{alpha(i)}", "Upload Synthetic Co", f"up{i}@upload-synthetic.example"] for i in range(3)])
     assert counts(client) == {RAVI: 2} and my_open_total(client, RAVI) == 2
     assert counts(client, PRIYA) == {RAVI: 2}
     # once assigned, uploaded leads nobody has worked on are in My Open Leads, so in the People count too

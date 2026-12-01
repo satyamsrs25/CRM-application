@@ -177,13 +177,14 @@ def test_only_admin_manages_users(client):
     for user_id in (1, 2):
         login_as(client, user_id)
         assert client.put("/api/users/2", json={"role": "Manager"}).status_code == 403
-        assert client.put("/api/users/2/password", json={"password": "Reset2026"}).status_code == 403
+        assert client.put("/api/users/2/password").status_code == 403
         assert client.post("/api/users/2/transfer", json={"to_user_id": 1}).status_code == 403
     login_as(client, 3)
     # the Admin can change name, email and role
     assert client.put("/api/users/2", json={"role": "Salesperson", "full_name": "Ravi K"}).json()["full_name"] == "Ravi K"
-    assert client.put("/api/users/2/password", json={"password": "Reset2026"}).status_code == 200
-    assert client.post("/api/auth/login", json={"email": "ravi@crm.test", "password": "Reset2026"}).status_code == 200
+    # Reset password emails a reset link; the current password keeps working until the user picks a new one
+    assert "reset link was emailed to ravi@crm.test" in client.put("/api/users/2/password").json()["message"]
+    assert client.post("/api/auth/login", json={"email": "ravi@crm.test", "password": "Password@123"}).status_code == 200
     # the Admin can't lock themselves out, and there is always an active Admin
     assert client.put("/api/users/3", json={"role": "Manager"}).status_code == 400
     assert client.put("/api/users/3", json={"is_active": False}).status_code == 400
@@ -327,10 +328,14 @@ def test_new_user_and_password_reset_are_emailed(client, outbox):
     client.post("/api/users", json={"full_name": "Samhit E", "email": "samhit@company.com", "password": "Start2026"})
     mail = outbox[-1]
     assert mail["to"] == ["samhit@company.com"] and mail["subject"] == "[SalesTrack] Your Account Is Ready"
-    assert "Username: samhit@company.com" in mail["body"] and "Temporary password: Start2026" in mail["body"]
+    # a one-time link to set the password; the password itself is never emailed
+    assert "Username: samhit@company.com" in mail["body"] and "/#/set-password/" in mail["body"]
+    assert "Start2026" not in mail["body"] and "Temporary password" not in mail["body"]
     assert "as Salesperson" in mail["body"]
-    client.put("/api/users/2/password", json={"password": "Reset2026"})
-    assert outbox[-1]["to"] == ["ravi@crm.test"] and "Temporary password: Reset2026" in outbox[-1]["body"]
+    client.put("/api/users/2/password")  # the Admin's Reset password: a reset link, never a password
+    reset = outbox[-1]
+    assert reset["to"] == ["ravi@crm.test"] and reset["subject"] == "[SalesTrack] Reset Your Password"
+    assert "/#/set-password/" in reset["body"] and "Temporary password" not in reset["body"]
     # nothing is sent when the user can't be created
     count = len(outbox)
     assert client.post("/api/users", json={"full_name": "X Y", "email": "samhit@company.com", "password": "Start2026"}).status_code == 409

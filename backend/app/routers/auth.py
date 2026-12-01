@@ -13,11 +13,11 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, selectinload
 
-from app import mailer, schemas
+from app import mailer, password_links, schemas
 from app.constants import LEAD_OPEN_STAGES, OPPORTUNITY_OPEN_STAGES
 from app.database import get_db
 from app.models import Account, Contact, Lead, LeadTransfer, Opportunity, Task, User
-from app.models import ActivityLog, RolePermission
+from app.models import ActivityLog, PasswordToken, RolePermission
 from app.security import (PERMISSION_GROUPS, PERMISSIONS, ROLES, acting_user, default_permissions, authenticate, make_token, require, require_admin, team_ids,
                           role_permissions, user_permissions)
 from app.services import get_or_404, log_activity, notify
@@ -61,6 +61,51 @@ def strong_enough(password: str) -> str:
     if len(password) < 8 or not (re.search(r"[A-Za-z]", password) and re.search(r"\d", password)):
         raise HTTPException(status_code=422, detail="Password must have at least 8 characters, with letters and numbers")
     return password
+
+
+# ---------- password links (no login needed): new user's "set your password", and Forgot password ----------
+
+FORGOT_SENT = ("If that email belongs to an active SalesTrack account, a link to reset the password is on its way. "
+               "Check your inbox (and spam folder).")
+
+
+@router.post("/auth/forgot-password")
+def forgot_password(data: schemas.ForgotPassword, db: Session = Depends(get_db)):
+    """Emails a one-time reset link to an active user's registered address. The answer is the same whether or not the
+    email has an account, so this can't be used to find out who has one."""
+    email = data.email.strip().lower()
+    if not EMAIL_RE.match(email):
+        raise HTTPException(status_code=422, detail="Enter a valid email address")
+    password_links.request_reset(db, email)
+    db.commit()  # the email goes out after the commit (mailer outbox)
+    return {"message": FORGOT_SENT}
+
+
+@router.get("/auth/password-link/{token}")
+def check_password_link(token: str, db: Session = Depends(get_db)):
+    """The set-password page checks its link first, so an expired or used link says so before anything is typed."""
+    row, problem = password_links.find(db, token)
+    if problem:
+        raise HTTPException(status_code=410 if row is not None else 404, detail=problem)
+    user = db.get(User, row.user_id)
+    return {"purpose": row.purpose, "email": user.email, "full_name": user.full_name, "expires_at": row.expires_at}
+
+
+@router.post("/auth/set-password")
+def set_password(data: schemas.SetPassword, db: Session = Depends(get_db)):
+    """Sets the password from a setup or reset link. The link then stops working, and so do the user's other links."""
+    row, problem = password_links.find(db, data.token)
+    if problem:
+        raise HTTPException(status_code=410 if row is not None else 404, detail=problem)
+    user = db.get(User, row.user_id)
+    user.password_hash = hash_password(strong_enough(data.password))
+    row.used_at = password_links.now_utc()
+    db.execute(update(PasswordToken).where(PasswordToken.user_id == user.id, PasswordToken.used_at.is_(None))
+               .values(used_at=row.used_at))
+    log_activity(db, user.id, "Password set" if row.purpose == password_links.SETUP else "Password reset by user",
+                 user.full_name, "from the emailed link")
+    db.commit()
+    return {"message": "Your password was set. Sign in with your email and new password.", "email": user.email}
 
 
 @router.post("/auth/login", response_model=schemas.LoginResponse)
@@ -120,24 +165,6 @@ def list_users(include_inactive: bool = False, db: Session = Depends(get_db)):
 
 # ---------- Admin: users ----------
 
-def account_email(db: Session, user: User, password: str, *, new: bool) -> None:
-    """Welcome email (new user) or password-reset email, sent from the CRM mailbox after the save."""
-    link = mailer.app_link("/")
-    name = mailer.person_name(user.full_name)
-    if new:
-        subject = "[SalesTrack] Your account is ready"
-        intro = f"An account was created for you in SalesTrack CRM as {user.role}."
-    else:
-        subject = "[SalesTrack] Your password was reset"
-        intro = "Your SalesTrack CRM password was reset by your Admin."
-    details = (f"Username: {user.email}\nTemporary password: {password}\n\n"
-               "Please change this password after you log in: click your profile picture (top right) > Change Password.")
-    why = "This is an automatic email. Please don't reply to it."
-    body = f"Hi {name},\n\n{intro}\n\n{mailer.BUTTON_LABEL}: {link}\n{details}\n\n{why}"
-    mailer.queue(db, user.email, mailer.title_case(subject), body,
-                 html=mailer.notification_html(name, f"{intro}\n\n{details}", link, why))
-
-
 def active_admins(db: Session) -> int:
     return db.scalar(select(func.count(User.id)).where(User.role == "Admin", User.is_active.is_(True)))
 
@@ -167,7 +194,8 @@ def require_team_member(db: Session, user: User):
 @protected.post("/users", response_model=schemas.UserOut, status_code=status.HTTP_201_CREATED)
 def create_user(data: schemas.UserCreate, db: Session = Depends(get_db)):
     """Admin adds a Manager, Salesperson or another Admin; a Manager (Manage own team) adds a Salesperson to their
-    own team. They get a welcome email with their login details. Every add is in the Admin's Activity Log."""
+    own team. They get a welcome email with a one-time link to set their own password (no password is emailed).
+    Every add is in the Admin's Activity Log."""
     me = acting_user()
     if me.can("manage_users"):
         manager = check_manager(db, data.reports_to_id) if data.role == "Salesperson" else None
@@ -180,12 +208,12 @@ def create_user(data: schemas.UserCreate, db: Session = Depends(get_db)):
     email = check_user_email(data.email)
     if db.scalar(select(User.id).where(User.email == email)) is not None:
         raise HTTPException(status_code=409, detail="A user with this email already exists")
-    user = User(full_name=" ".join(data.full_name.split()), email=email,
-                password_hash=hash_password(strong_enough(data.password)), role=data.role,
+    password_hash = hash_password(strong_enough(data.password)) if data.password else password_links.unusable_password_hash()
+    user = User(full_name=" ".join(data.full_name.split()), email=email, password_hash=password_hash, role=data.role,
                 reports_to_id=manager.id if manager else None)
     db.add(user)
     db.flush()
-    account_email(db, user, data.password, new=True)  # sent after the save succeeds
+    password_links.send_setup_link(db, user)  # "set your password" link, sent after the save succeeds
     team = f" • Reports to {manager.full_name}" if manager else ""
     log_activity(db, me.id, "User added", user.full_name, f"{user.role} • {user.email}{team}"
                  + (" • added by their Manager" if not me.can("manage_users") else ""))
@@ -261,15 +289,28 @@ def update_user(user_id: int, data: schemas.UserUpdate, db: Session = Depends(ge
 
 
 @protected.put("/users/{user_id}/password")
-def reset_password(user_id: int, data: schemas.PasswordReset, db: Session = Depends(get_db)):
-    """Admin sets a new password (e.g. the user forgot it)."""
-    me = require_admin("reset passwords")
+def reset_password(user_id: int, db: Session = Depends(get_db)):
+    """Admin's Reset password: emails the user a one-time link to choose a new password (no password is set by the
+    Admin or emailed). A user who hasn't set a password yet gets a fresh setup link instead."""
+    require_admin("reset passwords")
+    return send_password_link(user_id, db)
+
+
+@protected.post("/users/{user_id}/password-link")
+def send_password_link(user_id: int, db: Session = Depends(get_db)):
+    """Reset password (Admin, or the user's Manager with Manage own team): a reset link for a user with a password, or a
+    fresh setup link for one who hasn't set theirs (e.g. the welcome link expired). Earlier links stop working."""
     user = get_or_404(db, User, user_id, "User")
-    user.password_hash = hash_password(strong_enough(data.password))
-    account_email(db, user, data.password, new=False)
-    log_activity(db, me.id, "Password reset", user.full_name)
+    me = require_team_member(db, user)
+    if not user.is_active:
+        raise HTTPException(status_code=400, detail=f"{user.full_name} is deactivated. Activate them first.")
+    if user.id == me.id:
+        raise HTTPException(status_code=400, detail="To change your own password, use Change Password in your profile menu.")
+    reset = user.password_set
+    message = password_links.send_link_for(db, user)
+    log_activity(db, me.id, "Password reset link sent" if reset else "Password setup link sent", user.full_name, user.email)
     db.commit()
-    return {"message": f"Password reset for {user.full_name}. The new password was emailed to {user.email}."}
+    return {"message": message}
 
 
 @protected.post("/users/{user_id}/transfer")

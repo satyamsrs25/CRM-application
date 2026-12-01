@@ -299,25 +299,29 @@ def leads_by_email():
         return {l.email: l for l in s.query(Lead)}
 
 
-def test_an_upload_needs_a_first_or_last_name_and_keeps_the_names_as_given(client):
-    """Base 8c419f5 skipped a row without a last name, or with a last name that has no letter ("..."); it never checked
-    the first name. Now either name is enough; a given last name is still checked the same way, and nothing the file
-    gives is dropped."""
+def test_an_upload_needs_a_valid_first_name_and_keeps_the_names_as_given(client):
+    """Upload rules (Phase 2 issue 3, confirmed with QA): First Name is required, as on the New Lead form, with 2+ letters
+    and letters only; Last Name is optional and follows the same rule when given. A bad row is skipped with its reason;
+    nothing the file gives is dropped from the rows that are uploaded."""
     body = upload(client, ["First Name", "Last Name", "Company", "Email"], [
-        ["Arjun", "", "Name Synthetic Co", "arjun@name-synthetic.example"],     # first name only
-        ["", "Menon", "Name Synthetic Co", "menon@name-synthetic.example"],     # last name only
+        ["Arjun", "", "Name Synthetic Co", "arjun@name-synthetic.example"],     # first name only: fine
+        ["", "Menon", "Name Synthetic Co", "menon@name-synthetic.example"],     # last name only: skipped
         ["", "", "Name Synthetic Co", "nobody@name-synthetic.example"],         # no name: skipped
-        ["Dev", "...", "Name Synthetic Co", "dev@name-synthetic.example"],      # a last name with no letter: skipped, as before
-        ["X1", "", "Name Synthetic Co", "x1@name-synthetic.example"],           # the first name isn't checked, as before
+        ["Dev", "...", "Name Synthetic Co", "dev@name-synthetic.example"],      # a last name with no letter: skipped
+        ["X1", "", "Name Synthetic Co", "x1@name-synthetic.example"],           # digits in the first name: skipped
+        ["J", "Rao", "Name Synthetic Co", "j@name-synthetic.example"],          # a one-letter first name: skipped
+        ["Mary-Ann", "D'Souza", "Name Synthetic Co", "mary@name-synthetic.example"],  # hyphens, apostrophes: fine
     ])
-    assert body["created"] == 3
-    assert [(e["row"], e["reason"]) for e in body["errors"]] == [
-        (4, "Name is missing (a first or last name)"), (5, "Enter a last name with at least one letter.")]
+    assert body["created"] == 2
+    reasons = {e["row"]: e["reason"] for e in body["errors"]}
+    assert reasons[3] == reasons[4] == "First Name is missing"
+    assert reasons[5].startswith("Last name '...' is not valid: use letters only")
+    assert reasons[6].startswith("First name 'X1' is not valid: use letters only")
+    assert reasons[7] == "First name 'J' is too short: use at least 2 letters."
     assert body["warnings"] == []  # no name part was left out
     got = {email: (l.first_name, l.last_name, l.name) for email, l in leads_by_email().items()}
     assert got == {"arjun@name-synthetic.example": ("Arjun", "", "Arjun"),
-                   "menon@name-synthetic.example": (None, "Menon", "Menon"),
-                   "x1@name-synthetic.example": ("X1", "", "X1")}
+                   "mary@name-synthetic.example": ("Mary-Ann", "D'Souza", "Mary-Ann D'Souza")}
 
 
 def test_a_file_with_only_a_first_name_column_is_accepted(client):

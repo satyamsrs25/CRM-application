@@ -6,7 +6,7 @@ import pytest
 from openpyxl import Workbook, load_workbook
 
 from app import mailer
-from tests.conftest import login_as
+from tests.conftest import alpha, login_as
 
 TASK = {"title": "Synthetic follow-up task", "due_date": "2030-01-15T10:00:00"}  # every stage change needs one
 
@@ -79,35 +79,37 @@ def test_delete_lead_by_owner_manager_admin_only(client, outbox):
 def test_upload_preview_then_import(client, outbox):
     new_lead(client, email="ben@orbit.example")  # Ben is already an open lead
     preview = client.post("/api/leads/import", files=csv_file(APOLLO), data={"dry_run": "true"}).json()
-    # Cara's email is wrong: she is still uploaded, with the email left blank for the salesperson to fill in
-    assert preview["rows"] == 5 and preview["ready"] == 2 and preview["duplicates"] == 2 and preview["invalid"] == 1
-    assert preview["with_blanks"] == 1 and "email 'not-an-email' is not valid" in preview["warnings"][0]["reason"]
+    # Cara's email is wrong: her row is skipped and listed with the reason (upload rules, issue 3)
+    assert preview["rows"] == 5 and preview["ready"] == 1 and preview["duplicates"] == 2 and preview["invalid"] == 2
+    cara = next(e for e in preview["errors"] if e["row"] == 5)
+    assert cara["type"] == "Invalid" and "Email 'not-an-email' is not a valid email address" in cara["reason"]
+    assert preview["with_blanks"] == 0
     assert "Seniority" in preview["columns_ignored"]
     assert preview["preview"][0]["location"] == "Austin, Texas, United States"
     assert preview["preview"][0]["employees"] == 250 and preview["preview"][0]["annual_revenue"] == 12500000
     assert client.get("/api/leads").json().__len__() == 1  # nothing saved yet
     sent = len(outbox)
     done = client.post("/api/leads/import", files=csv_file(APOLLO), data={"dry_run": "false"}).json()
-    assert done["created"] == 2
+    assert done["created"] == 1
     assert [l["last_name"] for l in client.get("/api/leads").json()] == ["Menon"]  # uploads stay out of the lists
     # uploads go to the Unassigned Pool: not Ravi's (he uploaded them: Created By), so not in My Open Leads; All Open
     # Leads lists the open pool too, without contact details
     assert {l["last_name"] for l in client.get("/api/leads/page", params={"view": "my_open"}).json()["items"]} == {"Menon"}
-    assert {l["last_name"] for l in client.get("/api/leads/page").json()["items"]} == {"Menon", "Iyer", "Diaz"}
+    assert {l["last_name"] for l in client.get("/api/leads/page").json()["items"]} == {"Menon", "Iyer"}
     pooled = client.get("/api/leads/page", params={"view": "unassigned"}).json()
-    assert pooled["total"] == 2 and all(l["contact_hidden"] and l["email"] is None for l in pooled["items"])
+    assert pooled["total"] == 1 and all(l["contact_hidden"] and l["email"] is None for l in pooled["items"])
     page = login_as(client, 1).get("/api/leads/page", params={"view": "uploaded"}).json()  # a Manager sees them
-    assert page["total"] == 2
+    assert page["total"] == 1
     asha = next(l for l in page["items"] if l["last_name"] == "Iyer")
     assert asha["uploaded_from"] == "apollo.csv"
     # uploaded leads are in the normal open-leads list too
-    assert {l["last_name"] for l in client.get("/api/leads/page").json()["items"]} == {"Menon", "Iyer", "Diaz"}
+    assert {l["last_name"] for l in client.get("/api/leads/page").json()["items"]} == {"Menon", "Iyer"}
     assert asha["linkedin_url"] == "https://linkedin.com/in/asha" and asha["owner_id"] is None and asha["stage"] == "New"
     assert (asha["created_by_id"], asha["in_pool"], asha["assigned_at"]) == (2, True, None)
     assert len(outbox) == sent  # no welcome emails for uploaded leads
     assert client.get(f"/api/leads/{asha['id']}").json()["tasks"] == []  # and no automatic tasks
     log = login_as(client, 3).get("/api/activity-log").json()[0]
-    assert log["action"] == "Leads uploaded" and log["by"] == "Ravi Kumar" and "2 created (1 with notes)" in log["details"]
+    assert log["action"] == "Leads uploaded" and log["by"] == "Ravi Kumar" and "1 created (0 with notes)" in log["details"]
 
 
 def test_upload_excel_and_admin_uploads_go_to_the_pool(client, outbox):
@@ -154,7 +156,8 @@ def test_download_needs_reason_is_tracked_and_respects_access(client, outbox):
 
 
 def test_leads_list_page_views_search_and_sort(client, outbox):
-    rows = [["Last Name", "Company", "Title"]] + [[f"Lead{i}", f"Co{i}", "CTO" if i % 2 else "CFO"] for i in range(5)]
+    rows = [["First Name", "Last Name", "Company", "Title"]] + [["Nia", f"Lead{alpha(i)}", f"Co{i}", "CTO" if i % 2 else "CFO"]
+                                                             for i in range(5)]
     client.post("/api/leads/import", files=csv_file(rows), data={"dry_run": "false"})  # Ravi: to the Unassigned Pool
     new_lead(client, last_name="Manual", email="man@x.example")
     login_as(client, 1)  # a Manager sees everyone's leads, the pool included
@@ -222,7 +225,7 @@ def test_opportunity_upload_and_download(client, outbox):
 
 
 def test_upload_download_history_is_for_the_admin_and_the_team_manager(client, outbox):
-    client.post("/api/leads/import", files=csv_file([["Last Name", "Company"], ["Roy", "Dune"]]), data={"dry_run": "false"})
+    client.post("/api/leads/import", files=csv_file([["First Name", "Last Name", "Company"], ["Ana", "Roy", "Dune"]]), data={"dry_run": "false"})
     client.get("/api/leads/export", params={"reason": "Call list for today"})
     # Salespeople don't get the history: their Manager and the Admin do
     assert client.get("/api/leads/transfers").status_code == 403
