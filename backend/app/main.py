@@ -14,12 +14,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app.constants import LEAD_STAGES, LEAD_START, OPPORTUNITY_OPEN_STAGES, OPPORTUNITY_STAGES
+from app.constants import LEAD_SOURCES, LEAD_STAGES, LEAD_START, OPPORTUNITY_STAGES
 from app.database import Base, SessionLocal, engine, get_db
 from app import mailer, scheduler, schemas
 from app.security import authenticate, ensure_default_admin, require_admin
-from app.routers import (accounts, activity, assistant, attachments, auth, campaigns, emails, home, lead_enrichment,
-                         lead_files, leads, opportunities, opportunity_files, tasks, user_files)
+from app.routers import (accounts, activity, analytics, assistant, attachments, auth, campaigns, deleted_leads, emails,
+                         home, lead_enrichment, lead_files, leads, opportunities, opportunity_files, saved_views,
+                         tasks, transfer_requests, user_files)
 from app import campaigns as campaign_sender
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s:     %(name)s - %(message)s")
@@ -50,6 +51,54 @@ def upgrade_database() -> None:
             transferred_by_id INT NOT NULL REFERENCES users(id), note VARCHAR(300),
             transferred_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"""))
         conn.execute(text("CREATE INDEX IF NOT EXISTS idx_lead_transfers_lead ON lead_transfers (lead_id)"))
+        # Leads > Deleted Leads: a copy of each deleted lead, to restore it to the Unassigned Pool
+        conn.execute(text("""CREATE TABLE IF NOT EXISTS deleted_leads (
+            id SERIAL PRIMARY KEY, lead_id INT NOT NULL, name VARCHAR(101) NOT NULL, company VARCHAR(200),
+            email VARCHAR(255), stage VARCHAR(20), owner_id INT REFERENCES users(id), owner_name VARCHAR(100),
+            deleted_by_id INT REFERENCES users(id), deleted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, data TEXT NOT NULL)"""))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_deleted_leads_deleted_at ON deleted_leads (deleted_at DESC)"))
+        # who added each lead (older leads: their first owner) and requests to have someone else's lead transferred
+        conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS created_by_id INT REFERENCES users(id)"))
+        # Filling in created_by_id must not change a lead's Last Modified: the leads updated_at trigger is switched off
+        # for this one UPDATE only, inside this transaction (a failure rolls both back). Skipped when nothing is missing.
+        if conn.execute(text("SELECT EXISTS (SELECT 1 FROM leads WHERE created_by_id IS NULL)")).scalar():
+            stamped = conn.execute(text("""SELECT EXISTS (SELECT 1 FROM pg_trigger
+                WHERE tgname = 'trg_leads_updated_at' AND tgrelid = 'leads'::regclass)""")).scalar()
+            if stamped:
+                conn.execute(text("ALTER TABLE leads DISABLE TRIGGER trg_leads_updated_at"))
+            conn.execute(text("""UPDATE leads l SET created_by_id = COALESCE((SELECT t.from_user_id FROM lead_transfers t
+                WHERE t.lead_id = l.id ORDER BY t.id LIMIT 1), l.owner_id) WHERE l.created_by_id IS NULL"""))
+            if stamped:
+                conn.execute(text("ALTER TABLE leads ENABLE TRIGGER trg_leads_updated_at"))
+        conn.execute(text("""CREATE TABLE IF NOT EXISTS lead_transfer_requests (
+            id SERIAL PRIMARY KEY, lead_id INT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+            requested_by_id INT NOT NULL REFERENCES users(id), owner_id INT NOT NULL REFERENCES users(id),
+            reason VARCHAR(300) NOT NULL, status VARCHAR(10) NOT NULL DEFAULT 'Pending'
+              CHECK (status IN ('Pending','Approved','Rejected','Cancelled')),
+            decided_by_id INT REFERENCES users(id), decision_note VARCHAR(300), decided_at TIMESTAMP,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"""))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_lead_transfer_requests_lead ON lead_transfer_requests (lead_id)"))
+        # Home > Analytics (database/schema.sql)
+        conn.execute(text("""CREATE TABLE IF NOT EXISTS analytics_charts (
+            id SERIAL PRIMARY KEY, user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            title VARCHAR(80) NOT NULL, metric VARCHAR(30) NOT NULL, group_by VARCHAR(20) NOT NULL,
+            chart_type VARCHAR(10) NOT NULL, period VARCHAR(15) NOT NULL, start_date DATE, end_date DATE,
+            currency VARCHAR(3) NOT NULL DEFAULT 'USD', width VARCHAR(10) NOT NULL DEFAULT 'half',
+            position INT NOT NULL DEFAULT 0,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"""))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_analytics_charts_user ON analytics_charts (user_id)"))
+        conn.execute(text("ALTER TABLE analytics_charts ADD COLUMN IF NOT EXISTS width VARCHAR(10) NOT NULL DEFAULT 'half'"))
+        conn.execute(text("""CREATE TABLE IF NOT EXISTS analytics_reports (
+            id SERIAL PRIMARY KEY, user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            title VARCHAR(120) NOT NULL, note TEXT, charts TEXT NOT NULL, sent_to VARCHAR(300),
+            reviewed_by_id INT REFERENCES users(id), reviewed_at TIMESTAMP, review_comment VARCHAR(1000),
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"""))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_analytics_reports_user ON analytics_reports (user_id)"))
+        conn.execute(text("ALTER TABLE analytics_reports ADD COLUMN IF NOT EXISTS kind VARCHAR(10) NOT NULL DEFAULT 'board'"))
+        conn.execute(text("ALTER TABLE analytics_reports ADD COLUMN IF NOT EXISTS recipient_ids TEXT"))
+        # "Send proposal" is a High priority task (it was Normal): open ones are raised too
+        conn.execute(text("UPDATE tasks SET priority = 'High' WHERE is_auto AND title = 'Send proposal' "
+                          "AND status = 'Open' AND priority <> 'High'"))
         for table, column, kind in (
             ("leads", "linkedin_url", "VARCHAR(300)"), ("leads", "company_website", "VARCHAR(255)"),
             ("leads", "company_linkedin_url", "VARCHAR(300)"), ("leads", "annual_revenue", "NUMERIC(16,2)"),
@@ -57,12 +106,20 @@ def upgrade_database() -> None:
             ("accounts", "linkedin_url", "VARCHAR(300)"), ("accounts", "annual_revenue", "NUMERIC(16,2)"),
             ("accounts", "employees", "INT"), ("contacts", "linkedin_url", "VARCHAR(300)"),
             ("leads", "untouched", "BOOLEAN NOT NULL DEFAULT FALSE"), ("leads", "uploaded_from", "VARCHAR(255)"),
+            # the currency of a lead's turnover and an opportunity's amounts (existing records: USD)
+            ("leads", "currency", "VARCHAR(3) NOT NULL DEFAULT 'USD'"), ("accounts", "currency", "VARCHAR(3) NOT NULL DEFAULT 'USD'"),
+            ("opportunities", "currency", "VARCHAR(3) NOT NULL DEFAULT 'USD'"),
+            # Lead Source Other: what the source is (empty on older leads; nothing is filled in for them)
+            ("leads", "source_detail", "VARCHAR(100)"),
+            # Region: the country chosen beside the phone. New empty columns only: no row is updated, so nothing is
+            # guessed for older records and their Last Modified stays as it is
+            ("leads", "phone_country", "VARCHAR(2)"), ("contacts", "phone_country", "VARCHAR(2)"),
         ):
             conn.execute(text(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {kind}"))
-        # 'Upload' lead source for leads created by a bulk upload
+        # Lead sources: 'Upload' (bulk upload) and 'LinkedIn'. Only the allowed list grows; no lead's source changes.
+        sources = ",".join(f"'{s}'" for s in LEAD_SOURCES)
         conn.execute(text("ALTER TABLE leads DROP CONSTRAINT IF EXISTS leads_source_check"))
-        conn.execute(text("ALTER TABLE leads ADD CONSTRAINT leads_source_check CHECK (source IN "
-                          "('Website','Referral','Phone','Email','Event','Social Media','Other','Upload'))"))
+        conn.execute(text(f"ALTER TABLE leads ADD CONSTRAINT leads_source_check CHECK (source IN ({sources}))"))
         # leads uploaded before 'uploaded_from' existed: take the file name from their first stage history note
         conn.execute(text("""UPDATE leads l SET uploaded_from = SUBSTRING(h.note FROM 15) FROM stage_history h
             WHERE h.lead_id = l.id AND h.from_stage IS NULL AND h.note LIKE 'Uploaded from %' AND l.uploaded_from IS NULL"""))
@@ -75,10 +132,12 @@ def upgrade_database() -> None:
         conn.execute(text("""CREATE TABLE IF NOT EXISTS opportunity_attachments (
             id INT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
             opportunity_id INT NOT NULL,
-            stage VARCHAR(20) NOT NULL CHECK (stage IN ('Opportunity','Discovery','Proposal')),
+            stage VARCHAR(20) NOT NULL CHECK (stage IN ('Opportunity','Discovery','Proposal','Won')),
             filename VARCHAR(255) NOT NULL CHECK (btrim(filename) <> ''),
             content_type VARCHAR(100) NOT NULL CHECK (content_type IN ('application/pdf','image/jpeg','image/png',
-                'application/vnd.openxmlformats-officedocument.wordprocessingml.document')),
+                'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+                'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')),
             size_bytes INT NOT NULL CHECK (size_bytes > 0),
             data BYTEA NOT NULL,
             uploaded_by_id INT NOT NULL,
@@ -91,12 +150,19 @@ def upgrade_database() -> None:
             CONSTRAINT ck_opp_attach_deleted CHECK ((deleted_at IS NULL) = (deleted_by_id IS NULL)))"""))
         conn.execute(text("CREATE INDEX IF NOT EXISTS idx_opp_attachments_opp ON opportunity_attachments "
                           "(opportunity_id, uploaded_at DESC) WHERE deleted_at IS NULL"))
-        # Stages: Revisit (and Unqualified, a closed outcome) for leads, Discovery for opportunities.
-        # Existing records keep their stage; only the allowed lists and the default change.
+        # PowerPoint (.pptx) and Excel (.xlsx) files next to PDF, Word, JPEG and PNG: only the allowed list grows.
+        # Every saved file already has one of the old types, so no row changes. (The stage list below adds Won.)
+        types = ",".join(f"'{t}'" for t in sorted(set(attachments.TYPE_OF_EXTENSION.values())))
+        conn.execute(text("ALTER TABLE opportunity_attachments DROP CONSTRAINT IF EXISTS "
+                          "opportunity_attachments_content_type_check"))
+        conn.execute(text("ALTER TABLE opportunity_attachments ADD CONSTRAINT opportunity_attachments_content_type_check "
+                          f"CHECK (content_type IN ({types}))"))
+        # Stages: Revisit (and Unqualified, a closed outcome) for leads, Discovery for opportunities, Won for files added
+        # to a won deal. Existing records keep their stage; only the allowed lists and the default change.
         for table, column, stages in (
             ("leads", "stage", LEAD_STAGES),
             ("opportunities", "stage", OPPORTUNITY_STAGES),
-            ("opportunity_attachments", "stage", OPPORTUNITY_OPEN_STAGES),
+            ("opportunity_attachments", "stage", attachments.UPLOAD_STAGES),
         ):
             allowed = ",".join(f"'{s}'" for s in stages)
             conn.execute(text(f"ALTER TABLE {table} DROP CONSTRAINT IF EXISTS {table}_{column}_check"))
@@ -121,6 +187,7 @@ def upgrade_database() -> None:
         # typed-in recipients (people not in the CRM) and the unsubscribe / invalid state of any address
         conn.execute(text("ALTER TABLE campaign_recipients ADD COLUMN IF NOT EXISTS company VARCHAR(200)"))
         conn.execute(text("ALTER TABLE campaign_recipients ADD COLUMN IF NOT EXISTS manual BOOLEAN NOT NULL DEFAULT FALSE"))
+        conn.execute(text("ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS cc VARCHAR(1000)"))  # Cc on every email
         conn.execute(text("""CREATE TABLE IF NOT EXISTS email_addresses (
             email VARCHAR(255) PRIMARY KEY, unsubscribed_at TIMESTAMP, invalid_at TIMESTAMP,
             invalid_reason VARCHAR(300))"""))
@@ -146,6 +213,22 @@ def upgrade_database() -> None:
             kind VARCHAR(10) NOT NULL CHECK (kind IN ('text','image')), size_bytes INT NOT NULL, text TEXT, data BYTEA,
             created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"""))
         conn.execute(text("CREATE INDEX IF NOT EXISTS idx_assistant_files_user ON assistant_files (user_id)"))
+        # "Set your password" (new user) and Forgot password links: only a hash of each link's token (app/password_links.py)
+        conn.execute(text("""CREATE TABLE IF NOT EXISTS password_tokens (
+            id SERIAL PRIMARY KEY, user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            token_hash VARCHAR(64) NOT NULL UNIQUE, purpose VARCHAR(10) NOT NULL CHECK (purpose IN ('setup','reset')),
+            expires_at TIMESTAMP NOT NULL, used_at TIMESTAMP, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"""))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_password_tokens_user ON password_tokens (user_id)"))
+        # Login sessions and failed sign-in protection (app/sessions.py, app/login_lockout.py): new tables only, no
+        # existing row changes. Login tokens made before have no session, so everyone signs in again once.
+        conn.execute(text("""CREATE TABLE IF NOT EXISTS user_sessions (
+            id SERIAL PRIMARY KEY, user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            token_hash VARCHAR(64) NOT NULL UNIQUE, created_at TIMESTAMP NOT NULL, last_active_at TIMESTAMP NOT NULL,
+            expires_at TIMESTAMP NOT NULL, ended_at TIMESTAMP, end_reason VARCHAR(20))"""))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions (user_id)"))
+        conn.execute(text("""CREATE TABLE IF NOT EXISTS failed_logins (
+            email_hash VARCHAR(64) PRIMARY KEY, failures INT NOT NULL DEFAULT 0, last_failed_at TIMESTAMP NOT NULL,
+            locked_until TIMESTAMP)"""))
         # Unqualified is now a closed outcome (not eligible, with a reason); Revisit has a date; Discovery its details
         for table, column, kind in (
             ("leads", "unqualified_reason", "VARCHAR(20)"), ("leads", "unqualified_notes", "TEXT"),
@@ -160,6 +243,56 @@ def upgrade_database() -> None:
         conn.execute(text("ALTER TABLE leads DROP CONSTRAINT IF EXISTS ck_leads_unqualified_reason"))
         conn.execute(text("ALTER TABLE leads ADD CONSTRAINT ck_leads_unqualified_reason "
                           "CHECK (stage <> 'Unqualified' OR unqualified_reason IS NOT NULL)"))
+        # the Unassigned Pool: an uploaded lead has no owner until the Admin or a Manager assigns it. Only constraints
+        # and new empty columns change: no lead row is updated, so owners and Last Modified stay as they are, and
+        # assigned_at stays empty for older leads (their assignment date was never recorded).
+        conn.execute(text("ALTER TABLE leads ALTER COLUMN owner_id DROP NOT NULL"))
+        conn.execute(text("ALTER TABLE leads ADD COLUMN IF NOT EXISTS assigned_at TIMESTAMP"))
+        conn.execute(text("ALTER TABLE lead_transfer_requests ALTER COLUMN owner_id DROP NOT NULL"))
+        conn.execute(text("ALTER TABLE lead_transfers ADD COLUMN IF NOT EXISTS request_id INT "
+                          "REFERENCES lead_transfer_requests(id) ON DELETE SET NULL"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_leads_unassigned ON leads (created_at DESC) "
+                          "WHERE owner_id IS NULL"))
+        # Campaign open / click tracking (app/tracking.py): new tables and new columns only. Every new column has a
+        # default (off / 0 / empty), so no existing row is updated: campaigns made before keep tracking off and no
+        # engagement is invented. Times are TIMESTAMPTZ (UTC), unlike the older columns' server time.
+        conn.execute(text("""CREATE TABLE IF NOT EXISTS app_settings (
+            key VARCHAR(60) PRIMARY KEY, value TEXT, updated_by_id INT REFERENCES users(id), updated_at TIMESTAMPTZ)"""))
+        for column, kind in (("track_opens", "BOOLEAN NOT NULL DEFAULT FALSE"),
+                             ("track_clicks", "BOOLEAN NOT NULL DEFAULT FALSE")):
+            conn.execute(text(f"ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS {column} {kind}"))
+        for column, kind in (("tracking_token", "VARCHAR(64)"),
+                             ("opens_tracked", "BOOLEAN NOT NULL DEFAULT FALSE"),
+                             ("clicks_tracked", "BOOLEAN NOT NULL DEFAULT FALSE"),
+                             ("first_open_at", "TIMESTAMPTZ"), ("last_open_at", "TIMESTAMPTZ"),
+                             ("open_events", "INT NOT NULL DEFAULT 0"),
+                             ("first_click_at", "TIMESTAMPTZ"), ("last_click_at", "TIMESTAMPTZ"),
+                             ("click_events", "INT NOT NULL DEFAULT 0")):
+            conn.execute(text(f"ALTER TABLE campaign_recipients ADD COLUMN IF NOT EXISTS {column} {kind}"))
+        conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS idx_campaign_recipients_tracking_token "
+                          "ON campaign_recipients (tracking_token) WHERE tracking_token IS NOT NULL"))
+        conn.execute(text("""CREATE TABLE IF NOT EXISTS campaign_links (
+            id SERIAL PRIMARY KEY, campaign_id INT NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+            url TEXT NOT NULL, link_key VARCHAR(32) NOT NULL UNIQUE,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)"""))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_campaign_links_campaign ON campaign_links (campaign_id)"))
+        conn.execute(text("""CREATE TABLE IF NOT EXISTS campaign_events (
+            id SERIAL PRIMARY KEY, campaign_id INT NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+            recipient_id INT NOT NULL REFERENCES campaign_recipients(id) ON DELETE CASCADE,
+            kind VARCHAR(5) NOT NULL CHECK (kind IN ('open','click')),
+            link_id INT REFERENCES campaign_links(id) ON DELETE SET NULL,
+            occurred_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP, automated_hint VARCHAR(60))"""))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_campaign_events_campaign ON campaign_events (campaign_id, kind)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_campaign_events_recipient ON campaign_events (recipient_id)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_campaign_events_time ON campaign_events (occurred_at)"))
+        # Saved list views (Opportunities > Save as View): a new table only; no existing row changes
+        conn.execute(text("""CREATE TABLE IF NOT EXISTS saved_views (
+            id SERIAL PRIMARY KEY, user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            collection VARCHAR(20) NOT NULL, name VARCHAR(60) NOT NULL, base_view VARCHAR(60) NOT NULL,
+            filters TEXT NOT NULL, search VARCHAR(100), sort TEXT,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"""))
+        conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS idx_saved_views_name "
+                          "ON saved_views (user_id, collection, lower(name))"))
 
 
 @asynccontextmanager
@@ -199,8 +332,9 @@ app.include_router(campaigns.public)
 # lead_files, lead_enrichment and opportunity_files first: their fixed paths (/leads/page, /leads/enrichment...) come before
 # /leads/{id}
 for router in (user_files.router, emails.router, home.router, lead_files.router, lead_enrichment.router,
-               campaigns.router, campaigns.leads_router, leads.router, opportunity_files.router,
-               opportunities.router, attachments.router, tasks.router, accounts.router, activity.router, assistant.router):
+               lead_enrichment.contacts_router, campaigns.router, campaigns.leads_router, leads.router, opportunity_files.router,
+               opportunities.router, attachments.router, tasks.router, accounts.router, activity.router, assistant.router,
+               transfer_requests.router, analytics.router, deleted_leads.router, saved_views.router):
     app.include_router(router, dependencies=[Depends(authenticate)])
 
 
@@ -214,7 +348,7 @@ def email_health():
 def send_test_email(data: schemas.TestEmail):
     """Admin: sends one email right away and reports the mail server's answer. Use it to check SMTP settings."""
     require_admin("send test emails")
-    error = mailer.send([data.to], "[SalesTrack] Test email",
+    error = mailer.send([data.to], "[SalesTrack] Test Email",
                         "This is a test email from SalesTrack CRM.\n\nIf you can read this, notification emails work.")
     if error:
         raise HTTPException(status_code=502, detail=f"Email not sent: {error}")

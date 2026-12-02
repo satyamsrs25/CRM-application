@@ -4,12 +4,17 @@
 // Also the "Change password" and "My Profile" dialogs every user can open from their profile menu.
 import React, { useEffect, useRef, useState } from "react";
 import { api } from "./api";
-import { LEAD_OPEN_STAGES } from "./domain";
 import { UploadUsers } from "./LeadFiles";
 import { can } from "./permissions";
 import PermissionsTab from "./PermissionsPage";
 import { dateTime } from "./format";
+import { newPasswordProblems, PASSWORD_RULE } from "./domain";
 import { Avatar, Icon, Pagination, usePaged } from "./ui";
+import { Th } from "./Filters";
+import { filterText } from "./listHelpers";
+
+// People > Status column filter (the arrow in the column header, as on the other lists): All, Active or Inactive
+const STATUS_FILTER = { key: "status", label: "Status", options: [["active", "Active"], ["inactive", "Inactive"]] };
 
 const ROLES = ["Admin", "Manager", "Salesperson"];
 
@@ -121,7 +126,6 @@ function useSave(close, notify) {
   return { busy, error, save };
 }
 
-const PASSWORD_HINT = "At least 8 characters, with letters and numbers.";
 
 export function ChangePassword({ close, notify }) {
   const { busy, error, save } = useSave(close, notify);
@@ -134,9 +138,14 @@ export function ChangePassword({ close, notify }) {
       error={mismatch || error}
       submitLabel="Change password"
       onSubmit={(form) => {
-        if (form.get("new") !== form.get("confirm")) return setMismatch("The new passwords don't match.");
+        // the password rule (the API checks it too), then both boxes must match
+        const found = newPasswordProblems({ password: form.get("new"), confirm: form.get("confirm") });
+        if (found.password || found.confirm) return setMismatch(found.password || found.confirm);
         setMismatch("");
-        save(() => api.changePassword(form.get("current"), form.get("new")), "Your password was changed.");
+        save(
+          () => api.changePassword(form.get("current"), form.get("new")),
+          "Your password was changed. Any other browser signed in to your account was signed out.",
+        );
       }}
     >
       <label className="field">
@@ -145,13 +154,13 @@ export function ChangePassword({ close, notify }) {
       </label>
       <label className="field">
         <span>New Password</span>
-        <input type="password" name="new" autoComplete="new-password" required minLength={8} />
+        <input type="password" name="new" autoComplete="new-password" required />
       </label>
       <label className="field">
         <span>Confirm New Password</span>
         <input type="password" name="confirm" autoComplete="new-password" required />
       </label>
-      <p className="login-hint">{PASSWORD_HINT}</p>
+      <p className="login-hint">{PASSWORD_RULE}</p>
     </Dialog>
   );
 }
@@ -309,7 +318,9 @@ function NewUser({ admin, me, managers, close, notify }) {
       onSubmit={(form) =>
         save(
           () => api.createUser(Object.fromEntries(form)),
-          (user) => `${user.full_name} was added as ${user.role}${user.reports_to_name ? ` in ${user.reports_to_name}'s team` : ""}.`,
+          (user) =>
+            `${user.full_name} was added as ${user.role}${user.reports_to_name ? ` in ${user.reports_to_name}'s team` : ""}. ` +
+            `A link to set their password was emailed to ${user.email}.`,
         )
       }
     >
@@ -325,8 +336,10 @@ function NewUser({ admin, me, managers, close, notify }) {
         </span>
         <input name="email" type="email" required autoComplete="off" placeholder="name@srsconsultinginc.com" />
       </label>
-      <PasswordField label="Temporary Password" />
-      <p className="field-hint">{PASSWORD_HINT} It's emailed to the user, who can change it after signing in.</p>
+      <p className="field-hint">
+        The user gets an email with a link to set their own password. The link works once and expires in 72 hours;
+        you can send a new one from the user&apos;s menu (Resend setup link).
+      </p>
       {admin ? (
         <>
           <label className="field">
@@ -352,20 +365,26 @@ function NewUser({ admin, me, managers, close, notify }) {
   );
 }
 
+// Reset password: emails the user a one-time link to choose a new password (the Admin never sets or sees it). A user
+// who hasn't set a password yet (invite pending) gets a fresh setup link instead. Earlier links stop working.
 function ResetPassword({ target, close, notify }) {
   const { busy, error, save } = useSave(close, notify);
+  const pending = target.password_set === false;
   return (
     <Dialog
-      title={`Reset Password for ${target.full_name}`}
-      subtitle="The new password is emailed to the user."
+      title={pending ? `Resend Setup Link to ${target.full_name}` : `Reset Password for ${target.full_name}`}
+      subtitle={`A one-time link is emailed to ${target.email}.`}
       onClose={() => close()}
       busy={busy}
       error={error}
-      submitLabel="Reset password"
-      onSubmit={(form) => save(() => api.resetPassword(target.id, form.get("password")), `Password reset for ${target.full_name}.`)}
+      submitLabel={pending ? "Send setup link" : "Send reset link"}
+      onSubmit={() => save(() => api.resetPassword(target.id), (res) => res.message)}
     >
-      <PasswordField label="New Password" autoFocus />
-      <p className="field-hint">{PASSWORD_HINT}</p>
+      <p className="field-hint">
+        {pending
+          ? "They haven't set a password yet. The new link expires in 72 hours; any earlier link stops working."
+          : "They choose their own new password from the link, which expires in 60 minutes. Their current password keeps working until then."}
+      </p>
     </Dialog>
   );
 }
@@ -492,20 +511,39 @@ function PeopleTab({ user, data, reload, notify, onSelfChanged }) {
   const [team, setTeam] = useState(manager ? "mine" : "all"); // Managers: My team / All Salespeople
   const [status, setStatus] = useState("any");
   const [query, setQuery] = useState("");
-  const load = () =>
+  const [openCounts, setOpenCounts] = useState(null); // { user id: open leads they own }, from the server
+  const load = () => {
+    // counted on the server like each person's My Open Leads (uploads not worked on yet included): the workspace's
+    // lead list leaves those uploads out, so counting it here showed too few
     api
+      .openLeadCounts()
+      .then((res) => setOpenCounts(res.counts || {}))
+      .catch(() => setOpenCounts(null));
+    return api
       .allUsers()
       .then((list) => {
         setUsers(list);
         setError("");
       })
       .catch((err) => setError(err.message));
+  };
   useEffect(() => {
     load();
   }, []);
 
-  // Open Leads: leads this user owns that are still open (not Converted or Lost)
-  const owned = (id) => data.leads.filter((r) => r.owner_id === id && LEAD_OPEN_STAGES.includes(r.stage)).length;
+  // Open Leads: the leads this user owns at an open status (New, Nurturing, Revisit, Demo), as the server counts them
+  const owned = (id) => (openCounts ? (openCounts[String(id)] ?? 0).toLocaleString() : "…");
+  // the count opens that person's open leads (the Leads list filtered by Owner), for those who can see others' leads
+  const seesTeam = admin || can(user, "view_team_records");
+  const openLeadsCell = (u) => {
+    const count = openCounts?.[String(u.id)] ?? 0;
+    if (!count || (!seesTeam && u.id !== user.id)) return owned(u.id);
+    return (
+      <a href={`#/leads?list=${encodeURIComponent("All Open Leads")}&owner=${u.id}`} title={`Open ${u.full_name}'s open leads`}>
+        {owned(u.id)}
+      </a>
+    );
+  };
 
   const run = async (work, message) => {
     try {
@@ -541,6 +579,9 @@ function PeopleTab({ user, data, reload, notify, onSelfChanged }) {
       (!q || u.full_name.toLowerCase().includes(q) || u.email.toLowerCase().includes(q)),
   );
   const peoplePage = usePaged(shown, `${roleFilter}|${team}|${query}|${status}`);
+  // the column filter works with { status }; "any" (the default) is no filter
+  const statusValues = status === "any" ? {} : { status };
+  const setStatusFilter = (next) => setStatus(next.status || "any");
 
   const actions = (u) => {
     const self = u.id === user.id;
@@ -549,11 +590,17 @@ function PeopleTab({ user, data, reload, notify, onSelfChanged }) {
     if (admin) {
       items.push(
         { label: "Edit details", onClick: () => setDialog({ type: "edit", target: u }) },
-        { label: "Reset password", onClick: () => setDialog({ type: "reset", target: u }) },
         { label: "Transfer leads", onClick: () => setDialog({ type: "transfer", target: u }) },
       );
     } else if (mine) {
       items.push({ label: "Transfer leads", onClick: () => setDialog({ type: "transfer", target: u }) });
+    }
+    // Reset password emails a reset link (or a fresh setup link while the invite is pending); earlier links stop working
+    if ((admin || mine) && u.is_active && !self) {
+      items.splice(admin ? 1 : 0, 0, {
+        label: u.password_set === false ? "Resend setup link" : "Reset password",
+        onClick: () => setDialog({ type: "reset", target: u }),
+      });
     }
     if (u.role === "Salesperson" && u.is_active && can(user, "grant_team_access")) {
       if (items.length) items.push("-");
@@ -602,11 +649,15 @@ function PeopleTab({ user, data, reload, notify, onSelfChanged }) {
           <Icon name="search" size={15} />
           <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search by name or email" aria-label="Search users" />
         </label>
-        <select value={status} onChange={(e) => setStatus(e.target.value)} aria-label="Filter by status">
-          <option value="any">Any status</option>
-          <option value="active">Active</option>
-          <option value="inactive">Inactive</option>
-        </select>
+        {/* the Status filter is in the Status column header; when one is on, it shows here and can be removed */}
+        {status !== "any" && (
+          <span className="filter-chip people-filter">
+            <span>{filterText(STATUS_FILTER, statusValues)}</span>
+            <button type="button" onClick={() => setStatus("any")} aria-label={`Remove filter ${filterText(STATUS_FILTER, statusValues)}`} title="Remove this filter">
+              <Icon name="close" size={12} />
+            </button>
+          </span>
+        )}
         {admin && (
           <button className="sf-button" onClick={() => setDialog({ type: "upload" })} title="Add many users from Excel or CSV">
             Upload Users
@@ -632,7 +683,7 @@ function PeopleTab({ user, data, reload, notify, onSelfChanged }) {
               <th>Role</th>
               <th>Reports To</th>
               <th>Record Access</th>
-              <th>Status</th>
+              <Th label="Status" className="status-col" filter={STATUS_FILTER} values={statusValues} onChange={setStatusFilter} />
               <th className="num">Open Leads</th>
               <th className="actions-col">Actions</th>
             </tr>
@@ -661,8 +712,13 @@ function PeopleTab({ user, data, reload, notify, onSelfChanged }) {
                   </td>
                   <td>
                     <span className={`pill ${u.is_active ? "pill-ok" : "pill-off"}`}>{u.is_active ? "Active" : "Inactive"}</span>
+                    {u.is_active && u.password_set === false && (
+                      <span className="pill pill-warn" title="They haven't set their password from the welcome email yet">
+                        Invite pending
+                      </span>
+                    )}
                   </td>
-                  <td className="num">{owned(u.id)}</td>
+                  <td className="num">{openLeadsCell(u)}</td>
                   <td className="actions-col">{items.length ? <RowMenu label={`Actions for ${u.full_name}`} items={items} /> : null}</td>
                 </tr>
               );
@@ -671,7 +727,13 @@ function PeopleTab({ user, data, reload, notify, onSelfChanged }) {
         </table>
         {users === null && !error && <p className="table-empty">Loading…</p>}
         {users && !shown.length && (
-          <p className="table-empty">{manager && team === "mine" && !q ? "No one in your team yet. Use Add Salesperson." : "No users match."}</p>
+          <p className="table-empty">
+            {manager && team === "mine" && !q && status === "any"
+              ? "No one in your team yet. Use Add Salesperson."
+              : status !== "any"
+                ? "No users match. Remove the Status filter to see everyone."
+                : "No users match."}
+          </p>
         )}
       </div>
       <Pagination {...peoplePage.pager} />

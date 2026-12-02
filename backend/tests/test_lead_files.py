@@ -6,7 +6,7 @@ import pytest
 from openpyxl import Workbook, load_workbook
 
 from app import mailer
-from tests.conftest import login_as
+from tests.conftest import alpha, login_as
 
 TASK = {"title": "Synthetic follow-up task", "due_date": "2030-01-15T10:00:00"}  # every stage change needs one
 
@@ -19,7 +19,8 @@ def outbox(monkeypatch):
 
 
 def new_lead(client, **extra):
-    body = {"last_name": "Menon", "first_name": "Priya", "company": "Brightline", "welcome_email": False} | extra
+    body = {"last_name": "Menon", "first_name": "Priya", "company": "Brightline", "source": "Website",
+            "welcome_email": False} | extra
     res = client.post("/api/leads", json=body)
     assert res.status_code == 201, res.text
     return res.json()
@@ -50,7 +51,7 @@ def test_lead_links_are_saved_cleaned_and_copied_on_convert(client, outbox):
     assert lead["linkedin_url"] == "https://linkedin.com/in/priya"
     assert lead["company_website"] == "https://brightline.example"
     assert lead["annual_revenue"] == 5000000 and lead["employees"] == 120
-    bad = client.post("/api/leads", json={"last_name": "X", "company": "Y", "linkedin_url": "twitter.com/x"})
+    bad = client.post("/api/leads", json={"first_name": "Test", "source": "Website", "last_name": "X", "company": "Y", "linkedin_url": "twitter.com/x"})
     assert bad.status_code == 422
     res = client.post(f"/api/leads/{lead['id']}/convert", json={"task": TASK, "completed_stages": ["New", "Nurturing", "Demo"], "note": "Synthetic test note"}).json()
     assert res["account"]["website"] == "https://brightline.example" and res["account"]["employees"] == 120
@@ -78,47 +79,57 @@ def test_delete_lead_by_owner_manager_admin_only(client, outbox):
 def test_upload_preview_then_import(client, outbox):
     new_lead(client, email="ben@orbit.example")  # Ben is already an open lead
     preview = client.post("/api/leads/import", files=csv_file(APOLLO), data={"dry_run": "true"}).json()
-    # Cara's email is wrong: she is still uploaded, with the email left blank for the salesperson to fill in
-    assert preview["rows"] == 5 and preview["ready"] == 2 and preview["duplicates"] == 2 and preview["invalid"] == 1
-    assert preview["with_blanks"] == 1 and "email 'not-an-email' is not valid" in preview["warnings"][0]["reason"]
+    # Cara's email is wrong: her row is skipped and listed with the reason (upload rules, issue 3)
+    assert preview["rows"] == 5 and preview["ready"] == 1 and preview["duplicates"] == 2 and preview["invalid"] == 2
+    cara = next(e for e in preview["errors"] if e["row"] == 5)
+    assert cara["type"] == "Invalid" and "Email 'not-an-email' is not a valid email address" in cara["reason"]
+    assert preview["with_blanks"] == 0
     assert "Seniority" in preview["columns_ignored"]
     assert preview["preview"][0]["location"] == "Austin, Texas, United States"
     assert preview["preview"][0]["employees"] == 250 and preview["preview"][0]["annual_revenue"] == 12500000
     assert client.get("/api/leads").json().__len__() == 1  # nothing saved yet
     sent = len(outbox)
     done = client.post("/api/leads/import", files=csv_file(APOLLO), data={"dry_run": "false"}).json()
-    assert done["created"] == 2
+    assert done["created"] == 1
     assert [l["last_name"] for l in client.get("/api/leads").json()] == ["Menon"]  # uploads stay out of the lists
-    page = client.get("/api/leads/page", params={"view": "uploaded"}).json()
-    assert page["total"] == 2
+    # uploads go to the Unassigned Pool: not Ravi's (he uploaded them: Created By), so not in My Open Leads; All Open
+    # Leads lists the open pool too, without contact details
+    assert {l["last_name"] for l in client.get("/api/leads/page", params={"view": "my_open"}).json()["items"]} == {"Menon"}
+    assert {l["last_name"] for l in client.get("/api/leads/page").json()["items"]} == {"Menon", "Iyer"}
+    pooled = client.get("/api/leads/page", params={"view": "unassigned"}).json()
+    assert pooled["total"] == 1 and all(l["contact_hidden"] and l["email"] is None for l in pooled["items"])
+    page = login_as(client, 1).get("/api/leads/page", params={"view": "uploaded"}).json()  # a Manager sees them
+    assert page["total"] == 1
     asha = next(l for l in page["items"] if l["last_name"] == "Iyer")
     assert asha["uploaded_from"] == "apollo.csv"
     # uploaded leads are in the normal open-leads list too
-    assert {l["last_name"] for l in client.get("/api/leads/page").json()["items"]} == {"Menon", "Iyer", "Diaz"}
-    assert asha["linkedin_url"] == "https://linkedin.com/in/asha" and asha["owner_id"] == 2 and asha["stage"] == "New"
+    assert {l["last_name"] for l in client.get("/api/leads/page").json()["items"]} == {"Menon", "Iyer"}
+    assert asha["linkedin_url"] == "https://linkedin.com/in/asha" and asha["owner_id"] is None and asha["stage"] == "New"
+    assert (asha["created_by_id"], asha["in_pool"], asha["assigned_at"]) == (2, True, None)
     assert len(outbox) == sent  # no welcome emails for uploaded leads
     assert client.get(f"/api/leads/{asha['id']}").json()["tasks"] == []  # and no automatic tasks
     log = login_as(client, 3).get("/api/activity-log").json()[0]
-    assert log["action"] == "Leads uploaded" and log["by"] == "Ravi Kumar" and "2 created (1 with notes)" in log["details"]
+    assert log["action"] == "Leads uploaded" and log["by"] == "Ravi Kumar" and "1 created (0 with notes)" in log["details"]
 
 
-def test_upload_excel_and_admin_must_pick_owner(client, outbox):
+def test_upload_excel_and_admin_uploads_go_to_the_pool(client, outbox):
     book = Workbook()
     book.active.append(["Name", "Company", "Email"])
     book.active.append(["Dev Patel", "Zen Labs", "dev@zen.example"])
     data = io.BytesIO()
     book.save(data)
     files = {"file": ("leads.xlsx", data.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")}
-    login_as(client, 3)
-    assert client.post("/api/leads/import", files=files, data={"dry_run": "false"}).status_code == 400
+    login_as(client, 3)  # the Admin no longer picks an owner: the lead goes to the Unassigned Pool like any upload
     done = client.post("/api/leads/import", files=files, data={"dry_run": "false", "owner_id": "2"}).json()
-    assert done["created"] == 1
-    lead = login_as(client, 2).get("/api/leads/page", params={"view": "my_uploaded"}).json()["items"][0]
-    assert (lead["first_name"], lead["last_name"], lead["owner_id"]) == ("Dev", "Patel", 2)
-    assert "Leads assigned to you" in [n["title"] for n in client.get("/api/notifications").json()]
-    # a salesperson can upload for a teammate, not for the Admin
-    assert client.post("/api/leads/import", files=files, data={"owner_id": "1"}).status_code == 200
-    assert client.post("/api/leads/import", files=files, data={"owner_id": "3"}).status_code == 400
+    assert done["created"] == 1 and done["owner"] == "Unassigned Pool"
+    assert login_as(client, 2).get("/api/leads/page", params={"view": "my_uploaded"}).json()["total"] == 0
+    lead = client.get("/api/leads/page", params={"view": "unassigned"}).json()["items"][0]
+    assert (lead["first_name"], lead["last_name"], lead["owner_id"], lead["created_by_id"]) == ("Dev", "Patel", None, 3)
+    assert "Leads assigned to you" not in [n["title"] for n in client.get("/api/notifications").json()]
+    # an owner sent by a salesperson is not used either (the preview says so); other files are still refused
+    for owner in ("1", "3"):
+        res = client.post("/api/leads/import", files=files, data={"owner_id": owner})
+        assert res.status_code == 200 and res.json()["owner"] == "Unassigned Pool"
     assert client.post("/api/leads/import", files={"file": ("a.pdf", b"x", "application/pdf")}).status_code == 400
 
 
@@ -145,21 +156,33 @@ def test_download_needs_reason_is_tracked_and_respects_access(client, outbox):
 
 
 def test_leads_list_page_views_search_and_sort(client, outbox):
-    rows = [["Last Name", "Company", "Title"]] + [[f"Lead{i}", f"Co{i}", "CTO" if i % 2 else "CFO"] for i in range(5)]
-    client.post("/api/leads/import", files=csv_file(rows), data={"dry_run": "false"})
+    rows = [["First Name", "Last Name", "Company", "Title"]] + [["Nia", f"Lead{alpha(i)}", f"Co{i}", "CTO" if i % 2 else "CFO"]
+                                                             for i in range(5)]
+    client.post("/api/leads/import", files=csv_file(rows), data={"dry_run": "false"})  # Ravi: to the Unassigned Pool
     new_lead(client, last_name="Manual", email="man@x.example")
+    login_as(client, 1)  # a Manager sees everyone's leads, the pool included
     page = client.get("/api/leads/page", params={"limit": 2}).json()
     assert page["total"] == 6 and len(page["items"]) == 2
     assert client.get("/api/leads/page", params={"view": "uploaded"}).json()["total"] == 5
     assert client.get("/api/leads/page", params={"search": "cfo"}).json()["total"] == 3
     names = [l["last_name"] for l in client.get("/api/leads/page", params={"sort": "name", "direction": "asc"}).json()["items"]]
     assert names == sorted(names)
+    # sorting by Owner keeps the pooled leads (no owner), after the owned ones
+    by_owner = client.get("/api/leads/page", params={"sort": "owner", "direction": "asc"}).json()
+    assert by_owner["total"] == 6 and [l["owner_id"] for l in by_owner["items"]] == [2, None, None, None, None, None]
     first = client.get("/api/leads/page", params={"view": "uploaded"}).json()["items"][0]["id"]
+    # a pooled lead is assigned before anyone works on it
+    assert login_as(client, 3).post(f"/api/leads/{first}/assign", json={"to_user_id": 2}).status_code == 200
+    login_as(client, 2)
     client.put(f"/api/leads/{first}/stage", json={"task": TASK, "stage": "Nurturing", "completed_stages": ["New"], "note": "Synthetic test note"})
     assert client.get("/api/leads/page", params={"stage": "Nurturing", "completed_stages": ["New"]}).json()["total"] == 1
-    # filters: Lead Source, Owner and Created date
+    # filters: Lead Source, Owner (Unassigned too) and Created date
+    login_as(client, 1)
     assert client.get("/api/leads/page", params={"source": "Upload"}).json()["total"] == 5
-    assert client.get("/api/leads/page", params={"owner": "me"}).json()["total"] == 6
+    assert login_as(client, 2).get("/api/leads/page", params={"owner": "me"}).json()["total"] == 2
+    login_as(client, 1)
+    assert client.get("/api/leads/page", params={"owner": "2"}).json()["total"] == 2
+    assert client.get("/api/leads/page", params={"owner": "unassigned"}).json()["total"] == 4
     assert client.get("/api/leads/page", params={"owner": "1"}).json()["total"] == 0
     assert client.get("/api/leads/page", params={"created_from": "2000-01-01T00:00:00Z"}).json()["total"] == 6
     assert client.get("/api/leads/page", params={"created_to": "2000-01-01T00:00:00Z"}).json()["total"] == 0
@@ -202,7 +225,7 @@ def test_opportunity_upload_and_download(client, outbox):
 
 
 def test_upload_download_history_is_for_the_admin_and_the_team_manager(client, outbox):
-    client.post("/api/leads/import", files=csv_file([["Last Name", "Company"], ["Roy", "Dune"]]), data={"dry_run": "false"})
+    client.post("/api/leads/import", files=csv_file([["First Name", "Last Name", "Company"], ["Ana", "Roy", "Dune"]]), data={"dry_run": "false"})
     client.get("/api/leads/export", params={"reason": "Call list for today"})
     # Salespeople don't get the history: their Manager and the Admin do
     assert client.get("/api/leads/transfers").status_code == 403

@@ -4,22 +4,30 @@ New -> Nurturing -> Revisit (optional, "not now": come back on a date) -> Demo -
 Closed without converting from any open stage: Unqualified (not eligible, with a reason; can be reopened) or Lost.
 At each stage the system closes the old follow-up ("Auto-closed") and creates the next one.
 """
+import logging
 from datetime import date, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
+from pydantic_core import PydanticCustomError
 
 from app import schemas
-from app.constants import (AUTO_TASKS, LEAD_FLOW, LEAD_OPEN_STAGES, LEAD_OPTIONAL_STAGES, LEAD_SOURCES, LEAD_STAGES,
+from app.constants import (AUTO_TASKS, DEFAULT_CURRENCY, LEAD_FLOW, LEAD_OPEN_STAGES, LEAD_OPTIONAL_STAGES, LEAD_SOURCES, LEAD_STAGES,
                            LEAD_START, STAGE_PROBABILITY)
 from app.database import get_db
-from app.security import (acting_user, acting_user_id, forbid_admin_create, owner_for_new, require_edit,
+from app.security import (acting_user, acting_user_id, can_view, manages_pool, owner_for_new, require_edit,
                           require_transfer, require_view, visible)
-from app.models import (Account, Contact, Email, EmailAttachment, Lead, LeadTransfer, Note, Notification, Opportunity,
-                        StageHistory, Task, User)
+from app.models import (Account, Contact, Email, EmailAttachment, Lead, LeadTransfer, LeadTransferRequest, Note,
+                        Notification, Opportunity, StageHistory, Task, User)
+from app.routers.deleted_leads import keep_copy
+from app.phone_matches import check_lead_phone, find_phone_matches, phone_key, phone_message
+from app.regions import phone_region_problem
+from app.text_rules import person_name_problem, text_problem
 from app.serializers import account_out, contact_out, history_out, lead_detail, lead_out, opportunity_out, task_out
-from app.opportunity_matches import default_name, ensure_no_duplicate, find_account, find_contact
+from app.opportunity_matches import (default_name, ensure_email_free_for_contact, ensure_no_duplicate, find_account,
+                                     find_contact)
 from app.services import (
     add_stage_task,
     assignment_notice,
@@ -27,8 +35,13 @@ from app.services import (
     confirm_skipped,
     create_auto_task,
     email_website_problem,
+    lead_details,
+    demo_input,
+    demo_text,
+    future_demo,
     is_personal_email,
     get_for_update,
+    lead_created_notices,
     get_or_404,
     log_activity,
     notify,
@@ -38,6 +51,7 @@ from app.services import (
     handover_lines,
     record_link,
     record_stage_change,
+    require_future,
     resolve_user_id,
     schedule_close_date_task,
     schedule_demo_tasks,
@@ -47,11 +61,28 @@ from app.services import (
 )
 
 router = APIRouter(prefix="/api/leads", tags=["Leads"])
+log = logging.getLogger(__name__)
 
 
 def ensure_open(lead: Lead):
     if lead.stage not in LEAD_OPEN_STAGES:
         raise HTTPException(status_code=400, detail=f"Lead {lead.id} is {lead.stage} (closed); it can't change any more")
+
+
+POOL_DETAIL = ("This lead is in the Unassigned Pool. The Admin or a Manager assigns it to a Salesperson first "
+               "(Salespeople can request it).")
+
+
+def ensure_owned(lead: Lead):
+    """A pooled lead (no owner) doesn't change stage, convert, close or get tasks until it is assigned: there is
+    nobody to do the follow-ups. Its stage stays where the upload put it."""
+    if lead.owner_id is None:
+        raise HTTPException(status_code=400, detail=POOL_DETAIL)
+
+
+def pool_conflict(lead: Lead) -> HTTPException:
+    return HTTPException(status_code=409, detail="This lead is no longer in the Unassigned Pool: it was just assigned "
+                                                 f"to {lead.owner.full_name if lead.owner else 'someone'}")
 
 
 # ---------- list, create, view, edit ----------
@@ -101,6 +132,7 @@ def find_duplicates(db: Session, email: str | None, exclude_lead_id: int | None 
     for lead in db.scalars(query.order_by(Lead.id.desc())).all():
         found.append({"type": "Lead", "id": lead.id, "name": lead.name, "company": lead.company, "stage": lead.stage,
                       "open": lead.stage in LEAD_OPEN_STAGES, "owner_name": lead.owner.full_name if lead.owner else None,
+                      "owner_id": lead.owner_id,  # someone else's open lead can be asked for (transfer request)
                       "can_open": lead.owner_id == me.id or me.sees_team})
     for contact in db.scalars(select(Contact).where(func.lower(Contact.email) == email)).all():
         found.append({"type": "Contact", "id": contact.id, "name": contact.full_name,
@@ -116,6 +148,18 @@ def check_duplicates(email: str = Query(..., min_length=3), exclude_lead_id: int
     """Before saving a lead: is this email already in the CRM? Every email belongs to one lead or contact only."""
     matches = find_duplicates(db, email, exclude_lead_id)
     return {"email": email.strip().lower(), "matches": matches, "has_open_lead": any(m["open"] for m in matches)}
+
+
+@router.get("/phone-matches")
+def check_phone(phone: str = Query(..., min_length=3, max_length=40), first_name: str | None = Query(None, max_length=50),
+                last_name: str | None = Query(None, max_length=50), company: str | None = Query(None, max_length=200),
+                exclude_lead_id: int | None = Query(None), db: Session = Depends(get_db)):
+    """Before saving a lead: is this phone number on other leads or contacts? blocked: the same person already has it
+    (a duplicate lead); otherwise the form asks once whether it is a shared business number."""
+    matches = find_phone_matches(db, phone, first_name=first_name, last_name=last_name, company=company,
+                                 exclude_lead_id=exclude_lead_id)
+    blocked, message = phone_message(matches) if matches else (False, "")
+    return {"phone": phone, "matches": matches[:10], "total": len(matches), "blocked": blocked, "message": message}
 
 
 def check_email_free(db: Session, email: str | None, *, exclude_lead_id: int | None = None) -> None:
@@ -141,10 +185,32 @@ def check_lead_email(db: Session, email: str | None, website: str | None, *, exc
     check_email_free(db, email, exclude_lead_id=exclude_lead_id)
 
 
+def lead_phone(phone: str | None, region: str | None) -> str | None:
+    """A lead's phone from the New Lead / Edit Lead form (POST and PUT /api/leads): optional ("" or only spaces ->
+    None). A given number is checked for its country like a contact's (the Region, India when none was chosen; a number
+    starting with + is checked for its own country code, which must be the Region's when one is chosen) and saved in
+    international format. The AI Assistant's leads come through here too; imports don't (a file's phone is kept as given)."""
+    try:
+        return schemas.phone_for_region(phone, region)
+    except PydanticCustomError as error:
+        raise HTTPException(status_code=422, detail=error.message()) from None
+
+
 @router.post("", response_model=schemas.LeadDetail, status_code=status.HTTP_201_CREATED)
 def create_lead(data: schemas.LeadCreate, db: Session = Depends(get_db)):
-    """Create a lead at stage New. The system adds a 'Make first contact' task for the owner.
-    Admins can create leads too, and choose who owns them."""
+    """Create a lead at stage New (the New Lead form). The system adds a 'Make first contact' task for the owner.
+    Admins can create leads too, and choose who owns them. Phone is optional; a given one is checked (lead_phone)."""
+    data.phone = lead_phone(data.phone, data.phone_country)
+    # the same number on other records: refused for the same person, asked about once otherwise (phone_matches.py);
+    # a lead without a phone is never compared with anything
+    check_lead_phone(db, data.phone, first_name=data.first_name, last_name=data.last_name, company=data.company,
+                     confirmed=data.confirm_shared_phone)
+    return add_lead(db, data)
+
+
+def add_lead(db: Session, data: schemas.LeadCreate):
+    """Creates the lead (the New Lead form, after its phone check, and the AI Assistant): stage New, the owner's
+    first task, and the creation notifications for the owner and their Manager (sent only once this is saved)."""
     # anyone can assign a new lead to an active teammate (Manager or Salesperson); the owner is told
     owner_id = acting_user_id() if data.owner_id is None else resolve_user_id(db, data.owner_id)
     if owner_id != acting_user_id():
@@ -153,21 +219,16 @@ def create_lead(data: schemas.LeadCreate, db: Session = Depends(get_db)):
             raise HTTPException(status_code=400, detail="Leads can only be assigned to active Managers and Salespeople")
     actor_id = acting_user_id()
     check_lead_email(db, data.email, data.company_website, confirmed=data.confirm_email_domain)
-    lead = Lead(**data.model_dump(exclude={"owner_id", "created_by_id", "confirm_email_domain"}),
-                owner_id=owner_id, stage=LEAD_START)
+    # phone_country is the lead's Region (saved as chosen; None when none was)
+    lead = Lead(**data.model_dump(exclude={"owner_id", "created_by_id", "confirm_email_domain", "confirm_shared_phone"}),
+                owner_id=owner_id, created_by_id=acting_user_id(), stage=LEAD_START, assigned_at=now())
     db.add(lead)
     db.flush()
     db.refresh(lead)  # loads "name", which the database builds from first + last name
     record_stage_change(db, lead_id=lead.id, from_stage=None, to_stage=LEAD_START, changed_by_id=actor_id)
     task = create_auto_task(db, stage=LEAD_START, owner_id=owner_id, record_name=lead.name, lead_id=lead.id)
-    # one notification for the new lead; it says so when someone else created it for the owner
-    assigned = actor_id != owner_id
-    stage_notice(
-        db, kind="Lead", stage=LEAD_START, record_name=lead.name, owner_id=owner_id,
-        actor_id=actor_id, lead_id=lead.id, task=task,
-        title="Lead assigned to you" if assigned else "Lead created",
-        details=[f"Company: {lead.company}", f"Source: {lead.source}"],
-    )
+    # the owner's notification (as before, one per new lead) and the owner's Manager's
+    lead_created_notices(db, lead, actor_id=actor_id, task=task)
     db.commit()
     db.refresh(lead)
     return lead_detail(lead)
@@ -176,10 +237,46 @@ def create_lead(data: schemas.LeadCreate, db: Session = Depends(get_db)):
 
 @router.get("/{lead_id}", response_model=schemas.LeadDetail)
 def get_lead(lead_id: int, db: Session = Depends(get_db)):
-    """The lead record page: details, tasks, notes and stage history."""
+    """The lead record page: details, tasks, notes and stage history. A pooled lead (Unassigned Pool) opens for
+    everyone, so Salespeople can decide whether to request it; those who can't assign it don't get its contact
+    details, tasks or notes (serializers.pool_summary_only)."""
     lead = get_or_404(db, Lead, lead_id, "Lead")
-    require_view(lead.owner_id, "lead")
+    if lead.owner_id is not None:
+        require_view(lead.owner_id, "lead")
     return lead_detail(lead)
+
+
+def check_new_lead_rules(lead: Lead, changes: dict) -> None:
+    """The New Lead rules on an edit (First Name; LinkedIn Profile URL for Lead Source LinkedIn; what the source is for
+    Other). Older leads may lack these values, so a rule is enforced only when the edit changes that value or the Lead
+    Source: an unrelated edit of an older lead still saves. A source other than Other keeps no description."""
+    def changed(field: str) -> bool:  # "" and None (or only spaces) are the same empty value
+        return field in changes and schemas.trimmed(changes[field]) != schemas.trimmed(getattr(lead, field))
+
+    if changed("first_name") and not changes["first_name"]:
+        raise HTTPException(status_code=400, detail=schemas.FIRST_NAME_REQUIRED)
+    # a new company name needs a letter or digit; an older lead's unchanged name (even "..") doesn't block other edits
+    if changed("company") and (problem := schemas.company_name_problem(changes["company"])):
+        raise HTTPException(status_code=400, detail=problem)
+    # the characters each field accepts (app/text_rules.py), for the fields this edit changes
+    for field, check in (("first_name", lambda v: person_name_problem(v, "first name")),
+                         ("last_name", lambda v: person_name_problem(v, "last name")),
+                         ("title", lambda v: text_problem(v, "title")),
+                         ("industry", lambda v: text_problem(v, "industry")),
+                         ("location", lambda v: text_problem(v, "location", letter=False)),
+                         ("source_detail", lambda v: text_problem(v, "lead source", letter=False))):
+        if changed(field) and (problem := check(changes[field])):
+            raise HTTPException(status_code=400, detail=problem)
+    source = changes.get("source") or lead.source
+    if source == "Other":
+        detail = changes.get("source_detail", lead.source_detail)
+        if (changed("source") or changed("source_detail")) and not detail:
+            raise HTTPException(status_code=400, detail=schemas.SOURCE_DETAIL_REQUIRED)
+    else:
+        changes["source_detail"] = None
+    if source == "LinkedIn" and (changed("source") or changed("linkedin_url")) \
+            and not changes.get("linkedin_url", lead.linkedin_url):
+        raise HTTPException(status_code=400, detail=schemas.LINKEDIN_PROFILE_REQUIRED)
 
 
 @router.put("/{lead_id}", response_model=schemas.LeadOut)
@@ -189,7 +286,14 @@ def update_lead(lead_id: int, data: schemas.LeadUpdate, db: Session = Depends(ge
     lead.untouched = False  # someone is working on it now
     changes = data.model_dump(exclude_unset=True)
     changes.pop("changed_by_id", None)
+    if changes.get("currency") is None:
+        changes.pop("currency", None)  # left as it is
     domain_confirmed = changes.pop("confirm_email_domain", False)
+    phone_confirmed = changes.pop("confirm_shared_phone", False)
+    if changes.get("demo_date") is not None:  # IST unless an offset is given; a new demo date must be in the future
+        when = demo_input(changes["demo_date"])
+        unchanged = lead.demo_date is not None and when.replace(second=0) == lead.demo_date.replace(second=0)
+        changes["demo_date"] = lead.demo_date if unchanged else require_future(when)
     actor = acting_user_id()
     new_owner = changes.pop("owner_id", None)  # a new owner is a transfer (same rules and history as Transfer)
     old_demo = lead.demo_date
@@ -201,21 +305,45 @@ def update_lead(lead_id: int, data: schemas.LeadUpdate, db: Session = Depends(ge
             raise HTTPException(status_code=400, detail=problem)
         if email and email.strip().lower() != (lead.email or "").strip().lower():
             check_email_free(db, email, exclude_lead_id=lead.id)
-    for field in ("last_name", "company", "source"):  # required, like Salesforce
+    for field in ("company", "source"):  # required, like Salesforce
         if field in changes and not changes[field]:
             raise HTTPException(status_code=400, detail=f"{field} can't be empty")
+    check_new_lead_rules(lead, changes)
+    # Last Name is optional, but the lead keeps a name: a first name or a last name (an older lead may have only one)
+    if not (schemas.trimmed(changes.get("first_name", lead.first_name)) or
+            schemas.trimmed(changes.get("last_name", lead.last_name))):
+        raise HTTPException(status_code=400, detail=schemas.NAME_REQUIRED)
+    if "last_name" in changes:
+        changes["last_name"] = changes["last_name"] or ""  # the column holds "" for "no last name"
+    region = changes.get("phone_country", lead.phone_country)
+    if "phone" in changes:
+        if not (changes["phone"] or "").strip():
+            changes["phone"] = None  # cleared (the Region stays)
+        elif phone_key(changes["phone"]) != phone_key(lead.phone):  # a new number: checked and in international format
+            changes["phone"] = lead_phone(changes["phone"], region)
+    if "phone_country" in changes and changes["phone_country"] != lead.phone_country:
+        # a new Region for an unchanged number given with its +code: the code must be the Region's
+        if problem := phone_region_problem(changes.get("phone", lead.phone), region):
+            raise HTTPException(status_code=422, detail=problem)
+    if changes.get("phone") and phone_key(changes["phone"]) != phone_key(lead.phone):  # a new number: phone_matches.py
+        check_lead_phone(db, changes["phone"], first_name=changes.get("first_name", lead.first_name),
+                         last_name=changes.get("last_name", lead.last_name), company=changes.get("company", lead.company),
+                         exclude_lead_id=lead.id, confirmed=phone_confirmed)
     for field, value in changes.items():
         setattr(lead, field, value)
     if new_owner is not None and new_owner != lead.owner_id:
+        if lead.owner_id is None:  # pooled: only Assign gives it an owner (one lead, to a Salesperson)
+            raise HTTPException(status_code=400, detail="This lead is in the Unassigned Pool: use Assign to give it "
+                                                        "to a Salesperson")
         require_transfer(lead.owner_id)
         transfer_lead(db, lead, new_owner, None, actor)
     if lead.stage == "Demo" and lead.demo_date != old_demo:
         # demo rescheduled: move the demo reminders and tell the owner
         prep = schedule_demo_tasks(db, lead)
         if lead.demo_date is not None:
-            was = f" (was {old_demo:%d %b %Y %I:%M %p})" if old_demo else ""
+            was = f" (was {demo_text(old_demo)})" if old_demo else ""
             notify(db, lead.owner_id, "Lead demo rescheduled",
-                   "\n".join([f'Demo with "{lead.name}" is now on {lead.demo_date:%d %b %Y at %I:%M %p}{was}.',
+                   "\n".join([f'Demo with "{lead.name}" is now on {demo_text(lead.demo_date, "%d %b %Y at %I:%M %p")}{was}.',
                                *task_line("Prep reminder", prep)]),
                    link=record_link(lead_id=lead.id))
     db.commit()
@@ -226,9 +354,13 @@ def update_lead(lead_id: int, data: schemas.LeadUpdate, db: Session = Depends(ge
 # ---------- transfer ----------
 
 def transfer_lead(db: Session, lead: Lead, to_user_id: int, note: str | None, actor_id: int,
-                  quiet: bool = False) -> LeadTransfer:
-    """Gives the lead to another user and saves who, when, from and to. Only the owner changes.
-    quiet=True (bulk transfer): no notifications here; the caller sends one summary instead."""
+                  quiet: bool = False, request_id: int | None = None) -> LeadTransfer:
+    """Gives the lead to another user and saves who, when, from and to (and the approved request, if any). Only the
+    owner changes. quiet=True (bulk transfer): no notifications here; the caller sends one summary instead.
+    A pooled lead never moves this way (Transfer, an edit, bulk transfer, the Assistant): it is assigned (below)."""
+    if lead.owner_id is None:
+        raise HTTPException(status_code=400, detail="This lead is in the Unassigned Pool: the Admin or a Manager "
+                                                    "assigns it with Assign, one lead at a time")
     target = db.get(User, resolve_user_id(db, to_user_id))
     if not target.is_active:
         raise HTTPException(status_code=400, detail=f"{target.full_name} is deactivated. Choose an active user.")
@@ -236,9 +368,9 @@ def transfer_lead(db: Session, lead: Lead, to_user_id: int, note: str | None, ac
         raise HTTPException(status_code=400, detail=f"This lead already belongs to {target.full_name}")
     previous = lead.owner
     record = LeadTransfer(lead_id=lead.id, from_user_id=lead.owner_id, to_user_id=target.id,
-                          transferred_by_id=actor_id, note=(note or "").strip() or None)
+                          transferred_by_id=actor_id, note=(note or "").strip() or None, request_id=request_id)
     db.add(record)
-    lead.owner_id = target.id
+    lead.owner_id, lead.assigned_at = target.id, now()  # the new owner's ownership starts now
     db.flush()
     db.refresh(lead)
     # the lead stays at its stage with its history; its open follow-ups (the previous owner's and the system's,
@@ -251,8 +383,9 @@ def transfer_lead(db: Session, lead: Lead, to_user_id: int, note: str | None, ac
         return record
     actor = db.get(User, actor_id)
     if target.id != actor_id:
-        lines = [f'{actor.full_name if actor else "Someone"} transferred lead "{lead.name}" ({lead.company or "no company"}) '
-                 f'to you{f" from {previous.full_name}" if previous else ""}.',
+        lines = [f'{actor.full_name if actor else "Someone"} transferred a lead to you'
+                 f'{f" from {previous.full_name}" if previous else ""}.', *lead_details(lead),
+                 f'Assigned by: {actor.full_name if actor else "Someone"}', "",
                  *handover_lines(db, stage=lead.stage, tasks=tasks, lead_id=lead.id)]
         if record.note:
             lines.append(f"Transfer note: {record.note}")
@@ -286,15 +419,20 @@ def _bulk_leads(db: Session, ids: list[int]) -> list[tuple[int, Lead | None]]:
 
 
 def _skip(lead_id: int, lead: Lead | None, exc: HTTPException) -> dict:
-    """A lead that was left out, and why. Leads the user can't see are not named (and look like they don't exist)."""
+    """A lead that was left out, and why. Leads the user can't see are not named (and look like they don't exist).
+    A pooled lead is listed for everyone, so it is named, with what to do instead."""
+    if lead is not None and lead.owner_id is None and exc.status_code in (403, 404):
+        return {"id": lead_id, "name": lead.name,
+                "reason": "In the Unassigned Pool: only the Admin or a Manager can change it (you can request it)"}
     hidden = lead is None or exc.status_code == 404
     return {"id": lead_id, "name": f"Lead {lead_id}" if hidden else lead.name,
             "reason": "Not found, or you don't have access to it" if hidden else str(exc.detail)}
 
 
-def _summary_notice(db: Session, title: str, lines: list[str], told: set[int], skip: set[int]) -> None:
+def _summary_notice(db: Session, title: str, lines: list[str], told: set[int], skip: set[int], *,
+                    email: bool = True) -> None:
     for user_id in told - skip:
-        notify(db, user_id, title, "\n".join(lines)[:500], link="/leads", category="assignment")
+        notify(db, user_id, title, "\n".join(lines)[:500], link="/leads", category="assignment", email=email)
 
 
 @router.post("/bulk-transfer")
@@ -357,11 +495,14 @@ def bulk_delete(data: schemas.BulkLeads, db: Session = Depends(get_db)):
     if deleted:
         names = ", ".join(d["name"] for d in deleted[:10]) + (f" and {len(deleted) - 10} more" if len(deleted) > 10 else "")
         managers = set(db.scalars(select(User.id).where(User.role.in_(("Manager", "Admin")), User.is_active.is_(True))).all())
+        # deletions are told on the bell only (no email): the Activity Log and Deleted Leads keep the record
         _summary_notice(db, "Leads deleted", [f"{me.full_name} deleted {len(deleted)} lead{'s' if len(deleted) != 1 else ''}: {names}."],
-                        managers, {me.id})
+                        managers, {me.id}, email=False)
         for owner_id, lead_names in by_owner.items():
+            if owner_id is None:  # pooled leads: nobody owned them
+                continue
             _summary_notice(db, "Leads deleted", [f"{me.full_name} deleted {len(lead_names)} of your leads: {', '.join(lead_names[:10])}."],
-                            {owner_id}, {me.id, *managers})
+                            {owner_id}, {me.id, *managers}, email=False)
     db.commit()
     return {"deleted": len(deleted), "removed": deleted, "skipped": skipped}
 
@@ -380,6 +521,145 @@ def transfer(lead_id: int, data: schemas.LeadTransfer, db: Session = Depends(get
     return lead_detail(lead)
 
 
+# ---------- the Unassigned Pool: one pooled lead to a Salesperson ----------
+
+def pool_recipient(db: Session, user_id: int, approver=None) -> User:
+    """Who a pooled lead can go to: an active Salesperson; for a Manager, only one who reports to them."""
+    me = approver or acting_user()
+    target = db.get(User, user_id)
+    if target is None or not target.is_active or target.role != "Salesperson":
+        raise HTTPException(status_code=400, detail="Choose an active Salesperson to assign the lead to")
+    if not me.is_admin and target.reports_to_id != me.id:
+        raise HTTPException(status_code=403, detail="You can assign leads only to Salespeople in your team "
+                                                    "(who report to you)")
+    return target
+
+
+def assign_from_pool(db: Session, lead: Lead, target: User, actor_id: int, note: str | None,
+                     request: LeadTransferRequest | None = None, quiet: bool = False) -> LeadTransfer:
+    """Gives a pooled lead its first owner. The caller locked the lead (get_for_update) and checked who may do it.
+    Only the owner changes: the stage, Created By and Created Date stay. The assignment time is saved, and the
+    transfer history says who assigned it, to whom, when, and the request behind it. Every other pending request
+    for the lead is closed, so a later approval can't overwrite the owner. The new owner is told once; emails follow
+    each person's settings and go only after the save."""
+    if lead.owner_id is not None:  # someone assigned it first (two Managers at once, or a request approved)
+        raise pool_conflict(lead)
+    ensure_open(lead)
+    record = LeadTransfer(lead_id=lead.id, from_user_id=None, to_user_id=target.id, transferred_by_id=actor_id,
+                          note=(note or "").strip() or None, request_id=request.id if request else None)
+    db.add(record)
+    lead.owner_id, lead.assigned_at = target.id, now()
+    db.flush()
+    db.refresh(lead)
+    # a pooled lead has no follow-ups (none can be added there); any system task left over goes with it
+    tasks = reassign_system_tasks(db, target.id, lead_id=lead.id)
+    actor = db.get(User, actor_id)
+    others = select(LeadTransferRequest).where(LeadTransferRequest.lead_id == lead.id,
+                                               LeadTransferRequest.status == "Pending")
+    if request is not None:
+        others = others.where(LeadTransferRequest.id != request.id)
+    for other in db.scalars(others).all():
+        other.status, other.decided_by_id, other.decided_at = "Rejected", actor_id, now()
+        other.decision_note = f"The lead was assigned to {target.full_name}"
+        if other.requested_by_id != target.id:
+            notify(db, other.requested_by_id, "Lead request closed",
+                   f'Your request for lead "{lead.name}" was closed: it was assigned to {target.full_name}.',
+                   link="/transfer-requests", category="assignment")
+    # quiet (Assign for several selected leads): the new owner gets one summary from the caller instead of one per lead
+    if target.id != actor_id and not quiet:
+        how = "approved your request for a lead" if request else "assigned you a lead"
+        lines = [f'{actor.full_name if actor else "Someone"} {how} from the Unassigned Pool.', *lead_details(lead),
+                 f'Assigned by: {actor.full_name if actor else "Someone"}', "",
+                 *handover_lines(db, stage=lead.stage, tasks=tasks, lead_id=lead.id)]
+        if record.note:
+            lines.append(f"Note: {record.note}")
+        notify(db, target.id, "Lead assigned to you", "\n".join(lines), link=f"/leads/{lead.id}",
+               category="assignment")
+    log_activity(db, actor_id, "Lead assigned", lead.name,
+                 f"From the Unassigned Pool to {target.full_name}" + (f" • Request #{request.id}" if request else "")
+                 + (f" • Note: {record.note}" if record.note else ""))
+    return record
+
+
+@router.post("/{lead_id}/assign", response_model=schemas.LeadDetail)
+def assign(lead_id: int, data: schemas.LeadAssign, db: Session = Depends(get_db)):
+    """Give one lead from the Unassigned Pool to an active Salesperson: the Admin (anyone), or a Manager with
+    Reassign owner (only the Salespeople who report to them). One lead per request: there is no bulk assign or
+    claim. The lead is locked while this runs, so when two people assign it at the same moment one succeeds and the
+    other gets 409 without changing the owner. Salespeople request a pooled lead instead (transfer requests)."""
+    me = acting_user()
+    if not manages_pool(me):
+        raise HTTPException(status_code=403, detail='Only the Admin or a Manager with "Reassign owner" can assign '
+                                                    "leads from the Unassigned Pool."
+                                                    + (" You can request this lead instead." if me.role == "Salesperson" else ""))
+    lead = get_for_update(db, Lead, lead_id, "Lead")
+    if lead.owner_id is not None:
+        raise pool_conflict(lead)
+    target = pool_recipient(db, data.to_user_id)
+    assign_from_pool(db, lead, target, me.id, data.note)
+    db.commit()
+    db.refresh(lead)
+    return lead_detail(lead)
+
+
+POOL_ASSIGN_ONLY = ('Only the Admin or a Manager with "Reassign owner" can assign leads from the Unassigned Pool.')
+
+
+@router.post("/bulk-assign")
+def bulk_assign(data: schemas.BulkAssign, db: Session = Depends(get_db)):
+    """Assign the pooled leads ticked in the Leads list to one Salesperson (direct assignment, not a request): the
+    Admin to any active Salesperson, a Manager with Reassign owner only to the active Salespeople who report to them,
+    as Assign on one lead. Salespeople request pooled leads instead. Only the ids sent are used (up to 500).
+
+    Each lead goes through the single Assign's own steps (assign_from_pool) under its own lock and its own save: it
+    must still be in the pool and open when its turn comes; then it gets its owner, assignment time, Transfer History
+    record and Activity Log line, and every pending request for it is closed (each requester told once). A lead that
+    was assigned meanwhile is a conflict and keeps its new owner; one that can't be assigned is skipped with the
+    reason; an unexpected failure saves nothing for that lead. The new owner gets one summary for the whole batch
+    (as a bulk transfer does), not one notice per lead; emails follow each person's settings."""
+    me = acting_user()
+    if not manages_pool(me):
+        raise HTTPException(status_code=403, detail=POOL_ASSIGN_ONLY
+                            + (" You can request these leads instead." if me.role == "Salesperson" else ""))
+    target = pool_recipient(db, data.to_user_id)  # an active Salesperson, and for a Manager one of their own
+    note = (data.note or "").strip() or None
+    done, conflicts, skipped, failed = [], [], [], []
+    for lead_id in sorted(set(data.lead_ids)):  # one at a time, in id order (each locks only its own lead)
+        found = db.get(Lead, lead_id)
+        row = {"id": lead_id, "name": found.name if found is not None else f"Lead {lead_id}"}
+        try:
+            lead = get_for_update(db, Lead, lead_id, "Lead")
+            if lead.owner_id is not None:  # owned (assigned meanwhile, or never pooled): its owner stays
+                owner = lead.owner.full_name if lead.owner and can_view(lead.owner_id) else "another user"
+                raise HTTPException(status_code=409, detail=f"Not in the Unassigned Pool any more: it belongs to {owner}")
+            assign_from_pool(db, lead, target, me.id, note, quiet=True)
+            db.commit()
+        except HTTPException as exc:
+            db.rollback()  # nothing of this lead is kept
+            (conflicts if exc.status_code == 409 else skipped).append(row | {"reason": str(exc.detail)})
+            continue
+        except SQLAlchemyError:
+            db.rollback()
+            log.exception("Bulk assign: lead %s couldn't be saved", lead_id)
+            failed.append(row | {"reason": "It couldn't be saved. Try again."})
+            continue
+        done.append(row)
+    if done:
+        count = len(done)
+        names = ", ".join(d["name"] for d in done[:10]) + (f" and {count - 10} more" if count > 10 else "")
+        lines = [f"{me.full_name} assigned you {count} lead{'s' if count != 1 else ''} from the Unassigned Pool: {names}."]
+        if note:
+            lines.append(f"Note: {note}")
+        notify(db, target.id, "Leads assigned to you" if count != 1 else "Lead assigned to you", "\n".join(lines)[:500],
+               link="/leads" if count != 1 else f"/leads/{done[0]['id']}", category="assignment")
+        log_activity(db, me.id, "Leads assigned", f"{count} lead{'s' if count != 1 else ''}",
+                     f"From the Unassigned Pool to {target.full_name}: {names}"
+                     + (f" • {len(conflicts) + len(skipped) + len(failed)} not assigned" if conflicts or skipped or failed else ""))
+        db.commit()
+    return {"assigned": count if done else 0, "to": target.full_name, "done": done, "conflicts": conflicts,
+            "skipped": skipped, "failed": failed}
+
+
 # ---------- demo cancellation ----------
 
 @router.post("/{lead_id}/cancel-demo", response_model=schemas.LeadDetail)
@@ -391,6 +671,7 @@ def cancel_demo(lead_id: int, data: schemas.CancelDemo, db: Session = Depends(ge
       required."""
     lead = get_for_update(db, Lead, lead_id, "Lead")
     require_edit(lead.owner_id, "lead")
+    ensure_owned(lead)
     if lead.stage != "Demo":
         raise HTTPException(status_code=400, detail="Only a lead at the Demo stage has a demo to cancel")
     reason = (data.reason or "").strip()
@@ -402,20 +683,18 @@ def cancel_demo(lead_id: int, data: schemas.CancelDemo, db: Session = Depends(ge
     by = acting_user_id()
     was = lead.demo_date
     if data.reschedule_to is not None:
-        new_date = data.reschedule_to.replace(tzinfo=None, microsecond=0)
-        if new_date <= now():
-            raise HTTPException(status_code=400, detail="Choose a new demo date and time in the future")
+        new_date = future_demo(data.reschedule_to, "Choose a new demo date and time in the future")
         if was is not None and new_date == was:
             raise HTTPException(status_code=400, detail="The demo is already booked for that date and time")
         lead.demo_date = new_date
-        note = f"Demo rescheduled to {new_date:%d %b %Y %I:%M %p}" + (f": {reason}" if reason else "")
+        note = f"Demo rescheduled to {demo_text(new_date)}" + (f": {reason}" if reason else "")
         record_stage_change(db, lead_id=lead.id, from_stage="Demo", to_stage="Demo", changed_by_id=by, note=note)
         if open_system_task(db, AUTO_TASKS["Demo"][0], lead_id=lead.id) is None:  # e.g. the demo task was ticked off
             create_auto_task(db, stage="Demo", owner_id=lead.owner_id, record_name=lead.name, lead_id=lead.id,
                              due_date=new_date)
         prep = schedule_demo_tasks(db, lead)  # moves "Conduct demo" and "Prepare for demo"
-        lines = [f'Demo with "{lead.name}" is now on {new_date:%d %b %Y at %I:%M %p}'
-                 + (f" (was {was:%d %b %Y %I:%M %p})." if was else "."), *task_line("Prep reminder", prep)]
+        lines = [f'Demo with "{lead.name}" is now on {demo_text(new_date, "%d %b %Y at %I:%M %p")}'
+                 + (f" (was {demo_text(was)})." if was else "."), *task_line("Prep reminder", prep)]
         if reason:
             lines.append(f"Reason: {reason}")
         notify(db, lead.owner_id, "Lead demo rescheduled", "\n".join(lines), link=record_link(lead_id=lead.id))
@@ -429,7 +708,7 @@ def cancel_demo(lead_id: int, data: schemas.CancelDemo, db: Session = Depends(ge
     auto_close_open_tasks(db, lead_id=lead.id)  # closes "Conduct demo" and "Prepare for demo"
     task = add_stage_task(db, data.task, owner_id=task_owner, record_owner_id=lead.owner_id, actor_id=by,
                           lead_id=lead.id)
-    details = [f"Cancelled demo: {was:%d %b %Y %I:%M %p}" if was else "No demo date was set"]
+    details = [f"Cancelled demo: {demo_text(was)}" if was else "No demo date was set"]
     if reason:
         details.append(f"Reason: {reason}")
     stage_notice(db, kind="Lead", stage="Revisit", record_name=lead.name, owner_id=lead.owner_id, actor_id=by,
@@ -453,6 +732,9 @@ def change_stage(lead_id: int, data: schemas.LeadStageChange, db: Session = Depe
     if lead.stage == data.stage:
         raise HTTPException(status_code=400, detail=f"Lead {lead_id} is already at {data.stage}")
     require_edit(lead.owner_id, "lead")
+    ensure_owned(lead)
+    if data.stage == "Demo" and data.demo_date:  # in server time, and in the future
+        data.demo_date = future_demo(data.demo_date)
     task_owner = stage_task_owner(db, data.task, lead.owner_id)
     lead.untouched = False  # someone is working on it now
     by = acting_user_id()
@@ -490,7 +772,7 @@ def change_stage(lead_id: int, data: schemas.LeadStageChange, db: Session = Depe
                              due_date=data.demo_date)
         prep = schedule_demo_tasks(db, lead)  # "Conduct demo" reminder + day-before prep task
         if lead.demo_date:
-            details.append(f"Demo date: {lead.demo_date:%d %b %Y %I:%M %p}")
+            details.append(f"Demo date: {demo_text(lead.demo_date)}")
         details += task_line("Prep reminder", prep)
     details.append(f"Note: {data.note}")
     stage_notice(db, kind="Lead", stage=data.stage, record_name=lead.name, owner_id=lead.owner_id,
@@ -506,6 +788,7 @@ def mark_lost(lead_id: int, data: schemas.MarkLost, db: Session = Depends(get_db
     lead = get_for_update(db, Lead, lead_id, "Lead")
     ensure_open(lead)
     require_edit(lead.owner_id, "lead")
+    ensure_owned(lead)
     lead.untouched = False  # someone is working on it now
     by = acting_user_id()
     old = lead.stage
@@ -532,6 +815,7 @@ def mark_unqualified(lead_id: int, data: schemas.MarkUnqualified, db: Session = 
     lead = get_for_update(db, Lead, lead_id, "Lead")
     ensure_open(lead)
     require_edit(lead.owner_id, "lead")
+    ensure_owned(lead)
     lead.untouched = False
     by = acting_user_id()
     old = lead.stage
@@ -557,6 +841,7 @@ def reopen(lead_id: int, data: schemas.ReopenLead, db: Session = Depends(get_db)
     if lead.stage != "Unqualified":
         raise HTTPException(status_code=400, detail="Only an Unqualified lead can be reopened")
     require_edit(lead.owner_id, "lead")
+    ensure_owned(lead)
     task_owner = stage_task_owner(db, data.task, lead.owner_id)
     by = acting_user_id()
     lead.stage, lead.closed_at = LEAD_START, None
@@ -579,11 +864,12 @@ def convert_lead(lead_id: int, data: schemas.ConvertLead, db: Session = Depends(
     """Convert an open lead, like Salesforce: creates (or reuses) the Account, creates the Contact
     and the Opportunity. Lead tasks are auto-closed. The note is required (saved in the stage history of the lead and
     of the new opportunity), and so is the user's new task: it is linked to the new opportunity, instead of the
-    system's 'Send proposal' task."""
-    forbid_admin_create("opportunities")
+    system's 'Send proposal' task. Managers, Salespeople and the Admin can convert (record access is checked as for
+    any edit); the opportunity, account and contact belong to the lead's owner."""
     lead = get_for_update(db, Lead, lead_id, "Lead")
     ensure_open(lead)
     require_edit(lead.owner_id, "lead")
+    ensure_owned(lead)
     task_owner = stage_task_owner(db, data.task, lead.owner_id)  # the new opportunity's owner is the lead's
     lead.untouched = False  # someone is working on it now
     # Convert comes after Demo: every required stage up to Demo must be done (or confirmed as done)
@@ -597,19 +883,21 @@ def convert_lead(lead_id: int, data: schemas.ConvertLead, db: Session = Depends(
     if data.account_id is not None:
         account = get_or_404(db, Account, data.account_id, "Account")
     else:
-        account = find_account(db, lead.company or lead.name)
+        account = find_account(db, lead.company or lead.name, lead.company_website)  # same name or same website
     reused_account = account is not None
     if account is None:
         account = Account(
             name=lead.company or lead.name, industry=lead.industry, phone=lead.phone, owner_id=lead.owner_id,
             website=lead.company_website, linkedin_url=lead.company_linkedin_url, address=lead.location,
-            annual_revenue=lead.annual_revenue, employees=lead.employees,
+            annual_revenue=lead.annual_revenue, currency=lead.currency, employees=lead.employees,
         )
         db.add(account)
         db.flush()
 
     contact = find_contact(db, account.id, email=lead.email, first_name=lead.first_name, last_name=lead.last_name)
     reused_contact = contact is not None
+    if contact is None:  # a new contact: its email can't already belong to a contact on another account
+        ensure_email_free_for_contact(db, lead.email, account)
     opportunity_name = (data.opportunity_name or "").strip() or default_name(account.name)
     # the same person at the same company can't have the same open opportunity twice (one salesperson per deal)
     ensure_no_duplicate(db, account, contact, opportunity_name)
@@ -621,6 +909,7 @@ def convert_lead(lead_id: int, data: schemas.ConvertLead, db: Session = Depends(
             job_title=lead.title,
             email=lead.email,
             phone=lead.phone,
+            phone_country=lead.phone_country,  # the lead's Region goes with its phone (empty stays empty)
             linkedin_url=lead.linkedin_url,
             account_id=account.id,
             owner_id=lead.owner_id,
@@ -633,6 +922,7 @@ def convert_lead(lead_id: int, data: schemas.ConvertLead, db: Session = Depends(
         stage="Opportunity",
         probability=STAGE_PROBABILITY["Opportunity"],
         expected_value=data.expected_value,
+        currency=data.currency or lead.currency or DEFAULT_CURRENCY,
         expected_close_date=data.expected_close_date or (date.today() + timedelta(days=30)),
         account_id=account.id,
         primary_contact_id=contact.id,
@@ -693,21 +983,24 @@ def delete_lead(lead_id: int, db: Session = Depends(get_db)):
     # the Admin and Managers, and the owner when someone else deleted it
     told = db.scalars(select(User).where(or_(User.role.in_(("Admin", "Manager")), User.id == owner_id),
                                           User.is_active.is_(True), User.id != me.id)).all()
-    for user in told:
-        notify(db, user.id, "Lead deleted", f'Lead "{name}" was deleted by {me.full_name}.\n{summary}', link="/leads")
+    for user in told:  # on the bell only (no email); the Assistant's Delete lead comes here too
+        notify(db, user.id, "Lead deleted", f'Lead "{name}" was deleted by {me.full_name}.\n{summary}', link="/leads",
+               email=False)
     db.commit()
     return {"message": f'Lead "{name}" was deleted.'}
 
 
 def delete_one(db: Session, lead: Lead, actor_id: int) -> tuple[str, str, int]:
-    """Deletes a lead that is not converted, with its tasks, notes, emails and history, and logs it.
+    """Deletes a lead that is not converted, with its tasks, notes, emails and history, and logs it. A copy of the lead
+    and its notes is kept in Deleted Leads (app/routers/deleted_leads.py), to restore it to the Unassigned Pool.
     Permission is checked by the caller. Returns (name, summary, owner id) for the notifications."""
     if lead.stage == "Converted" or lead.opportunity is not None:
         raise HTTPException(status_code=400, detail="A converted lead can't be deleted: it has an opportunity.")
-    owner = lead.owner.full_name if lead.owner else "Unknown"
+    owner = lead.owner.full_name if lead.owner else ("Unassigned Pool" if lead.owner_id is None else "Unknown")
     summary = " • ".join(x for x in (lead.company, lead.email, f"Owner: {owner}", f"Stage: {lead.stage}") if x)
     name = lead.name
     owner_id = lead.owner_id
+    keep_copy(db, lead, owner, actor_id)  # Leads > Deleted Leads can restore it
     email_ids = select(Email.id).where(Email.lead_id == lead.id)
     db.execute(delete(EmailAttachment).where(EmailAttachment.email_id.in_(email_ids)))
     db.execute(delete(Email).where(Email.lead_id == lead.id))

@@ -4,9 +4,17 @@ import React, { useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { StageFiles } from "./Attachments";
 import LinkedInField from "./LeadAutofill";
+import PhoneField from "./PhoneField";
+// Log a call (Opportunities board card details): a note on the opportunity, saved only when the form is submitted
+import { CALL_OUTCOMES, callNoteBody } from "./listHelpers";
 import { ConvertCheck, NewOpportunityFields, newOpportunityPayload } from "./NewOpportunity";
 import {
   ATTACHMENT_STAGES,
+  CONTACT_FORM,
+  contactAnswerFields,
+  contactAutofillFields,
+  contactProblems,
+  OPPORTUNITY_CONTACT_FORM,
   LEAD_FLOW,
   LEAD_OPTIONAL_STAGES,
   LEAD_SOURCES,
@@ -18,8 +26,16 @@ import {
   emailWebsiteProblem,
   websiteHost,
   isPersonalEmail,
+  LEAD_EMAIL_INVALID,
+  companyNameProblem,
+  phoneKey,
+  leadFieldsRequired,
+  leadFormProblems,
+  leadServerProblems,
+  sourceAfterLinkedInMatch,
   localInput,
   newRecordProblems,
+  SOURCE_DETAIL_MAX,
   skippedStages,
   stageNote,
   stageNoteField,
@@ -27,11 +43,17 @@ import {
   stageTaskNeeded,
   stageTaskPayload,
   stageTaskProblems,
+  opportunityMovesForward,
+  unfinishedStageTasks,
   UNQUALIFIED_REASONS,
   REVISIT_REASONS,
+  demoDateMin,
 } from "./domain";
 import { can } from "./permissions";
-import { Icon } from "./ui";
+import { BUSINESS_TZ_LABEL, formatBusiness, fromBusinessInput, toBusinessInput } from "./businessTime";
+import { shortDate } from "./format";
+import { AmountField, Icon } from "./ui";
+import { RequestTransferDialog } from "./TransferRequests";
 
 const go = (path) => {
   window.location.hash = path;
@@ -67,7 +89,8 @@ export default function Modal({ modal, close, data, run, notify, user }) {
     companyMatches && (
       <div className="company-box" role="status">
         <b>
-          <Icon name="warn" size={14} /> {companyMatches.total} existing record{companyMatches.total === 1 ? "" : "s"} for this company
+          <Icon name="warn" size={14} /> {companyMatches.total} existing record{companyMatches.total === 1 ? "" : "s"}{" "}
+          {companyMatches.matches.every((m) => m.similar) ? "with a similar company name (it may be the same company)" : "for this company"}
         </b>
         {companyMatches.owners?.length > 0 && (
           <div className="company-owners">
@@ -83,6 +106,7 @@ export default function Modal({ modal, close, data, run, notify, user }) {
               <small>
                 {" "}
                 {m.type} • {m.stage} • Owner: {m.mine ? "You" : m.owner}
+                {m.similar ? " • Similar name" : ""}
               </small>
             </li>
           ))}
@@ -115,6 +139,64 @@ export default function Modal({ modal, close, data, run, notify, user }) {
         <small className="field-hint">You can still save. Check with the owner so two people don't work the same company.</small>
       </div>
     );
+  // New Account / New Contact: the account with this company name or website, or the contact with this email, already
+  // exists. Looked up when a field is left; saving is blocked (the server refuses it too): use the existing record.
+  const [dupes, setDupes] = useState([]);
+  const dupeCheck = useRef(0); // only the latest lookup counts (an earlier, slower one can answer last)
+  const checkDupes = (e) => {
+    const form = e.currentTarget.closest("form");
+    if (!form) return;
+    const v = Object.fromEntries(new FormData(form));
+    const lookup =
+      type === "account"
+        ? api.accountDuplicates((v.name || "").trim(), (v.website || "").trim())
+        : api.contactDuplicates({ email: (v.email || "").trim(), account_id: v.account_id, first_name: (v.first_name || "").trim(), last_name: (v.last_name || "").trim() });
+    const mine = ++dupeCheck.current;
+    lookup
+      .then((res) => mine === dupeCheck.current && setDupes(res.matches || []))
+      .catch(() => mine === dupeCheck.current && setDupes([]));
+  };
+  const WHY = {
+    name: "the same name",
+    website: "the same website",
+    email: "this email",
+    lead: "this email (an open lead: convert it instead)",
+    similar: "a similar name (it may be the same company)",
+  };
+  // a similar name only (not the same name or website) may be another company: it is shown, and saving is allowed
+  const onlySimilar = dupes.length > 0 && dupes.every((m) => m.why === "similar");
+  const dupeBox = () =>
+    dupes.length > 0 && (
+      <div className="company-box" role="alert">
+        <b>
+          <Icon name="warn" size={14} /> {onlySimilar ? "Possibly already in the CRM" : "Already in the CRM"}
+        </b>
+        <ul>
+          {dupes.map((m, i) => (
+            <li key={i}>
+              {m.id ? (
+                <a href={`#/${m.type === "Lead" ? "leads" : type === "account" ? "accounts" : "contacts"}/${m.id}`} target="_blank" rel="noreferrer">
+                  {m.name}
+                </a>
+              ) : (
+                <span>{m.name}</span>
+              )}
+              <small>
+                {" "}
+                {m.type || "Account"} with {WHY[m.why]}
+                {m.account ? ` • ${m.account}` : ""} • Owner: {m.mine ? "You" : m.owner}
+              </small>
+            </li>
+          ))}
+        </ul>
+        <small className="field-hint">
+          {onlySimilar
+            ? "If it is the same company, use that account. If it is a different company, Save anyway creates this account."
+            : `Use the existing ${type === "account" ? "account" : "record"} instead of creating a duplicate, or ask its owner or a Manager.`}
+        </small>
+        {onlySimilar && <input type="hidden" name="confirm_new_company" value="1" />}
+      </div>
+    );
   // Cancel Demo: "reschedule" (pick a new date, stay at Demo) or "nurturing" (cancel, back to Revisit)
   const [demoChoice, setDemoChoice] = useState("reschedule");
   // New Opportunity / Convert: the same open opportunity already exists (saving is blocked until it's changed)
@@ -131,21 +213,92 @@ export default function Modal({ modal, close, data, run, notify, user }) {
   const noteField = stageNoteField(type, demoChoice);
   const [noteError, setNoteError] = useState(false);
   const [emailError, setEmailError] = useState(""); // lead email already in the CRM, or not on the company domain
-  // New Account / New Contact: required fields left empty (or an invalid email), shown under each field
+  // that email is someone else's open lead: ask for it to be transferred instead (the owner, their Manager or the Admin approves)
+  const [askFor, setAskFor] = useState(null);
+  const [asking, setAsking] = useState(false);
+  // New Account / New Contact: required fields left empty (or an invalid email), shown under each field. The lead form
+  // shows its own (First Name, Specify lead source, LinkedIn Profile URL, web addresses) the same way.
   const [fieldErrors, setFieldErrors] = useState({});
+  // Lead form: the chosen Lead Source decides whether "Specify lead source" shows and the LinkedIn URL is required
+  const [leadSource, setLeadSource] = useState(record?.source || "Other");
+  // New Lead: a successful LinkedIn lookup selects LinkedIn while the source is still the untouched default or blank
+  // (sourceAfterLinkedInMatch). A source the user picked, or an Other they described, is kept.
+  const sourceChosen = useRef(false);
+  // filled: the fields Apollo just filled or cleared; a message they show is checked again
+  const linkedInMatched = (filled = []) => {
+    const form = ref.current?.querySelector("form");
+    const list = form?.elements.source;
+    if (!list) return;
+    const next = sourceAfterLinkedInMatch({ current: list.value, chosen: sourceChosen.current, detail: form.elements.source_detail?.value });
+    if (next) {
+      list.value = next; // not the user's choice: a later lookup may still update it, and the user can change it
+      setLeadSource(next);
+      setFieldErrors(({ source_detail: _, linkedin_url: __, ...rest }) => rest);
+    }
+    recheckLead(form, next ? [...filled, "source"] : filled, true);
+  };
+  // New Contact: the chosen account, which LinkedIn autofill compares with Apollo's employer (and never changes)
+  const [contactAccount, setContactAccount] = useState(String(modal.defaults?.account_id ?? ""));
+  const leadNeeds = leadFieldsRequired(leadSource, type === "lead" ? record : null);
   const newRecord = type === "account" || type === "contact";
   const fieldError = (name) => (name === "email" && emailError) || fieldErrors[name] || "";
   const errorId = (name) => (name === "email" && emailError ? "email-error" : `${name}-field-error`);
   const clearError = (name) => {
-    if (name === "email" && emailError) setEmailError("");
+    if (name === "email" && emailError) {
+      setEmailError("");
+      setAskFor(null);
+    }
     if (fieldErrors[name]) setFieldErrors(({ [name]: _, ...rest }) => rest);
   };
+  // Lead form (no browser popups): each field's message, from leadFormProblems plus the browser's own checks the form
+  // keeps (a number below 0 or not whole, a demo date already past, an email it can't read), shown under the field.
+  const leadProblems = (form) => {
+    const problems = leadFormProblems(Object.fromEntries(new FormData(form)), record);
+    for (const el of form.elements) {
+      if (!el.name || problems[el.name] || !el.willValidate || el.validity.valid || el.validity.valueMissing) continue;
+      if (el.name !== "email") problems[el.name] = el.validationMessage;
+      else if (el.validity.typeMismatch && el.value.trim().toLowerCase() !== (record?.email || "").trim().toLowerCase())
+        problems.email = LEAD_EMAIL_INVALID; // a saved email of an older lead doesn't block an unrelated edit
+    }
+    return problems;
+  };
+  // A field is checked when it is left, and again as it changes while it shows a message (which then updates, or goes
+  // once the value is right). shownOnly: only fields already showing a message (after LinkedIn autofill).
+  const recheckLead = (form, names, shownOnly = false) => {
+    if (!form || !names.length) return;
+    if (names.includes("email") && emailError) {
+      setEmailError("");
+      setAskFor(null);
+    }
+    const problems = leadProblems(form);
+    setFieldErrors((errors) => {
+      const next = { ...errors };
+      for (const name of names) {
+        if (shownOnly && !(name in errors)) continue;
+        if (problems[name]) next[name] = problems[name];
+        else delete next[name];
+      }
+      return next;
+    });
+  };
+  // the other forms remove a field's message on its first change, as before
+  const fixError = (event, name) => (type === "lead" ? recheckLead(event.target.form, [name]) : clearError(name));
+  const focusFirstProblem = (form, problems) =>
+    [...form.elements].find((el) => el.name && problems[el.name] && el.type !== "hidden")?.focus();
   // an email on another domain than the website is asked about once; saving again with the same pair saves it
   // (some companies use one domain for email and another for the website)
   const [domainWarned, setDomainWarned] = useState("");
+  // the same phone number on other leads or contacts (the server's phone_matches.py): refused for the same person;
+  // otherwise asked about once (a shared business number), and saving again with that number keeps it
+  const [phoneWarned, setPhoneWarned] = useState(null); // { key, message }
   // ...and all of them but Lost a New Task (task_* fields, checked with the note before anything is sent)
   const taskNeeded = stageTaskNeeded(type, demoChoice);
   const [taskErrors, setTaskErrors] = useState({});
+  // An opportunity moves forward (a later stage or Won) only when its current stage's tasks are done; the server checks
+  // it too. The popup then lists the open tasks instead of asking for a note and a task that couldn't be saved.
+  const moveTarget = type === "won" ? "Won" : type === "stage" && modal.collection === "opportunities" ? modal.stage : null;
+  const stageBlockers =
+    record && moveTarget && opportunityMovesForward(record.stage, moveTarget) ? unfinishedStageTasks(data.tasks, record) : [];
   const attached = stageFilesOn && stageFiles.length;
   const attachedText = attached ? ` ${attached} file${attached === 1 ? " was" : "s were"} attached.` : "";
   const titles = {
@@ -160,6 +313,7 @@ export default function Modal({ modal, close, data, run, notify, user }) {
     convert: `Convert Lead: ${record?.name}`,
     stage: `Change Stage to ${modal.stage}`,
     note: "New Note",
+    call: `Log a Call: ${record?.name}`,
     transfer: `Transfer Lead: ${record?.name}`,
     cancelDemo: `Cancel or Reschedule Demo: ${record?.name}`,
     delete: `Delete Lead: ${record?.name}`,
@@ -212,7 +366,9 @@ export default function Modal({ modal, close, data, run, notify, user }) {
         type={inputType}
         required={required}
         defaultValue={value}
-        min={inputType === "number" ? 0 : undefined}
+        min={
+          demoDateMin({ name, type, stage: modal?.stage, current: value }) ?? (inputType === "number" ? 0 : undefined)
+        }
         max={name === "probability" ? 100 : undefined}
         step={
           name === "probability" || name === "employees"
@@ -226,16 +382,23 @@ export default function Modal({ modal, close, data, run, notify, user }) {
             ? 50
             : name === "company"
               ? 200
-              : undefined
+              : name === "source_detail"
+                ? SOURCE_DETAIL_MAX
+                : undefined
         }
         aria-invalid={fieldError(name) ? true : undefined}
         aria-describedby={fieldError(name) ? errorId(name) : undefined}
-        onInput={fieldError(name) ? () => clearError(name) : undefined}
+        onInput={fieldError(name) ? (event) => fixError(event, name) : undefined}
       />
       {fieldError(name) && (
         <small id={errorId(name)} className="field-error">
           {fieldError(name)}
         </small>
+      )}
+      {name === "email" && askFor && (
+        <button type="button" className="sf-button small request-transfer" onClick={() => setAsking(true)}>
+          Request Transfer from {askFor.owner_name}
+        </button>
       )}
     </label>
   );
@@ -306,6 +469,7 @@ export default function Modal({ modal, close, data, run, notify, user }) {
     options,
     value = record?.[name] ?? "",
     required = false,
+    onPick = undefined, // told the chosen value (the lead form's Lead Source)
   ) => (
     <label className="field">
       <span>
@@ -318,7 +482,14 @@ export default function Modal({ modal, close, data, run, notify, user }) {
         required={required}
         aria-invalid={fieldError(name) ? true : undefined}
         aria-describedby={fieldError(name) ? errorId(name) : undefined}
-        onChange={fieldError(name) ? () => clearError(name) : undefined}
+        onChange={
+          fieldError(name) || onPick
+            ? (event) => {
+                if (fieldError(name)) fixError(event, name);
+                onPick?.(event.target.value);
+              }
+            : undefined
+        }
       >
         <option value="">
           {required ? "Select an option" : "Default / not specified"}
@@ -348,8 +519,15 @@ export default function Modal({ modal, close, data, run, notify, user }) {
       <label className="field">
         <span>Owner</span>
         <input readOnly value={record?.owner || user?.full_name || ""} aria-readonly="true" />
-        <input type="hidden" name="owner_id" value={record?.owner_id ?? user?.id ?? ""} />
-        {type === "lead" && record && <small className="field-hint">Use Transfer on the lead page to change the owner.</small>}
+        {/* an existing record keeps its owner (none for a lead in the Unassigned Pool: it is assigned, not edited) */}
+        <input type="hidden" name="owner_id" value={record ? (record.owner_id ?? "") : (user?.id ?? "")} />
+        {type === "lead" && record && (
+          <small className="field-hint">
+            {record.owner_id == null
+              ? "This lead is in the Unassigned Pool: use Assign on the lead page to give it an owner."
+              : "Use Transfer on the lead page to change the owner."}
+          </small>
+        )}
       </label>
     ) : select(type === "lead" ? "Lead Owner (assign to)" : "Owner", "owner_id", [
       // records are owned by active Managers and Salespeople (the Admin doesn't own leads)
@@ -462,10 +640,11 @@ export default function Modal({ modal, close, data, run, notify, user }) {
     if (type === "reopen") return `"${name}" is open again at New, with your follow-up task.`;
     if (type === "task") return record ? "Task updated." : "Task created.";
     if (type === "note") return "Note added.";
+    if (type === "call") return `Call logged as a note on the ${modal.collection === "leads" ? "lead" : "opportunity"}.`;
     if (type === "transfer") return `"${name}" was transferred to ${saved?.owner_name || "the new owner"}.`;
     if (type === "cancelDemo")
       return demoChoice === "reschedule"
-        ? `The demo with "${name}" was rescheduled to ${new Date(v.reschedule_to).toLocaleString()}. Its reminders moved too.`
+        ? `The demo with "${name}" was rescheduled to ${formatBusiness(fromBusinessInput(v.reschedule_to))}. Its reminders moved too.`
         : `The demo with "${name}" was cancelled. The lead is back in Revisit with your follow-up task.`;
     if (type === "emailStatus")
       return modal.status === "invalid"
@@ -474,7 +653,7 @@ export default function Modal({ modal, close, data, run, notify, user }) {
           ? `${record.email} is marked valid.`
           : `${record.name} will get campaign emails again.`;
     if (type === "account") return `Account "${saved.name}" was created.`;
-    if (type === "contact") return `Contact "${saved.full_name || v.last_name}" was created.`;
+    if (type === "contact") return `Contact "${saved.full_name || [v.first_name, v.last_name].map((x) => (x || "").trim()).filter(Boolean).join(" ")}" was created.`;
     return "Your changes were saved.";
   };
   const submit = async (event) => {
@@ -486,6 +665,30 @@ export default function Modal({ modal, close, data, run, notify, user }) {
       if (Object.keys(problems).length) {
         setError(""); // nothing is sent; what was typed stays
         event.target.elements[Object.keys(problems)[0]]?.focus();
+        return;
+      }
+    }
+    if (type === "newOpportunity") {
+      // a new contact (not an existing one): the same rules as New Contact, shown under each field
+      const values = Object.fromEntries(new FormData(event.target));
+      const newContact = (!values.primary_contact_id || values.primary_contact_id === "new") && "contact_last_name" in values;
+      // a new company: at least one letter or digit (as the server checks), shown under Company Name
+      const company = values.account_id === "new" ? companyNameProblem(values.account_name, { required: "Enter the company name." }) : "";
+      const problems = { ...(company ? { account_name: company } : {}), ...(newContact ? contactProblems(values, OPPORTUNITY_CONTACT_FORM) : {}) };
+      setFieldErrors(problems);
+      if (Object.keys(problems).length) {
+        setError(""); // nothing is sent: no account, contact or opportunity is created
+        event.target.elements[Object.keys(problems)[0]]?.focus();
+        return;
+      }
+    }
+    if (type === "lead") {
+      // every message under its field, before anything is sent; the first field to fix gets the focus
+      const problems = leadProblems(event.target);
+      setFieldErrors(problems);
+      if (Object.keys(problems).length) {
+        setError(""); // nothing is sent; what was typed stays
+        focusFirstProblem(event.target, problems);
         return;
       }
     }
@@ -508,15 +711,7 @@ export default function Modal({ modal, close, data, run, notify, user }) {
     try {
       let saved;
       if (type === "lead") {
-        if (!v.last_name.trim() || !v.company.trim())
-          throw new Error("Last name and company are required.");
-        const missing = [
-          ["email", "Email"],
-          ["linkedin_url", "LinkedIn Profile URL"],
-          ["company_website", "Company Website"],
-          ["company_linkedin_url", "Company LinkedIn URL"],
-        ].filter(([name]) => !(v[name] || "").trim());
-        if (missing.length) throw new Error(`Please fill in: ${missing.map(([, label]) => label).join(", ")}.`);
+        // the fields were checked above (leadProblems); an older lead's missing values don't block an unrelated edit
         const email = (v.email || "").trim().toLowerCase();
         const emailProblem = (text) => {
           setEmailError(text);
@@ -533,14 +728,40 @@ export default function Modal({ modal, close, data, run, notify, user }) {
           return emailProblem(domainProblem);
         }
         if (domainProblem) v.confirm_email_domain = "1";
+        const phone = String(v.phone || "").trim();
+        if (phone && phoneKey(phone) && phoneKey(phone) !== phoneKey(record?.phone)) {
+          const check = await api.leadPhoneMatches({
+            phone,
+            first_name: (v.first_name || "").trim(),
+            last_name: (v.last_name || "").trim(),
+            company: (v.company || "").trim(),
+            exclude_lead_id: record?.id,
+          });
+          const phoneProblem = (message) => {
+            setFieldErrors((errors) => ({ ...errors, phone: message }));
+            ref.current.querySelector("input[name=phone]")?.focus();
+          };
+          if (check.blocked) {
+            setPhoneWarned(null);
+            return phoneProblem(check.message);
+          }
+          if (check.total && phoneWarned?.key !== phoneKey(phone)) {
+            setPhoneWarned({ key: phoneKey(phone), message: check.message });
+            return phoneProblem(check.message);
+          }
+          if (check.total) v.confirm_shared_phone = "1";
+        }
         if (email && email !== (record?.email || "").trim().toLowerCase()) {
           const check = await api.leadDuplicates(email);
           const others = check.matches.filter((m) => !(m.type === "Lead" && String(m.id) === String(record?.id)));
           if (others.length) {
             // emails are unique: say who has it (the name only if this user may open that record)
             const m = others[0];
+            const requestable = m.type === "Lead" && m.open && m.owner_id !== user?.id && user?.role !== "Admin";
+            setAskFor(requestable ? m : null);
             return emailProblem(
-              `This email is already in the CRM${m.can_open ? ` (${m.type}: ${m.name}, owner ${m.owner_name})` : ""}. Use a different email.`,
+              `This email is already in the CRM${m.can_open ? ` (${m.type}: ${m.name}, owner ${m.owner_name})` : ` (owner ${m.owner_name})`}. ` +
+                (requestable ? "Ask for that lead to be transferred to you, or use a different email." : "Use a different email."),
             );
           }
         }
@@ -584,6 +805,7 @@ export default function Modal({ modal, close, data, run, notify, user }) {
           opportunity_name: v.opportunity_name || null,
           expected_value:
             v.expected_value === "" ? null : Number(v.expected_value),
+          currency: v.currency || null,
           expected_close_date: v.expected_close_date || null,
           account_id: v.account_id ? Number(v.account_id) : null,
           ...skipPayload(v),
@@ -597,7 +819,7 @@ export default function Modal({ modal, close, data, run, notify, user }) {
           task: stageTaskPayload(v),
           ...skipPayload(v),
           ...(modal.collection === "leads" && modal.stage === "Demo"
-            ? { demo_date: v.demo_date || null }
+            ? { demo_date: fromBusinessInput(v.demo_date) } // typed in IST, sent with its offset
             : {}),
           ...(revisit ? { revisit_date: v.task_due_date, revisit_reason: v.revisit_reason } : {}),
           ...(discovery ? discoveryPayload(v) : {}),
@@ -619,12 +841,17 @@ export default function Modal({ modal, close, data, run, notify, user }) {
         if (!v.body.trim()) throw new Error("Note cannot be blank.");
         await run("note", modal.collection, record.id, v.body.trim());
       }
+      if (type === "call") {
+        if (!CALL_OUTCOMES.includes(v.call_outcome)) throw new Error("Choose how the call went.");
+        if (!(v.call_notes || "").trim()) throw new Error("Notes cannot be blank.");
+        await run("note", modal.collection, record.id, callNoteBody(v.call_outcome, modal.contactName, v.call_notes));
+      }
       if (type === "transfer")
         saved = await run("transferLead", record.id, { to_user_id: Number(v.to_user_id), note: v.note || null });
       if (type === "cancelDemo")
         await run("cancelDemo", record.id, {
           reason: stageNote(v.reason) || null,
-          reschedule_to: demoChoice === "reschedule" ? v.reschedule_to : null,
+          reschedule_to: demoChoice === "reschedule" ? fromBusinessInput(v.reschedule_to) : null,
           ...(taskNeeded ? { task: stageTaskPayload(v) } : {}),
         });
       close();
@@ -634,7 +861,13 @@ export default function Modal({ modal, close, data, run, notify, user }) {
       if (type === "contact") go(`/contacts/${saved.id}`);
       if (type === "convert" || type === "newOpportunity") go(`/opportunities/${saved.opportunity.id}`);
     } catch (err) {
-      setError(err.message);
+      // the server refused a lead field: its message goes under that field, like the form's own
+      const fields = type === "lead" ? leadServerProblems(err) : {};
+      if (Object.keys(fields).length) {
+        setError("");
+        setFieldErrors((errors) => ({ ...errors, ...fields }));
+        focusFirstProblem(event.target, fields);
+      } else setError(err.message);
     } finally {
       lock.current = false;
       setSubmitting(false);
@@ -665,10 +898,63 @@ export default function Modal({ modal, close, data, run, notify, user }) {
         <header className="modal-header">
           <h2 id="modal-title">{titles[type]}</h2>
         </header>
-        {/* New Account / New Contact check their fields themselves, so each message shows under its field */}
+        {stageBlockers.length > 0 ? (
+          <>
+            <div className="modal-body">
+              <div className="stage-blocked" role="alert">
+                <Icon name="warn" size={18} />
+                <div>
+                  <b>Finish the {record.stage} stage first</b>
+                  <p>
+                    This opportunity can move to {moveTarget} when the work of the {record.stage} stage is done.{" "}
+                    {stageBlockers.length === 1 ? "This task is" : `These ${stageBlockers.length} tasks are`} still open:
+                  </p>
+                  <ul className="stage-blocked-tasks">
+                    {stageBlockers.map((t) => (
+                      <li key={t.id}>
+                        <b>{t.title}</b>
+                        <small>
+                          Due {shortDate(t.due_date)} • {String(t.owner_id) === String(user?.id) ? "You" : t.owner || "Another user"}
+                        </small>
+                      </li>
+                    ))}
+                  </ul>
+                  <p>
+                    Tick each task as done in the Activity tab (Upcoming &amp; Overdue) when the work is finished, then
+                    move the opportunity again. A task assigned to someone else is completed by them or a Manager.
+                    Nothing has been changed.
+                  </p>
+                </div>
+              </div>
+            </div>
+            <div className="modal-footer">
+              {window.location.hash !== `#/opportunities/${record.id}` && (
+                <a className="sf-button" href={`#/opportunities/${record.id}`} onClick={close}>
+                  Open the opportunity
+                </a>
+              )}
+              <button type="button" className="sf-button brand" onClick={close}>
+                OK
+              </button>
+            </div>
+          </>
+        ) : (
+        /* New Account / New Contact and the lead form check their fields themselves, so each message shows under its
+           field (no browser popups); the lead form also checks a field when it is left */
         <form
           onSubmit={submit}
-          noValidate={newRecord}
+          noValidate={newRecord || type === "lead"}
+          onBlur={
+            type === "lead"
+              ? (event) => {
+                  // not when leaving for Cancel or Close: the message would move the button away from the click
+                  if (!event.target.name || event.relatedTarget?.closest?.(".modal-footer, .modal-close")) return;
+                  recheckLead(event.currentTarget, [event.target.name]);
+                }
+              : undefined
+          }
+          // a contact's details are the customer's: the browser doesn't fill in the user's own saved name, email or phone
+          autoComplete={type === "contact" || type === "newOpportunity" ? "off" : undefined}
           onInput={(e) => type === "lead" && e.target.name === "company" && lookUpCompany(e.target.value)}
         >
           <div className="modal-body">
@@ -677,36 +963,58 @@ export default function Modal({ modal, close, data, run, notify, user }) {
             <p className="modal-subtitle">
               {type === "convert"
                 ? "Creates an account (or uses an existing one), a contact and an opportunity. Open lead tasks are closed automatically."
-                : "Open follow-up tasks are closed automatically and the next follow-up task is created."}
+                : moveTarget && opportunityMovesForward(record.stage, moveTarget)
+                  ? "The tasks of this stage are done. Your new task becomes the next follow-up; the close-date reminder stays."
+                  : "Open follow-up tasks are closed automatically and the next follow-up task is created."}
             </p>
           )}
           {type === "account" && (
-            <div className="form-grid">
+            <div className="form-grid" onBlur={checkDupes}>
+              {/* no Phone or Address on New Account (older accounts keep theirs); the two web addresses are optional */}
               {field("Account Name", "name", "text", true, "")}
               {field("Industry", "industry", "text", true, "")}
-              {field("Phone", "phone", "tel", true, "")}
               {field("Website", "website", "text", false, "")}
-              {field("Address", "address", "text", false, "")}
+              {field("Company LinkedIn URL", "linkedin_url", "text", false, "")}
               {owner()}
             </div>
           )}
+          {(type === "account" || type === "contact") && dupeBox()}
           {type === "contact" && (
-            <div className="form-grid">
-              {select("Salutation", "salutation", SALUTATIONS, "")}
-              {field("First Name", "first_name", "text", false, "")}
-              {field("Last Name", "last_name", "text", true, "")}
-              {select(
-                "Account Name",
-                "account_id",
-                data.accounts.map((a) => [a.id, a.name]),
-                modal.defaults?.account_id ?? "",
-                true,
-              )}
-              {field("Title", "job_title", "text", false, "")}
-              {field("Email", "email", "email", true, "")}
-              {field("Phone", "phone", "tel", true, "")}
-              {owner()}
-            </div>
+            <>
+              {/* optional: Apollo fills the person's details; the account below is never changed by it */}
+              <LinkedInField
+                autofill
+                defaultValue=""
+                form={() => ref.current?.querySelector("form")}
+                fields={contactAutofillFields(CONTACT_FORM)}
+                lookup={(url, company) => api.enrichContact(url, company)}
+                toForm={(values) => contactAnswerFields(values, CONTACT_FORM)}
+                company={data.accounts.find((a) => String(a.id) === contactAccount)?.name || ""}
+                phone={{ field: CONTACT_FORM.phone, country: CONTACT_FORM.phone_country }}
+                needed={[CONTACT_FORM.first_name, CONTACT_FORM.email]}
+                noun="contact"
+                compact
+                error={fieldError("linkedin_url")}
+                onInput={fieldError("linkedin_url") ? () => clearError("linkedin_url") : undefined}
+              />
+              <div className="form-grid" onBlur={checkDupes}>
+                {select("Salutation", "salutation", SALUTATIONS, "")}
+                {field("First Name", "first_name", "text", true, "")}
+                {field("Last Name", "last_name", "text", false, "")}
+                {select(
+                  "Account Name",
+                  "account_id",
+                  data.accounts.map((a) => [a.id, a.name]),
+                  modal.defaults?.account_id ?? "",
+                  true,
+                  (value) => setContactAccount(String(value)),
+                )}
+                {field("Title", "job_title", "text", false, "")}
+                {field("Email", "email", "email", true, "")}
+                <PhoneField error={fieldError("phone")} onInput={fieldError("phone") ? () => clearError("phone") : undefined} />
+                {owner()}
+              </div>
+            </>
           )}
           {type === "lead" && (
             <>
@@ -715,17 +1023,32 @@ export default function Modal({ modal, close, data, run, notify, user }) {
               defaultValue={record?.linkedin_url ?? ""}
               form={() => ref.current?.querySelector("form")}
               onCompany={lookUpCompany}
+              onMatched={linkedInMatched}
+              phone={record ? undefined : { field: "phone", country: "phone_country" }}
+              required={leadNeeds.linkedin_url}
+              error={fieldError("linkedin_url")}
+              onInput={fieldError("linkedin_url") ? (event) => fixError(event, "linkedin_url") : undefined}
             />
             <div className="form-grid">
               {select("Salutation", "salutation", SALUTATIONS)}
-              {field("First Name", "first_name")}
-              {field("Last Name", "last_name", "text", true)}
+              {field("First Name", "first_name", "text", leadNeeds.first_name)}
+              {field("Last Name", "last_name", "text", false)}
               {field("Company", "company", "text", true)}
               {companyBox()}
               {field("Title", "title")}
               {field("Industry", "industry")}
-              {field("Email", "email", "email", true)}
-              {field("Phone", "phone", "tel")}
+              {/* required on a new lead, and on an older lead that has an email */}
+              {field("Email", "email", "email", leadNeeds.email)}
+              {/* Phone (optional) with its country, and the Region that country gives, on New Lead and Edit Lead alike.
+                  Editing starts from the lead's saved number and Region (an older lead without a Region gets none
+                  until a country is chosen or a new number is entered) */}
+              <PhoneField
+                key={record?.id ?? "new"}
+                defaultValue={record?.phone ?? ""}
+                defaultCountry={record?.phone_country ?? ""}
+                error={fieldError("phone")}
+                onInput={fieldError("phone") ? (event) => fixError(event, "phone") : undefined}
+              />
               {field("Location", "location")}
               {select(
                 "Lead Source",
@@ -733,27 +1056,50 @@ export default function Modal({ modal, close, data, run, notify, user }) {
                 record?.source && !LEAD_SOURCES.includes(record.source) ? [...LEAD_SOURCES, record.source] : LEAD_SOURCES,
                 record?.source || "Other",
                 true,
+                (value) => {
+                  sourceChosen.current = true; // the user's choice: a LinkedIn lookup never replaces it
+                  setLeadSource(value);
+                  setFieldErrors(({ source_detail: _, linkedin_url: __, ...rest }) => rest); // the rules may differ now
+                },
               )}
+              {/* Other: what the source is (kept with the lead; required unless an older lead never had one) */}
+              {leadSource === "Other" &&
+                field("Specify lead source", "source_detail", "text", leadNeeds.source_detail, record?.source_detail ?? "")}
               {owner()}
               <h3 className="form-section">Company Details</h3>
-              {field("Company Website", "company_website", "text", true)}
-              {field("Company LinkedIn URL", "company_linkedin_url", "text", true)}
-              {field("Turnover (USD)", "annual_revenue", "number")}
+              {/* optional; checked as web addresses when given */}
+              {field("Company Website", "company_website", "text", false)}
+              {field("Company LinkedIn URL", "company_linkedin_url", "text", false)}
+              <AmountField
+                label="Turnover"
+                name="annual_revenue"
+                value={record?.annual_revenue}
+                currency={record?.currency}
+                error={fieldError("annual_revenue")}
+                onInput={fieldError("annual_revenue") ? (event) => fixError(event, "annual_revenue") : undefined}
+              />
               {field("Headcount", "employees", "number")}
               {record &&
                 field(
-                  "Demo Date",
+                  `Demo Date in ${BUSINESS_TZ_LABEL}`,
                   "demo_date",
                   "datetime-local",
                   false,
-                  localInput(record.demo_date),
+                  toBusinessInput(record.demo_at),
                 )}
             </div>
             </>
           )}
           {type === "newOpportunity" && (
             <>
-              <NewOpportunityFields data={data} defaults={modal.defaults} owner={owner()} onBlocked={setBlocked} />
+              <NewOpportunityFields
+                data={data}
+                defaults={modal.defaults}
+                owner={owner()}
+                onBlocked={setBlocked}
+                errors={fieldErrors}
+                onFix={clearError}
+              />
               {noteBox("Opportunity Comment", "note")}
               {taskSection()}
             </>
@@ -761,7 +1107,7 @@ export default function Modal({ modal, close, data, run, notify, user }) {
           {type === "opportunity" && (
             <div className="form-grid">
               {field("Opportunity Name", "name", "text", true)}
-              {field("Amount", "expected_value", "number")}
+              <AmountField label="Amount" name="expected_value" value={record?.expected_value} currency={record?.currency} />
               {field("Close Date", "expected_close_date", "date")}
               {select(
                 "Primary Contact",
@@ -889,11 +1235,8 @@ export default function Modal({ modal, close, data, run, notify, user }) {
             <div className="delete-box" role="alert">
               <Icon name="warn" size={18} />
               <div>
-                <b>This lead will be deleted permanently.</b>
-                <p>
-                  Its tasks, notes, emails and stage history are deleted too. The Admin and Managers are notified, and
-                  the deletion is recorded in the Activity Log.
-                </p>
+                <b>Delete this lead?</b>
+                <p>You can restore it from Deleted Leads within 90 days.</p>
               </div>
             </div>
           )}
@@ -907,7 +1250,7 @@ export default function Modal({ modal, close, data, run, notify, user }) {
             <>
               {skippedChecklist()}
               {field(
-                "Final Amount",
+                `Final Amount (${record.currency || "USD"})`,
                 "final_value",
                 "number",
                 record.expected_value == null,
@@ -929,7 +1272,7 @@ export default function Modal({ modal, close, data, run, notify, user }) {
                 }
               >
                 {field("Opportunity Name", "opportunity_name")}
-                {field("Amount", "expected_value", "number")}
+                <AmountField label="Amount" name="expected_value" currency={record?.currency} />
                 {field("Close Date", "expected_close_date", "date")}
                 <label className="field">
                   <span>Account</span>
@@ -990,11 +1333,11 @@ export default function Modal({ modal, close, data, run, notify, user }) {
               )}
               {modal.stage === "Demo" &&
                 field(
-                  "Demo Date",
+                  `Demo Date in ${BUSINESS_TZ_LABEL}`,
                   "demo_date",
                   "datetime-local",
                   false,
-                  localInput(record.demo_date),
+                  toBusinessInput(record.demo_at),
                 )}
               {noteBox("Note", "note")}
               {taskSection()}
@@ -1020,7 +1363,7 @@ export default function Modal({ modal, close, data, run, notify, user }) {
           {type === "cancelDemo" && (
             <>
               <p className="field-hint">
-                Current demo: {record.demo_date ? new Date(record.demo_date).toLocaleString() : "no date set"}
+                Current demo: {record.demo_at ? formatBusiness(record.demo_at) : "no date set"}
               </p>
               <fieldset className="demo-choice">
                 <legend>What should happen?</legend>
@@ -1049,7 +1392,7 @@ export default function Modal({ modal, close, data, run, notify, user }) {
                   <span>Cancel the demo and move the lead back to Revisit</span>
                 </label>
               </fieldset>
-              {demoChoice === "reschedule" && field("New Demo Date", "reschedule_to", "datetime-local", true, "")}
+              {demoChoice === "reschedule" && field(`New Demo Date in ${BUSINESS_TZ_LABEL}`, "reschedule_to", "datetime-local", true, "")}
               {/* going back to Revisit is a stage change, so the reason is its required note */}
               {demoChoice === "nurturing" ? noteBox("Reason", "reason") : textArea("Reason", "reason")}
               {taskNeeded && taskSection()}
@@ -1062,6 +1405,36 @@ export default function Modal({ modal, close, data, run, notify, user }) {
               </span>
               <textarea name="body" required rows={5} />
             </label>
+          )}
+          {type === "call" && (
+            <>
+              <p className="field-hint">
+                Records a call you made{modal.contactName ? ` with ${modal.contactName}` : ""}, as a note on this{" "}
+                {modal.collection === "leads" ? "lead" : "opportunity"}. Nothing is saved until you select Save; the stage, owner and tasks don&apos;t
+                change.
+              </p>
+              <label className="field">
+                <span>
+                  Outcome <i>*</i>
+                </span>
+                <select name="call_outcome" required defaultValue="">
+                  <option value="" disabled>
+                    Select…
+                  </option>
+                  {CALL_OUTCOMES.map((o) => (
+                    <option key={o} value={o}>
+                      {o}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field">
+                <span>
+                  Notes <i>*</i>
+                </span>
+                <textarea name="call_notes" required rows={4} placeholder="What was discussed and the next step" />
+              </label>
+            </>
           )}
           {error && (
             <p className="form-error" role="alert">
@@ -1081,12 +1454,14 @@ export default function Modal({ modal, close, data, run, notify, user }) {
             <button
               type="submit"
               className={`sf-button ${type === "delete" ? "danger" : "brand"}`}
-              disabled={submitting || (blocked && (type === "newOpportunity" || type === "convert"))}
+              disabled={
+                submitting || (blocked && (type === "newOpportunity" || type === "convert")) || (dupes.length > 0 && !onlySimilar && newRecord)
+              }
               aria-busy={submitting}
             >
               {submitting
                 ? "Saving…"
-                : type === "lead" && domainWarned && emailError
+                : (type === "account" && onlySimilar) || (type === "lead" && ((domainWarned && emailError) || (phoneWarned && fieldErrors.phone === phoneWarned.message)))
                   ? "Save anyway"
                   : type === "convert"
                   ? "Convert lead"
@@ -1114,7 +1489,19 @@ export default function Modal({ modal, close, data, run, notify, user }) {
             </button>
           </div>
         </form>
+        )}
       </section>
+      {asking && askFor && (
+        <RequestTransferDialog
+          lead={{ id: askFor.id, name: askFor.can_open ? askFor.name : "the existing lead", owner_name: askFor.owner_name }}
+          onClose={() => setAsking(false)}
+          onDone={() => {
+            setAsking(false);
+            close();
+            notify?.(`Transfer requested. ${askFor.owner_name}, their Manager or the Admin will approve or reject it.`);
+          }}
+        />
+      )}
     </div>
   );
 }

@@ -8,7 +8,7 @@ from app import mailer, scheduler
 from app.database import get_db
 from app.main import app
 from app.models import Task
-from conftest import login_as
+from conftest import finish_stage_tasks, login_as
 
 TASK = {"title": "Synthetic follow-up task", "due_date": "2030-01-15T10:00:00"}  # every stage change needs one
 
@@ -33,23 +33,23 @@ def db_session():
 # ---------- no public sign up: the Admin adds users ----------
 
 def test_sign_up_is_gone(client):
-    assert client.post("/api/auth/signup", json={"full_name": "X Y", "email": "x@y.co", "password": "Sales2026"}).status_code in (404, 405)
+    assert client.post("/api/auth/signup", json={"full_name": "X Y", "email": "x@y.co", "password": "Sales@2026"}).status_code in (404, 405)
 
 
 def test_admin_adds_user_who_can_log_in(client):
-    new = {"full_name": "  Naga   Mani ", "email": "Naga@Example.com", "password": "Sales2026", "role": "Manager"}
+    new = {"full_name": "  Naga   Mani ", "email": "Naga@Example.com", "password": "Sales@2026", "role": "Manager"}
     assert client.post("/api/users", json=new).status_code == 403  # Ravi is a Salesperson
     assert login_as(client, 1).post("/api/users", json=new).status_code == 403  # Priya is a Manager
     res = login_as(client, 3).post("/api/users", json=new)
     assert res.status_code == 201, res.text
     assert (res.json()["full_name"], res.json()["email"], res.json()["role"]) == ("Naga Mani", "naga@example.com", "Manager")
-    login = client.post("/api/auth/login", json={"email": "naga@example.com", "password": "Sales2026"}).json()
+    login = client.post("/api/auth/login", json={"email": "naga@example.com", "password": "Sales@2026"}).json()
     assert login["user"]["role"] == "Manager" and login["token"]
 
 
 def test_add_user_validation(client):
     login_as(client, 3)
-    ok = {"full_name": "A Person", "email": "a@b.co", "password": "Sales2026"}
+    ok = {"full_name": "A Person", "email": "a@b.co", "password": "Sales@2026"}
     assert client.post("/api/users", json={**ok, "email": "not-an-email"}).status_code == 422
     assert client.post("/api/users", json={**ok, "password": "short1"}).status_code == 422
     assert client.post("/api/users", json={**ok, "password": "lettersonly"}).status_code == 422
@@ -66,7 +66,7 @@ EMAILS = itertools.count(1)
 def new_lead(client, **extra):
     # welcome_email off: these tests count the team's notification emails (customer emails are in test_roles_bell_email)
     body = {"first_name": "Maria", "last_name": "Lopez", "company": "Bluebird", "email": f"maria{next(EMAILS)}@bluebird.example",
-            "owner_id": 2, "welcome_email": False, **extra}
+            "owner_id": 2, "welcome_email": False, "source": "Website", **extra}
     res = client.post("/api/leads", json=body)
     assert res.status_code == 201, res.text
     return res.json()
@@ -142,7 +142,7 @@ def test_lead_created_notifies_owner_on_bell_and_email(client, outbox):
     assert len(bell) == 1 and bell[0]["title"] == "Lead created" and bell[0]["link"] == f"/leads/{lead['id']}"
     assert len(outbox) == 1  # one email per step (the follow-up task is inside it)
     mail = outbox[0]
-    assert mail["to"] == ["ravi@crm.test"] and mail["subject"] == "[SalesTrack] Lead created"
+    assert mail["to"] == ["ravi@crm.test"] and mail["subject"] == "[SalesTrack] Lead Created"
     assert "Next follow-up: Make first contact - Maria Lopez" in mail["body"]
 
 
@@ -154,29 +154,34 @@ def test_every_step_sends_one_notification_and_email(client, outbox):
     assert client.put(f"/api/leads/{lid}/stage", json={"task": TASK, "stage": "Nurturing", "completed_stages": ["New"], "note": "Synthetic test note"}).status_code == 200
     assert client.put(f"/api/leads/{lid}/stage", json={"task": TASK, "completed_stages": ["New", "Nurturing"], "stage": "Demo", "demo_date": demo, "note": "Synthetic test note"}).status_code == 200
     opp = client.post(f"/api/leads/{lid}/convert", json={"task": TASK, "completed_stages": ["New", "Nurturing", "Demo"], "expected_value": 25000, "note": "Synthetic test note"}).json()["opportunity"]
+    finish_stage_tasks(client, opp["id"])  # each stage's task is done before the deal moves on
     assert client.put(f"/api/opportunities/{opp['id']}/stage", json={"task": TASK, "stage": "Proposal", "completed_stages": ["Discovery"], "note": "Synthetic test note"}).status_code == 200
+    finish_stage_tasks(client, opp["id"])
     assert client.post(f"/api/opportunities/{opp['id']}/won", json={"task": TASK, "completed_stages": ["Discovery", "Proposal"], "notify_customer": False, "note": "Synthetic test note"}).status_code == 200
 
     subjects = [m["subject"].removeprefix("[SalesTrack] ") for m in outbox]
-    assert subjects == ["Lead created", "Lead moved to Nurturing", "Lead moved to Demo",
-                        "Opportunity created", "Opportunity moved to Proposal", "Opportunity won"]
+    titles = ["Lead created", "Lead moved to Nurturing", "Lead moved to Demo",
+              "Opportunity created", "Opportunity moved to Proposal", "Opportunity won"]
+    # emails: title-case subjects; the bell keeps the titles as they are
+    assert subjects == ["Lead Created", "Lead Moved to Nurturing", "Lead Moved to Demo",
+                        "Opportunity Created", "Opportunity Moved to Proposal", "Opportunity Won"]
     assert all(m["to"] == ["ravi@crm.test"] for m in outbox)
     assert "Demo date:" in outbox[2]["body"] and "Amount: $25,000.00" in outbox[3]["body"]
-    assert "Final amount: $25,000.00" in outbox[5]["body"]
+    assert "Final amount: USD 25,000.00" in outbox[5]["body"]  # the deal's own currency
     bell = [n["title"] for n in client.get("/api/notifications", params={"user_id": 2}).json()]
-    assert sorted(bell) == sorted(subjects)
+    assert sorted(bell) == sorted(titles)
 
 
 def test_lost_steps_notify_owner(client, outbox):
     client.put("/api/auth/me", json={"email_stage_updates": True})  # stage emails are off by default
     lead = new_lead(client)
     client.post(f"/api/leads/{lead['id']}/lost", json={"lost_reason": "No budget", "lost_notes": "Next year", "notify_customer": False})
-    assert outbox[-1]["subject"] == "[SalesTrack] Lead lost"
+    assert outbox[-1]["subject"] == "[SalesTrack] Lead Lost"
     assert "Reason: No budget" in outbox[-1]["body"] and "Notes: Next year" in outbox[-1]["body"]
     other = new_lead(client, last_name="Diaz")
     opp = client.post(f"/api/leads/{other['id']}/convert", json={"task": TASK, "completed_stages": ["New", "Nurturing", "Demo"], "expected_value": 1000, "note": "Synthetic test note"}).json()["opportunity"]
     client.post(f"/api/opportunities/{opp['id']}/lost", json={"lost_reason": "Competitor", "notify_customer": False, "lost_notes": "Synthetic test note"})
-    assert outbox[-1]["subject"] == "[SalesTrack] Opportunity lost" and "Reason: Competitor" in outbox[-1]["body"]
+    assert outbox[-1]["subject"] == "[SalesTrack] Opportunity Lost" and "Reason: Competitor" in outbox[-1]["body"]
 
 
 def test_assignment_notifies_new_owner(client, outbox):
@@ -187,8 +192,14 @@ def test_assignment_notifies_new_owner(client, outbox):
     outbox.clear()
     login_as(client, 3).put(f"/api/leads/{lead['id']}", json={"owner_id": 2})  # the Admin gives it back to Ravi
     bell = login_as(client, 2).get("/api/notifications").json()
-    assert bell[0]["title"] == "Lead assigned to you" and "Asha Rao transferred lead" in bell[0]["message"]
-    assert any(m["to"] == ["ravi@crm.test"] for m in outbox)
+    assert bell[0]["title"] == "Lead assigned to you" and "Asha Rao transferred a lead to you" in bell[0]["message"]
+    # the lead's details one per line (the email shows them as a table, so Outlook doesn't run them together)
+    lines = bell[0]["message"].splitlines()
+    assert f"Lead: {lead['name']}" in lines and f"Company: {lead['company']}" in lines and "Assigned by: Asha Rao" in lines
+    assert f"Email: {lead['email']}" in lines
+    mail = next(m for m in outbox if m["to"] == ["ravi@crm.test"])
+    assert "<table" in mail["html"] and f"{lead['email']}</td>" in mail["html"] and "/#/" in mail["html"] and "View URL" not in mail["html"]
+    assert "Lead: " in mail["body"]  # the plain-text version is still there
     # setting the owner it already has sends nothing
     before = len(client.get("/api/notifications", params={"user_id": 2, "unread_only": False}).json())
     client.put(f"/api/leads/{lead['id']}", json={"owner_id": 2, "title": "CEO"})
@@ -212,7 +223,7 @@ def test_reminder_and_overdue_checks(client, outbox):
     assert sorted(n["title"] for n in bell) == ["Task overdue", "Task reminder"] and {n["kind"] for n in bell} == {"reminder"}
     titles = [n["title"] for n in client.get("/api/notifications", params={"user_id": 2, "unread_only": False}).json()]
     assert {"Task reminder", "Task overdue"} <= set(titles)
-    assert {m["subject"] for m in outbox} == {"[SalesTrack] Task reminder", "[SalesTrack] Task overdue"}
+    assert {m["subject"] for m in outbox} == {"[SalesTrack] Task Reminder", "[SalesTrack] Task Overdue"}
     # second run on the same day: nothing new
     assert scheduler.run_checks(db) == {"reminders": 0, "overdue": 0}
     # a new reminder time sends a new reminder
@@ -234,7 +245,7 @@ def test_mark_all_read(client, outbox):
 
 def test_no_email_when_save_fails(client, outbox):
     outbox.clear()
-    assert login_as(client, 1).post("/api/leads", json={"last_name": "X", "company": "Y", "owner_id": 99}).status_code == 400
+    assert login_as(client, 1).post("/api/leads", json={"first_name": "Test", "source": "Website", "last_name": "X", "company": "Y", "owner_id": 99}).status_code == 400
     assert outbox == []
 
 
@@ -251,12 +262,12 @@ def test_lead_emails_move_to_opportunity_on_convert(client, outbox):
 def test_demo_reminder_is_sent_before_the_demo(client, outbox):
     lead = new_lead(client)
     demo = (datetime.now() + timedelta(minutes=30)).replace(microsecond=0)  # reminder time (1 hour before) has passed
-    client.put(f"/api/leads/{lead['id']}/stage", json={"task": TASK, "completed_stages": ["New", "Nurturing"], "stage": "Demo", "demo_date": demo.isoformat(), "note": "Synthetic test note"})
+    client.put(f"/api/leads/{lead['id']}/stage", json={"task": TASK, "completed_stages": ["New", "Nurturing"], "stage": "Demo", "demo_date": demo.astimezone().isoformat(), "note": "Synthetic test note"})  # server time
     outbox.clear()
     db = db_session()
     assert scheduler.run_checks(db)["reminders"] == 1
     db.close()
-    assert outbox[-1]["subject"] == "[SalesTrack] Task reminder" and "Conduct demo - Maria Lopez" in outbox[-1]["body"]
+    assert outbox[-1]["subject"] == "[SalesTrack] Task Reminder" and "Conduct demo - Maria Lopez" in outbox[-1]["body"]
 
 
 def test_email_health_and_test_email(client, outbox, monkeypatch):

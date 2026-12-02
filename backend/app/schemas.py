@@ -9,16 +9,22 @@ from typing import Annotated, Literal
 import re
 from urllib.parse import quote, unquote, urlsplit
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_serializer, field_validator, model_validator
+from pydantic import (BaseModel, BeforeValidator, ConfigDict, Field, computed_field, field_serializer, field_validator,
+                      model_validator)
 from pydantic_core import PydanticCustomError
 
-LeadSource = Literal["Website", "Referral", "Phone", "Email", "Event", "Social Media", "Other", "Upload"]
+from app.constants import LEAD_SOURCE_DETAIL_MAX
+from app.regions import country_name, phone_region_problem, region_code
+from app.text_rules import checked, company_characters_problem, person_name_problem, text_problem
+
+LeadSource = Literal["Website", "LinkedIn", "Referral", "Phone", "Email", "Event", "Social Media", "Other", "Upload"]
 LostReason = Literal["Price", "Competitor", "No response", "No budget", "Not interested", "Other"]
 UnqualifiedReason = Literal["Not a fit", "No budget", "No authority", "No current need", "Bad timing", "Bad data", "Other"]
 RevisitReason = Literal["Bad timing", "Budget next period", "Asked to call back", "No response yet", "Demo cancelled",
                         "Other"]
 Priority = Literal["Low", "Normal", "High"]
 Salutation = Literal["Mr.", "Ms.", "Mrs.", "Dr.", "Prof."]
+Currency = Literal["USD", "INR", "EUR", "CAD", "AUD", "AED"]  # constants.CURRENCIES
 UserRole = Literal["Salesperson", "Manager", "Admin"]
 LeadOpenStage = Literal["New", "Nurturing", "Revisit", "Demo"]      # constants.LEAD_FLOW
 OpportunityOpenStage = Literal["Opportunity", "Discovery", "Proposal"]            # constants.OPPORTUNITY_FLOW
@@ -28,6 +34,21 @@ class Out(BaseModel):
     """Base for responses: reads ORM objects and sends money as numbers (not strings)."""
 
     model_config = ConfigDict(from_attributes=True)
+
+
+def server_instant(value: datetime | None) -> datetime | None:
+    """A moment the server recorded (stored in the server's time zone, TZ in docker-compose.yml, with no zone) sent with
+    that zone's offset, e.g. 2026-11-18T20:33:20-05:00, so every browser shows the same moment in its own local time
+    (issue 46: without it a browser in India read New York times as India times). The stored value doesn't change.
+    Times people type in (task due dates, demo and revisit dates) are not sent through this.
+
+    The offset is the zone's rule for that value's own date (a July time gets -04:00 in New York, a January one -05:00),
+    not today's. This assumes PostgreSQL's TimeZone and the API's TZ are the same zone, and that it hasn't changed since
+    the values were stored (docker-compose.yml sets both). A stored value can't tell which of a repeated hour it was
+    (New York, first Sunday of November, 01:00-01:59 happens twice): it is read as the first one (daylight time), so a
+    time really recorded in the second one shows an hour early. Times in the skipped spring hour never come from the
+    clock; they would be read as standard time (the same moment as an hour later in daylight time)."""
+    return value.astimezone() if value is not None and value.tzinfo is None else value
 
 
 def money(value: Decimal | float | None) -> float | None:
@@ -46,6 +67,7 @@ class UserOut(Out):
     email_assignments: bool = True
     email_reminders: bool = True
     team_access: bool = False
+    password_set: bool = True  # False until a new user sets it from their link (the Users page says "Invite pending")
     created_at: datetime | None = None
     role_changed_at: datetime | None = None
     access_changed_at: datetime | None = None
@@ -59,17 +81,22 @@ class LoginRequest(BaseModel):
     password: str
 
 
+UserFullName = Annotated[str | None, BeforeValidator(checked(person_name_problem, "full name", keep_empty=True))]
+
+
 class UserCreate(BaseModel):
     """Admin adds a user (there is no public sign up)."""
-    full_name: str = Field(..., min_length=2, max_length=100)
+    full_name: UserFullName = Field(..., min_length=2, max_length=100)
     email: str = Field(..., max_length=255)
-    password: str = Field(..., min_length=8, max_length=128)
+    # Not needed: the user gets an email with a link to set their own password (app/password_links.py). A password
+    # sent here (older screens, scripts) is still saved, but it is never emailed.
+    password: str | None = Field(None, max_length=128)  # the password rule: app/passwords.py
     role: UserRole = "Salesperson"
     reports_to_id: int | None = None  # a Salesperson's Manager (a Manager adding someone: always themselves)
 
 
 class UserUpdate(BaseModel):
-    full_name: str | None = Field(None, min_length=2, max_length=100)
+    full_name: UserFullName = Field(None, min_length=2, max_length=100)
     email: str | None = Field(None, max_length=255)  # the login username
     role: UserRole | None = None
     is_active: bool | None = None
@@ -79,7 +106,7 @@ class UserUpdate(BaseModel):
 class ProfileUpdate(BaseModel):
     """What a user can change on their own profile (email and role are changed by the Admin).
     Send only what changes."""
-    full_name: str | None = Field(None, min_length=2, max_length=100)
+    full_name: UserFullName = Field(None, min_length=2, max_length=100)
     email_stage_updates: bool | None = None  # email me when my leads / deals move to the next stage
     email_assignments: bool | None = None    # email me when something is assigned to me
     email_reminders: bool | None = None      # email me reminders (tasks, demos, close dates, overdue)
@@ -95,15 +122,21 @@ class PermissionChange(BaseModel):
     allowed: bool
 
 
-class PasswordReset(BaseModel):
-    """Admin sets a new password for a user."""
-    password: str = Field(..., min_length=8, max_length=128)
+class ForgotPassword(BaseModel):
+    """Sign-in page > Forgot password?: the account's email."""
+    email: str = Field(..., max_length=255)
+
+
+class SetPassword(BaseModel):
+    """The page a password link opens: the link's token and the new password (typed twice in the app)."""
+    token: str = Field(..., min_length=1, max_length=200)
+    password: str = Field(..., max_length=128)
 
 
 class PasswordChange(BaseModel):
     """A user changes their own password."""
     current_password: str
-    new_password: str = Field(..., min_length=8, max_length=128)
+    new_password: str = Field(..., max_length=128)  # the password rule: app/passwords.py
 
 
 class TransferRecords(BaseModel):
@@ -116,10 +149,23 @@ class TestEmail(BaseModel):
     to: str = Field(..., min_length=3, max_length=255, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
+class SessionPolicy(BaseModel):
+    """The app's automatic sign-out (app/sessions.py): warn after idle_minutes without activity (0 = never), then sign
+    out when warning_seconds have counted down."""
+    idle_minutes: float
+    warning_seconds: int
+
+
 class LoginResponse(BaseModel):
     message: str
     user: UserOut
     token: str  # send as "Authorization: Bearer <token>" on every request
+    session: SessionPolicy
+
+
+class Logout(BaseModel):
+    """Log Out ("logout") or the app's automatic sign-out after inactivity ("idle")."""
+    reason: Literal["logout", "idle"] = "logout"
 
 
 # ---------- History, tasks, notes (shown on record pages) ----------
@@ -153,6 +199,8 @@ class TaskOut(Out):
     related_type: str | None = None
     related_to: str | None = None
     is_overdue: bool = False
+    # a date reminder (e.g. the close-date reminder): not stage work, so it never holds up moving a deal forward
+    is_date_reminder: bool = False
     created_at: datetime | None
 
 
@@ -252,7 +300,7 @@ class LeadLinks(BaseModel):
     linkedin_url: str | None = Field(None, max_length=300)
     company_website: str | None = Field(None, max_length=255)
     company_linkedin_url: str | None = Field(None, max_length=300)
-    annual_revenue: Decimal | None = Field(None, ge=0, le=Decimal("99999999999999"))  # turnover, USD
+    annual_revenue: Decimal | None = Field(None, ge=0, le=Decimal("99999999999999"))  # turnover, in `currency`
     employees: int | None = Field(None, ge=0, le=10_000_000)  # headcount
     location: str | None = Field(None, max_length=200)
 
@@ -272,21 +320,105 @@ class LeadLinks(BaseModel):
         return " ".join(v.split()) or None if v else None
 
 
+# New Lead rules (the form, the API and the AI Assistant). Older leads may lack these values: an edit enforces a rule
+# only when it changes that field or the Lead Source (routers/leads.py, update_lead).
+FIRST_NAME_REQUIRED = "Enter the lead's first name."
+SOURCE_DETAIL_REQUIRED = "Specify the lead source (required when Lead Source is Other)."
+LINKEDIN_PROFILE_REQUIRED = "Enter the lead's LinkedIn Profile URL (required when Lead Source is LinkedIn)."
+SOURCE_DETAIL_MAX = LEAD_SOURCE_DETAIL_MAX  # leads.source_detail VARCHAR(100)
+
+
+def trimmed(value):
+    """Spaces around a text are dropped; only spaces counts as empty (None)."""
+    return (value.strip() or None) if isinstance(value, str) else value
+
+
+# A company (or account) name needs at least one letter or digit, in any language: "Société Générale", "3M", "株式会社",
+# "AT&T" and "Acme, Inc." are fine; "", "   " and ".." are not. Checked on New Lead, when a lead's company is changed,
+# on New Account and on New Opportunity's new company. Older records keep their names (no data is rewritten).
+LEAD_COMPANY_REQUIRED = "Enter the lead's company."
+COMPANY_NAME_INVALID = "Enter a company name with at least one letter or number."
+ACCOUNT_NAME_INVALID = "Enter an account name with at least one letter or number."
+
+
+def has_letter_or_digit(text: str | None) -> bool:
+    return any(ch.isalnum() for ch in (text or ""))  # str.isalnum: Unicode letters and digits
+
+
+def company_name_problem(value, *, required: str = LEAD_COMPANY_REQUIRED, invalid: str = COMPANY_NAME_INVALID) -> str:
+    """"" when the name is fine; otherwise the message (empty or only spaces: `required`; no letter or digit: `invalid`)."""
+    text = value.strip() if isinstance(value, str) else ""
+    if not text:
+        return required
+    if not has_letter_or_digit(text):
+        return invalid
+    return company_characters_problem(text, "account name" if invalid == ACCOUNT_NAME_INVALID else "company name")
+
+
+def company_name(value) -> str:
+    """New Lead's Company: trimmed, and with at least one letter or digit."""
+    if value is not None and not isinstance(value, str):
+        raise PydanticCustomError("company_type", "Enter the company name as text.")
+    problem = company_name_problem(value)
+    if problem:
+        raise PydanticCustomError("company_invalid", problem)
+    return value.strip()
+
+
+CompanyName = Annotated[str, BeforeValidator(company_name)]
+
+
+def optional_last_name(value) -> str:
+    """Last Name is optional on leads and contacts (the first name is enough). Missing, null or only spaces -> ""
+    (the column stays NOT NULL and the database builds the full name without it: "Asha", never "Asha None");
+    a given one must be a valid name (app/text_rules.py)."""
+    if value is None:
+        return ""
+    return checked(person_name_problem, "last name", keep_empty=True)(value)
+
+
+# A lead or contact needs a first or last name (never a nameless record). The forms, the API and the AI Assistant
+# still require First Name on a new lead or contact; this is for edits of older records and for imports.
+NAME_REQUIRED = "Enter a first name or last name."
+# the characters each text field accepts (app/text_rules.py)
+LeadFirstName = Annotated[str | None, BeforeValidator(checked(person_name_problem, "first name"))]
+LeadLastName = Annotated[str, BeforeValidator(optional_last_name)]
+# Region: the phone's country as chosen (app/regions.py); None when none was chosen
+Region = Annotated[str | None, BeforeValidator(region_code)]
+Title = Annotated[str | None, BeforeValidator(checked(text_problem, "title"))]
+Industry = Annotated[str | None, BeforeValidator(checked(text_problem, "industry"))]
+SourceDetail = Annotated[str | None, BeforeValidator(checked(text_problem, "lead source", letter=False))]
+
+
 class LeadCreate(LeadLinks):
-    """Like the Salesforce "New Lead" form: Last Name and Company are required."""
+    """Like the Salesforce "New Lead" form: First Name and Company are required; Last Name and Phone are optional.
+    Lead Source LinkedIn needs the LinkedIn Profile URL; Other needs source_detail (what the source is)."""
 
     salutation: Salutation | None = None
-    first_name: str | None = Field(None, max_length=50)
-    last_name: str = Field(..., min_length=1, max_length=50)
-    company: str = Field(..., min_length=1, max_length=200)
-    title: str | None = Field(None, max_length=100)
-    industry: str | None = Field(None, max_length=100)
+    first_name: LeadFirstName = Field(None, max_length=50)  # required: checked below
+    last_name: LeadLastName = Field("", max_length=50)  # optional: "" when not given
+    company: CompanyName = Field(..., max_length=200)  # at least one letter or digit
+    title: Title = Field(None, max_length=100)
+    industry: Industry = Field(None, max_length=100)
     email: str | None = Field(None, max_length=255)
-    phone: str | None = Field(None, max_length=30)
+    phone: str | None = Field(None, max_length=30)  # optional; a given one is checked: routers/leads.py lead_phone
+    # Region (saved): the country chosen beside the phone. The number is checked for it (India when none is given)
+    phone_country: Region = None
     source: LeadSource = "Other"
+    source_detail: SourceDetail = Field(None, max_length=SOURCE_DETAIL_MAX)
+    currency: Currency = "USD"  # of the turnover
     owner_id: int | None = None  # default: the logged-in user
     created_by_id: int | None = None  # ignored: the logged-in user creates it
     confirm_email_domain: bool = False  # the user checked the email is right though its domain differs from the website
+    confirm_shared_phone: bool = False  # the phone is also on other leads/contacts: the user said it's shared (not saved)
+
+    @field_validator("location")
+    @classmethod
+    def _location_characters(cls, v):
+        problem = text_problem(v, "location", letter=False)
+        if problem:
+            raise PydanticCustomError("text_invalid", problem)
+        return v
 
     @field_validator("linkedin_url")
     @classmethod
@@ -297,47 +429,82 @@ class LeadCreate(LeadLinks):
         except ValueError:
             return v
 
+    @model_validator(mode="after")
+    def _new_lead_rules(self):
+        if not self.first_name:
+            raise ValueError(FIRST_NAME_REQUIRED)
+        if self.source == "Other" and not self.source_detail:
+            raise ValueError(SOURCE_DETAIL_REQUIRED)
+        if self.source == "LinkedIn" and not self.linkedin_url:
+            raise ValueError(LINKEDIN_PROFILE_REQUIRED)
+        if self.source != "Other":
+            self.source_detail = None  # only Other has a description
+        return self
+
 
 class LeadUpdate(LeadLinks):
     """Send only the fields to change. Stage changes use /stage, /lost and /convert."""
 
     salutation: Salutation | None = None
-    first_name: str | None = Field(None, max_length=50)
-    last_name: str | None = Field(None, min_length=1, max_length=50)
+    first_name: Annotated[str | None, BeforeValidator(trimmed)] = Field(None, max_length=50)
+    # optional: null, "" or spaces clear it ("" is saved); the lead must keep a first or last name (routers/leads.py)
+    last_name: Annotated[str, BeforeValidator(lambda v: "" if v is None else (v.strip() if isinstance(v, str) else v))] \
+        = Field(None, max_length=50)
     company: str | None = Field(None, min_length=1, max_length=200)
     title: str | None = Field(None, max_length=100)
     industry: str | None = Field(None, max_length=100)
     email: str | None = Field(None, max_length=255)
-    phone: str | None = Field(None, max_length=30)
+    phone: str | None = Field(None, max_length=30)  # null or "" clears it; a new number is checked (routers/leads.py)
+    # Region: sent only to set or change it (null clears it); clearing the phone keeps it
+    phone_country: Region = None
     source: LeadSource | None = None
+    source_detail: Annotated[str | None, BeforeValidator(trimmed)] = Field(None, max_length=SOURCE_DETAIL_MAX)
+    currency: Currency | None = None
     demo_date: datetime | None = None
     owner_id: int | None = None
     changed_by_id: int | None = None  # logged-in user (not saved; used for the assignment notification)
     confirm_email_domain: bool = False  # not saved: the user checked the email is right (see LeadCreate)
+    confirm_shared_phone: bool = False  # not saved: the phone is shared with other records (see LeadCreate)
+
+
+class StageClockOut(BaseModel):
+    """In stage on the Leads list (app/stage_clock.py): how long the lead has been at its current Lead Status."""
+    state: str  # timed, unassigned (waiting in the pool), not_started, not_recorded (the history can't say) or closed
+    since: datetime | None = None  # when the clock started (timed only)
+    seconds: int | None = None  # elapsed real time from since to the response's one reference time
+    category: str | None = None  # on_track, attention or stalled (timed only)
+
+    @field_serializer("since")
+    def _recorded(self, value):
+        return server_instant(value)
 
 
 class LeadOut(Out):
     id: int
     salutation: str | None
     first_name: str | None
-    last_name: str
+    last_name: str  # "" when the lead has no last name
     name: str  # first + last name, filled automatically
     company: str | None
     title: str | None
     industry: str | None
     email: str | None
     phone: str | None
+    phone_country: str | None = None  # Region's code (IN, US, CA...); None when none was chosen
     linkedin_url: str | None = None
     company_website: str | None = None
     company_linkedin_url: str | None = None
     annual_revenue: Decimal | None = None
+    currency: str = "USD"
     employees: int | None = None
     location: str | None = None
     untouched: bool = False  # uploaded and not worked on yet
     uploaded_from: str | None = None  # file name when the lead came from a bulk upload
     source: str
+    source_detail: str | None = None  # Lead Source Other: what the source is (older Other leads may have none)
     stage: str
-    demo_date: datetime | None
+    demo_date: datetime | None  # server time, no zone (as stored)
+    demo_at: datetime | None = None  # the same moment in UTC: the app shows it in IST and calendars use it
     lost_reason: str | None
     lost_notes: str | None
     unqualified_reason: str | None = None
@@ -346,20 +513,40 @@ class LeadOut(Out):
     revisit_reason: str | None = None
     converted_at: datetime | None
     closed_at: datetime | None
-    owner_id: int
+    owner_id: int | None  # empty: the lead is in the Unassigned Pool
     owner_name: str | None = None
+    in_pool: bool = False  # no owner yet (the Unassigned Pool)
+    contact_hidden: bool = False  # a pooled lead for someone who can only request it: email, phone, LinkedIn hidden
+    assigned_at: datetime | None = None  # saved when the current owner got the lead (empty for older leads)
+    owner_since: datetime | None = None  # assigned_at, else the latest transfer to this owner; empty if not recorded
     opportunity_id: int | None = None
     created_at: datetime | None
     updated_at: datetime | None
+    created_by_id: int | None = None  # who added the lead (by hand or by an upload)
+    created_by_name: str | None = None
     last_transferred_at: datetime | None = None  # when the lead last got a new owner (shown in the list)
+    last_transferred_to: str | None = None  # and to whom
     # email campaigns: left out of every campaign while either is set
     email_invalid_at: datetime | None = None
     email_invalid_reason: str | None = None
     unsubscribed_at: datetime | None = None
+    in_stage: StageClockOut | None = None  # the Leads list (GET /api/leads/page) and the lead page (LeadDetail)
+
+    @computed_field
+    @property
+    def region(self) -> str | None:
+        """Region by name ("India"), from phone_country."""
+        return country_name(self.phone_country)
 
     @field_serializer("annual_revenue")
     def _revenue(self, value):
         return money(value)
+
+    # the lead's own recorded moments (Created, Last Modified, Assigned, Transferred, Converted, Closed, email status)
+    @field_serializer("created_at", "updated_at", "assigned_at", "owner_since", "last_transferred_at", "converted_at",
+                      "closed_at", "email_invalid_at", "unsubscribed_at")
+    def _recorded(self, value):
+        return server_instant(value)
 
 
 class LeadTransferOut(Out):
@@ -372,6 +559,11 @@ class LeadTransferOut(Out):
     transferred_by_name: str | None = None
     note: str | None
     transferred_at: datetime | None
+    request_id: int | None = None  # the approved request behind it (empty: a direct transfer or assignment)
+
+    @field_serializer("transferred_at")
+    def _recorded(self, value):
+        return server_instant(value)
 
 
 class LeadDetail(LeadOut):
@@ -389,11 +581,50 @@ class LeadTransfer(BaseModel):
     note: str | None = Field(None, max_length=300)
 
 
+class LeadAssign(BaseModel):
+    """Give one lead from the Unassigned Pool to an active Salesperson (the Admin, or a Manager: their own team)."""
+    to_user_id: int
+    note: str | None = Field(None, max_length=300)
+
+
+class TransferRequestCreate(BaseModel):
+    """Ask for someone else's lead (the owner, their Manager or the Admin must approve)."""
+    reason: str = Field(..., min_length=3, max_length=300)
+
+
+class PoolRequestBulk(BaseModel):
+    """A Salesperson asks for several leads from the Unassigned Pool at once, with one reason (each lead still gets
+    its own request, approved or rejected on its own). The same limit as the other bulk actions."""
+    lead_ids: list[int] = Field(..., min_length=1, max_length=500)
+    reason: str = Field(..., min_length=3, max_length=300)
+
+
+class TransferRequestDecision(BaseModel):
+    note: str | None = Field(None, max_length=300)  # required to reject
+
+
+BULK_DECISION_MAX = 100  # requests decided at once (the To Approve page shows up to 100, so "this page" always fits)
+
+
+class TransferRequestBulkDecision(BaseModel):
+    """Approve or reject the requests ticked in To Approve (the Admin, or a Manager), with one note for all: optional to
+    approve, required to reject (the same check as one rejection). Only these ids are decided, each on its own."""
+    decision: Literal["approve", "reject"]
+    request_ids: list[int] = Field(..., min_length=1, max_length=BULK_DECISION_MAX)
+    note: str | None = Field(None, max_length=300)
+
+
 class BulkLeads(BaseModel):
     lead_ids: list[int] = Field(..., min_length=1, max_length=500)
 
 
 class BulkTransfer(BulkLeads):
+    to_user_id: int
+    note: str | None = Field(None, max_length=300)
+
+
+class BulkAssign(BulkLeads):
+    """Assign the ticked pooled leads (up to 500, the selection limit) to one Salesperson (routers/leads.py)."""
     to_user_id: int
     note: str | None = Field(None, max_length=300)
 
@@ -548,6 +779,7 @@ class ConvertLead(NeedsTask):
     note: ConversionComment  # why the lead is converted: saved in the lead's and the new opportunity's stage history
     opportunity_name: str | None = Field(None, max_length=200)
     expected_value: float | None = Field(None, ge=0)
+    currency: Currency | None = None  # default: the lead's currency
     expected_close_date: date | None = None
     account_id: int | None = None
     changed_by_id: int | None = None
@@ -572,25 +804,105 @@ class AccountOut(Out):
     address: str | None
     linkedin_url: str | None = None
     annual_revenue: Decimal | None = None
+    currency: str = "USD"
     employees: int | None = None
     owner_id: int
     owner_name: str | None = None
     created_at: datetime | None
     updated_at: datetime | None = None
     last_activity_at: datetime | None = None  # the latest change on the account, its contacts, deals, tasks or emails
+    activity: str | None = None  # lists: "upcoming" | "past" | "none" (Home's Accounts card pills, services.activity_of)
 
     @field_serializer("annual_revenue")
     def _revenue(self, value):
         return money(value)
 
 
-# New Account / New Contact (and the Assistant's tools for them) need these filled in. Lead conversion, New Opportunity
-# and imports build accounts and contacts themselves, and older records may have them empty.
+# New Account / New Contact (and the Assistant's tools for them), and New Opportunity's new contact, need these filled
+# in. Lead conversion and imports build accounts and contacts themselves, and older records may have them empty.
+ACCOUNT_NAME_REQUIRED = "Enter the account name."
 ACCOUNT_INDUSTRY_REQUIRED = "Enter the account's industry."
-ACCOUNT_PHONE_REQUIRED = "Enter the account's phone number."
+CONTACT_FIRST_NAME_REQUIRED = "Enter the contact's first name."
 CONTACT_EMAIL_REQUIRED = "Enter the contact's email address."
 CONTACT_EMAIL_INVALID = "Enter a valid email address, like name@company.com."
-CONTACT_PHONE_REQUIRED = "Enter the contact's phone number."
+# The contact's phone is optional; a given one is checked against the numbering rules of its country (Google's
+# libphonenumber, the same rules as the form's libphonenumber-js) and saved in international format (+91 98765 43210).
+# This checks the format only: it doesn't show that the number exists or belongs to the contact.
+DEFAULT_PHONE_COUNTRY = "IN"  # India (+91), the form's default
+PHONE_CHARACTERS = re.compile(r"\+?[0-9 ().\-]+")  # digits, spaces, brackets, hyphens, dots; an optional leading +
+PHONE_WITH_CODE_INVALID = "Enter a valid phone number, including its country code after the +."
+
+
+def phone_country_label(region: str) -> str:
+    """'IN' -> 'India (+91)': the name and calling code, as the form's country list shows them."""
+    import phonenumbers
+    from phonenumbers import geocoder
+
+    example = phonenumbers.example_number(region)
+    name = geocoder.country_name_for_number(example, "en") if example else ""
+    return f"{name or region} (+{phonenumbers.country_code_for_region(region)})"
+
+
+def international_phone(value, country: str | None) -> str | None:
+    """A contact's phone number checked for its country, in international format ("" or only spaces -> None).
+    Without a leading +, the number must be valid in the chosen country; with one, its own country code decides."""
+    import phonenumbers
+
+    if value is not None and not isinstance(value, str):
+        raise PydanticCustomError("phone_type", "Enter the phone number as text.")
+    text = (value or "").strip()
+    if not text:
+        return None
+    region = (country or DEFAULT_PHONE_COUNTRY).strip().upper()
+    if region not in phonenumbers.SUPPORTED_REGIONS:
+        raise PydanticCustomError("phone_country", "Choose the phone number's country.")
+    message = PHONE_WITH_CODE_INVALID if text.startswith("+") else f"Enter a valid phone number for {phone_country_label(region)}."
+    if not PHONE_CHARACTERS.fullmatch(text):
+        raise PydanticCustomError("phone_invalid", message)
+    try:
+        number = phonenumbers.parse(text, region)
+    except phonenumbers.NumberParseException:
+        raise PydanticCustomError("phone_invalid", message) from None
+    valid = (phonenumbers.is_valid_number(number) if text.startswith("+")
+             else phonenumbers.is_valid_number_for_region(number, region))
+    if not valid:
+        raise PydanticCustomError("phone_invalid", message)
+    return phonenumbers.format_number(number, phonenumbers.PhoneNumberFormat.INTERNATIONAL)
+
+
+def valid_international_phone(value) -> str | None:
+    """A phone number that carries its country code and is valid for it, in international format; otherwise None.
+    For numbers from outside the form (Apollo): one without +country, or malformed, is never used."""
+    import phonenumbers
+
+    text = value.strip() if isinstance(value, str) else ""
+    if not text.startswith("+") or not PHONE_CHARACTERS.fullmatch(text):
+        return None
+    try:
+        number = phonenumbers.parse(text, None)
+    except phonenumbers.NumberParseException:
+        return None
+    return phonenumbers.format_number(number, phonenumbers.PhoneNumberFormat.INTERNATIONAL) \
+        if phonenumbers.is_valid_number(number) else None
+
+
+def contact_linkedin(value) -> str | None:
+    """A contact's own LinkedIn profile (optional), saved in one form: https://linkedin.com/in/<name>."""
+    text = trimmed(value)
+    if not text:
+        return None
+    try:
+        return linkedin_profile_url(text)
+    except ValueError as error:
+        raise PydanticCustomError("linkedin_profile", str(error)) from None
+
+
+def web_address(value, *, linkedin: bool = False) -> str | None:
+    """An optional web address, checked like the lead form's (clean_url); "" -> None."""
+    try:
+        return clean_url(value, linkedin=linkedin)
+    except ValueError as error:
+        raise PydanticCustomError("web_address", str(error)) from None
 
 
 def required_text(value, message: str) -> str:
@@ -613,59 +925,121 @@ def contact_email(value) -> str:
     return value
 
 
-AccountIndustry = Annotated[str, BeforeValidator(lambda v: required_text(v, ACCOUNT_INDUSTRY_REQUIRED))]
-AccountPhone = Annotated[str, BeforeValidator(lambda v: required_text(v, ACCOUNT_PHONE_REQUIRED))]
+def account_name(value) -> str:
+    """New Account's name: required, and with at least one letter or digit (like a lead's company)."""
+    value = required_text(value, ACCOUNT_NAME_REQUIRED)
+    if not has_letter_or_digit(value):
+        raise PydanticCustomError("account_name_invalid", ACCOUNT_NAME_INVALID)
+    problem = company_characters_problem(value, "account name")
+    if problem:
+        raise PydanticCustomError("account_name_invalid", problem)
+    return value
+
+
+def required_person_name(value, message: str, label: str) -> str:
+    value = required_text(value, message)
+    problem = person_name_problem(value, label)
+    if problem:
+        raise PydanticCustomError("name_invalid", problem)
+    return value
+
+
+AccountName = Annotated[str, BeforeValidator(account_name)]
+AccountIndustry = Annotated[str, BeforeValidator(
+    lambda v: checked(text_problem, "industry")(required_text(v, ACCOUNT_INDUSTRY_REQUIRED)))]
+ContactFirstName = Annotated[str, BeforeValidator(
+    lambda v: required_person_name(v, CONTACT_FIRST_NAME_REQUIRED, "first name"))]
+Address = Annotated[str | None, BeforeValidator(checked(text_problem, "address", letter=False, multiline=True))]
 ContactEmail = Annotated[str, BeforeValidator(contact_email)]
-ContactPhone = Annotated[str, BeforeValidator(lambda v: required_text(v, CONTACT_PHONE_REQUIRED))]
+ContactLinkedIn = Annotated[str | None, BeforeValidator(contact_linkedin)]
+Website = Annotated[str | None, BeforeValidator(web_address)]
+CompanyLinkedIn = Annotated[str | None, BeforeValidator(lambda v: web_address(v, linkedin=True))]
 
 
 class AccountCreate(BaseModel):
-    name: str = Field(..., min_length=1, max_length=200)
+    """New Account: Account Name and Industry are required; Website and Company LinkedIn URL are optional (checked
+    when given). There is no Phone on the form: a phone sent through the API is optional and kept as given."""
+
+    name: AccountName = Field(..., max_length=200)
     industry: AccountIndustry = Field(..., max_length=100)
-    phone: AccountPhone = Field(..., max_length=30)
-    website: str | None = Field(None, max_length=255)
-    address: str | None = Field(None, max_length=500)
+    phone: Annotated[str | None, BeforeValidator(trimmed)] = Field(None, max_length=30)
+    website: Website = Field(None, max_length=255)
+    linkedin_url: CompanyLinkedIn = Field(None, max_length=300)  # the company's LinkedIn page
+    address: Address = Field(None, max_length=500)
     owner_id: int | None = None
+    confirm_new_company: bool = False  # not saved: a similar account exists (TCS / Tata Consultancy Services) and the
+    # user confirmed this is a different company
 
     @model_validator(mode="before")
     @classmethod
     def _required_left_out(cls, data):
-        """A request without industry or phone gets their own messages too (not just "Field required")."""
-        return {"industry": None, "phone": None, **data} if isinstance(data, dict) else data
+        """A request without a name or industry gets their own messages too (not just "Field required")."""
+        return {"name": None, "industry": None, **data} if isinstance(data, dict) else data
 
 
 class ContactOut(Out):
     id: int
     salutation: str | None
     first_name: str | None
-    last_name: str
+    last_name: str  # "" when the contact has no last name
     full_name: str  # first + last name, filled automatically
     job_title: str | None
     email: str | None
     phone: str | None
+    phone_country: str | None = None  # Region's code; None when none was chosen
     linkedin_url: str | None = None
     account_id: int
     account_name: str | None = None
+    activity: str | None = None  # lists: "upcoming" | "past" | "none" (Home's Contacts card pills)
     owner_id: int
     created_at: datetime | None
     updated_at: datetime | None = None
 
+    @computed_field
+    @property
+    def region(self) -> str | None:
+        """Region by name ("India"), from phone_country."""
+        return country_name(self.phone_country)
+
+
+def phone_for_region(value, region: str | None) -> str | None:
+    """A phone checked for its Region (India when none was chosen) and in international format ("" -> None). With a
+    Region chosen, a number given with its own +code must have that Region's calling code (app/regions.py)."""
+    number = international_phone(value, region)
+    problem = phone_region_problem(number, region)
+    if problem:
+        raise PydanticCustomError("phone_region", problem)
+    return number
+
 
 class ContactCreate(BaseModel):
+    """New Contact: First Name, Email and the account are required; Last Name is optional. Phone is optional and
+    checked for the chosen country; that country is saved as the contact's Region (phone_country: none chosen -> the
+    number is checked for India and no Region is saved). The LinkedIn Profile URL is optional (a person's profile)."""
+
     salutation: Salutation | None = None
-    first_name: str | None = Field(None, max_length=50)
-    last_name: str = Field(..., min_length=1, max_length=50)
-    job_title: str | None = Field(None, max_length=100)
+    first_name: ContactFirstName = Field(..., max_length=50)
+    last_name: LeadLastName = Field("", max_length=50)  # optional: "" when not given
+    job_title: Title = Field(None, max_length=100)
     email: ContactEmail = Field(..., max_length=255)
-    phone: ContactPhone = Field(..., max_length=30)
+    phone_country: Region = None  # Region (saved)
+    phone: str | None = Field(None, max_length=30)
+    linkedin_url: ContactLinkedIn = Field(None, max_length=300)
     account_id: int
     owner_id: int | None = None
 
     @model_validator(mode="before")
     @classmethod
     def _required_left_out(cls, data):
-        """A request without email or phone gets their own messages too (not just "Field required")."""
-        return {"email": None, "phone": None, **data} if isinstance(data, dict) else data
+        """A request without a first name or email gets their own messages too (not just "Field required")."""
+        return {"first_name": None, "email": None, **data} if isinstance(data, dict) else data
+
+    @field_validator("phone")
+    @classmethod
+    def _phone(cls, value, info):
+        if "phone_country" not in info.data and (value or "").strip():  # an invalid country: never assume India
+            raise PydanticCustomError("phone_country", "Choose the phone number's country.")
+        return phone_for_region(value, info.data.get("phone_country"))
 
 
 # ---------- Opportunities ----------
@@ -676,6 +1050,7 @@ class OpportunityOut(Out):
     stage: str
     expected_value: float | None
     final_value: float | None
+    currency: str = "USD"
     expected_close_date: date | None
     probability: int
     lost_reason: str | None
@@ -695,6 +1070,8 @@ class OpportunityOut(Out):
     owner_name: str | None = None
     created_at: datetime | None
     updated_at: datetime | None
+    in_stage: StageClockOut | None = None  # the Opportunities list and the opportunity's page (stage_clock.py)
+    idle: bool = False  # Opportunities list: no update or activity for 3+ days (idle_reminders.py)
 
     @field_serializer("expected_value", "final_value")
     def _money(self, value):
@@ -715,6 +1092,7 @@ class OpportunityDetail(OpportunityOut):
 class OpportunityUpdate(BaseModel):
     name: str | None = Field(None, min_length=1, max_length=200)
     expected_value: float | None = Field(None, ge=0)
+    currency: Currency | None = None
     expected_close_date: date | None = None
     probability: int | None = Field(None, ge=0, le=100)  # set automatically by stage; can be adjusted
     primary_contact_id: int | None = None
@@ -735,24 +1113,39 @@ class OpportunityCreate(NeedsTask):
     name: str = Field(..., min_length=1, max_length=200)
     note: StageNote  # why the opportunity is opened: saved in its stage history
     expected_value: float | None = Field(None, ge=0)
+    currency: Currency | None = None  # default: the account's currency
     expected_close_date: date | None = None
     owner_id: int | None = None  # default: the logged-in user
     account_id: int | None = None
     account_name: str | None = Field(None, max_length=200)
     primary_contact_id: int | None = None
+    # a new contact (no primary_contact_id): the same fields and rules as New Contact
     contact_salutation: Salutation | None = None
     contact_first_name: str | None = Field(None, max_length=50)
     contact_last_name: str | None = Field(None, max_length=50)
     contact_email: str | None = Field(None, max_length=255)
     contact_title: str | None = Field(None, max_length=100)
+    contact_phone_country: Region = None  # the new contact's Region (saved; none chosen -> India for the check only)
     contact_phone: str | None = Field(None, max_length=30)
+    contact_linkedin_url: str | None = Field(None, max_length=300)
 
     @model_validator(mode="after")
     def _account_and_contact(self):
         if self.account_id is None and not (self.account_name or "").strip():
             raise ValueError("Choose an account or enter the company name")
-        if self.primary_contact_id is None and not (self.contact_last_name or "").strip():
-            raise ValueError("Choose a contact or enter the contact's last name")
+        if self.account_id is None and not has_letter_or_digit(self.account_name):
+            raise ValueError(COMPANY_NAME_INVALID)  # a new company: at least one letter or digit
+        if self.account_id is None and (problem := company_characters_problem(self.account_name)):
+            raise ValueError(problem)
+        if self.primary_contact_id is not None:
+            return self  # an existing contact is reused as it is: no new contact fields are needed or checked
+        self.contact_first_name = required_person_name(self.contact_first_name, CONTACT_FIRST_NAME_REQUIRED, "first name")
+        self.contact_last_name = optional_last_name(self.contact_last_name)  # optional, like New Contact
+        if problem := text_problem(self.contact_title, "title"):
+            raise ValueError(problem)
+        self.contact_email = contact_email(self.contact_email)
+        self.contact_phone = phone_for_region(self.contact_phone, self.contact_phone_country)
+        self.contact_linkedin_url = contact_linkedin(self.contact_linkedin_url)
         return self
 
 
@@ -808,6 +1201,10 @@ class NotificationOut(Out):
     kind: str = "update"  # "update" (vanishes once seen) or "reminder" (stays until the task is done)
     is_read: bool
     created_at: datetime | None
+
+    @field_serializer("created_at")
+    def _recorded(self, value):  # with the server's offset, so "5 min ago" is right in India and the US alike
+        return server_instant(value)
 
 
 # ---------- Emails ----------

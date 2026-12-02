@@ -11,7 +11,7 @@ from sqlalchemy import func, select
 
 from app import mailer
 from app.models import Account, Contact, Lead, Notification, Opportunity, OpportunityAttachment, StageHistory, Task, User
-from conftest import login_as
+from conftest import alpha, finish_stage_tasks, login_as
 from test_assistant import ai, call  # noqa: F401 (ai is a fixture: a scripted stand-in for the AI model)
 from test_opportunity_attachments import PDF, PRIYA, RAVI, add_salesperson, db_session, new_opportunity, pdf_file
 
@@ -41,7 +41,7 @@ def sent(monkeypatch, client):
 
 def new_lead(client, **extra):
     n = next(EMAILS)
-    res = client.post("/api/leads", json={"first_name": "Test", "last_name": f"Buyer{n}", "company": "Synthetic Co",
+    res = client.post("/api/leads", json={"source": "Website", "first_name": "Test", "last_name": f"Buyer{alpha(n)}", "company": "Synthetic Co",
                                           "email": f"stage.note{n}@example.test", "welcome_email": False, **extra})
     assert res.status_code == 201, res.text
     return res.json()
@@ -91,7 +91,7 @@ def lead_backward(client):
 
 def lead_skipping_a_confirmed_stage(client):
     return "put", f"/api/leads/{new_lead(client)['id']}/stage", {
-        "stage": "Demo", "demo_date": "2026-12-01T11:00:00", "completed_stages": ["New", "Nurturing"],
+        "stage": "Demo", "demo_date": "2037-12-01T11:00:00", "completed_stages": ["New", "Nurturing"],
         "completed_note": "Covered on the first call", "task": TASK}, "note"
 
 
@@ -107,7 +107,7 @@ def lead_convert(client):
 
 def lead_cancel_demo(client):
     lead = new_lead(client)
-    ok(client.put(f"/api/leads/{lead['id']}/stage", json={"task": TASK, "stage": "Demo", "demo_date": "2026-12-01T11:00:00",
+    ok(client.put(f"/api/leads/{lead['id']}/stage", json={"task": TASK, "stage": "Demo", "demo_date": "2037-12-01T11:00:00",
                                                           "completed_stages": ["New", "Nurturing"], "note": "Demo booked"}))
     return "post", f"/api/leads/{lead['id']}/cancel-demo", {"task": TASK}, "reason"
 
@@ -211,7 +211,7 @@ def test_lead_notes_are_trimmed_and_kept_in_the_history_after_conversion(client,
     assert SAVED in sent[-1]["body"]  # the owner's "moved to Nurturing" email shows the note
     ok(client.put(f"/api/leads/{lid}/stage", json={"task": TASK, "stage": "New", "note": "  Wrong stage, moving back  "}))  # backward
     ok(client.put(f"/api/leads/{lid}/stage", json={"task": TASK, "stage": "Nurturing", "completed_stages": ["New"], "note": "Follow-up call booked"}))
-    ok(client.put(f"/api/leads/{lid}/stage", json={"task": TASK, "stage": "Demo", "demo_date": "2026-12-01T11:00:00",
+    ok(client.put(f"/api/leads/{lid}/stage", json={"task": TASK, "stage": "Demo", "demo_date": "2037-12-01T11:00:00",
                                                    "note": "Demo booked for December"}))
     res = ok(client.post(f"/api/leads/{lid}/convert", json={"task": TASK, "note": " Budget approved\nready for a proposal ",
                                                              "expected_value": 1000}))
@@ -239,6 +239,7 @@ def test_skipped_stages_keep_their_confirmation_and_the_note_goes_on_the_request
         ("Nurturing", "Demo", "Confirmed as completed"),
         ("Demo", "Converted", "Signed the letter of intent")]
     opp = res["opportunity"]
+    finish_stage_tasks(client, opp["id"])
     won = ok(client.post(f"/api/opportunities/{opp['id']}/won", json={"task": TASK, "completed_stages": ["Discovery", "Proposal"],
                                                                        "completed_note": "Sent by email",
                                                                        "note": "Contract signed", "notify_customer": False}))
@@ -252,7 +253,9 @@ def test_opportunity_notes_back_and_forth_won_and_lost(client, sent):
     oid = opp["id"]
     ok(client.put(f"/api/opportunities/{oid}/stage", json={"task": TASK, "stage": "Proposal", "completed_stages": ["Discovery"], "note": NOTE}))
     ok(client.put(f"/api/opportunities/{oid}/stage", json={"task": TASK, "stage": "Opportunity", "note": "Scope changed"}))
+    finish_stage_tasks(client, oid)
     ok(client.put(f"/api/opportunities/{oid}/stage", json={"task": TASK, "stage": "Proposal", "completed_stages": ["Discovery"], "note": "Revised proposal sent"}))
+    finish_stage_tasks(client, oid)
     sent.clear()
     won = ok(client.post(f"/api/opportunities/{oid}/won", json={"task": TASK, "note": "\n Contract signed \n", "notify_customer": True}))
     assert won["stage"] == "Won" and won["final_value"] == 1000
@@ -287,7 +290,7 @@ def test_a_lost_lead_keeps_its_reason_and_notes(client):
 def test_cancelling_a_demo_needs_a_reason_but_rescheduling_does_not(client):
     lead = new_lead(client)
     lid = lead["id"]
-    ok(client.put(f"/api/leads/{lid}/stage", json={"task": TASK, "stage": "Demo", "demo_date": "2026-12-01T11:00:00",
+    ok(client.put(f"/api/leads/{lid}/stage", json={"task": TASK, "stage": "Demo", "demo_date": "2037-12-01T11:00:00",
                                                    "completed_stages": ["New", "Nurturing"], "note": "Demo booked"}))
     later = (datetime.now() + timedelta(days=5)).replace(hour=15, minute=0, second=0, microsecond=0)
     moved = ok(client.post(f"/api/leads/{lid}/cancel-demo", json={"reschedule_to": later.isoformat()}))

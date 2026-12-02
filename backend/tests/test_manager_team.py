@@ -1,7 +1,7 @@
 """A Manager's team (Reports To): Managers add and deactivate their own Salespeople, see only their team's activity,
 and are told when someone else downloads their team's data. The Admin sees everything. All data is made up."""
 import pytest
-from conftest import login_as
+from conftest import alpha, login_as
 
 from app import mailer
 
@@ -101,7 +101,7 @@ def test_activity_history_by_role(client, outbox):
 def test_activity_pages(client, outbox):
     login_as(client, ASHA)
     for i in range(30):
-        client.put(f"/api/users/{RAVI}", json={"full_name": f"Ravi Kumar {i}"})
+        client.put(f"/api/users/{RAVI}", json={"full_name": f"Ravi Kumar {alpha(i)}"})
     first = activity(client, page_size=25)
     assert (first["total"], first["pages"], len(first["rows"])) == (30, 2, 25)
     assert len(activity(client, page_size=25, page=2)["rows"]) == 5
@@ -109,7 +109,7 @@ def test_activity_pages(client, outbox):
 
 def test_the_manager_is_told_when_someone_else_downloads_their_teams_data(client, outbox):
     login_as(client, ASHA).put(f"/api/users/{RAVI}", json={"reports_to_id": PRIYA})
-    login_as(client, RAVI).post("/api/leads", json={"first_name": "Mira", "last_name": "Shah", "company": "Brightline",
+    login_as(client, RAVI).post("/api/leads", json={"source": "Website", "first_name": "Mira", "last_name": "Shah", "company": "Brightline",
                                                     "email": "mira@brightline.test", "welcome_email": False})
     login_as(client, ASHA).get("/api/leads/export", params={"reason": "Board pack for Friday"})
     bell = login_as(client, PRIYA).get("/api/notifications").json()
@@ -155,27 +155,37 @@ def test_accounts_list_shows_the_last_activity(client, outbox):
     assert row["last_activity_at"] is not None
 
 
-# ---------- Home > Whole team graphs ----------
+# ---------- Home > My Team cards ----------
 
 def test_team_charts(client, outbox):
-    login_as(client, RAVI).post("/api/leads", json={"first_name": "Mira", "last_name": "Shah", "company": "Brightline",
+    login_as(client, RAVI).post("/api/leads", json={"source": "Website", "first_name": "Mira", "last_name": "Shah", "company": "Brightline",
                                                     "email": "mira@brightline.test", "welcome_email": False})
     assert client.get("/api/home/team-charts").status_code == 403  # Salespeople: no team dashboard
-    everyone = login_as(client, PRIYA).get("/api/home/team-charts").json()
-    assert everyone["scope"] == "all"
-    assert {r["stage"]: r["count"] for r in everyone["leads_by_stage"]}["New"] == 1
-    assert [p["name"] for p in everyone["people"]] == ["Priya Sharma", "Ravi Kumar"]
-    # once Priya has a team, she sees her team only
+    # a Manager sees only her own team: before anyone reports to her, just herself (not Ravi, not other Managers)
+    alone = login_as(client, PRIYA).get("/api/home/team-charts").json()
+    assert alone["scope"] == "team" and [p["name"] for p in alone["people"]] == ["Priya Sharma"]
+    assert sum(p["open_leads"] for p in alone["people"]) == 0  # Ravi's lead isn't counted
+    login_as(client, ASHA).put(f"/api/users/{RAVI}", json={"reports_to_id": PRIYA})
+    mine = login_as(client, PRIYA).get("/api/home/team-charts").json()
+    assert {p["name"]: p["open_leads"] for p in mine["people"]} == {"Priya Sharma": 0, "Ravi Kumar": 1}
+    # another Manager and her Salesperson are never in Priya's Team Performance
+    meera = add_user(login_as(client, ASHA), "Meera Iyer", "meera@crm.test", role="Manager")
+    assert meera.status_code == 201, meera.text
+    names = {p["name"] for p in login_as(client, PRIYA).get("/api/home/team-charts").json()["people"]}
+    assert "Meera Iyer" not in names
+    meeras = login_as(client, meera.json()["id"]).get("/api/home/team-charts").json()
+    assert [p["name"] for p in meeras["people"]] == ["Meera Iyer"]  # not Priya, not Ravi
+    login_as(client, PRIYA)
+    # Kiran is added to Priya's team
     kiran = add_user(client, "Kiran Rao", "kiran@crm.test").json()
     team = client.get("/api/home/team-charts").json()
-    assert team["scope"] == "team" and {p["name"] for p in team["people"]} == {"Priya Sharma", "Kiran Rao"}
-    assert {r["stage"]: r["count"] for r in team["leads_by_stage"]}["New"] == 0
-    assert set(team["won_lost_month"]) == {"won", "lost"}
+    assert team["scope"] == "team" and {p["name"] for p in team["people"]} == {"Priya Sharma", "Ravi Kumar", "Kiran Rao"}
+    assert sum(p["open_leads"] for p in team["people"]) == 1 and set(team["pipeline"]) >= {"open", "won", "lost"}
 
 
 def test_a_team_members_own_download_is_in_team_activity_not_the_bell(client, outbox):
     login_as(client, ASHA).put(f"/api/users/{RAVI}", json={"reports_to_id": PRIYA})
-    login_as(client, RAVI).post("/api/leads", json={"first_name": "Mira", "last_name": "Shah", "company": "Brightline",
+    login_as(client, RAVI).post("/api/leads", json={"source": "Website", "first_name": "Mira", "last_name": "Shah", "company": "Brightline",
                                                     "email": "mira@brightline.test", "welcome_email": False})
     client.get("/api/leads/export", params={"reason": "My call list"})
     bell = login_as(client, PRIYA).get("/api/notifications").json()

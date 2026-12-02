@@ -11,10 +11,11 @@
                          the owner gets a bell notification and an email with the next follow-up task
 """
 import re
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
-from sqlalchemy import not_, or_, select, update
+from sqlalchemy import and_, not_, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.constants import (
@@ -26,12 +27,93 @@ from app.constants import (
     WORKDAY_START_HOUR,
 )
 from app import mailer
-from app.models import ActivityLog, Lead, Notification, StageHistory, Task, User
-from app.security import owner_for_new
+from app.models import Account, ActivityLog, Contact, Lead, Notification, Opportunity, StageHistory, Task, User
+from app.security import owner_for_new, user_permissions
 
 
 def now() -> datetime:
     return datetime.now().replace(microsecond=0)
+
+
+# ---------- Home's "Upcoming / Past / No Activity" (the same rule for the Home cards and the lists they open) ----------
+# Upcoming = has an open task due now or later; Past = has tasks, but none open and upcoming; No Activity = no tasks.
+# A lead's own tasks count; an account's and a contact's activity is the tasks of their opportunities.
+ACTIVITIES = ("upcoming", "past", "none")
+
+
+def _tasks_of(model):
+    """The tasks that count as this record's activity, as a query to test with EXISTS."""
+    if model is Lead:
+        return select(Task.id).where(Task.lead_id == Lead.id)
+    link = Opportunity.account_id == Account.id if model is Account else Opportunity.primary_contact_id == Contact.id
+    return select(Task.id).join(Opportunity, Task.opportunity_id == Opportunity.id).where(link)
+
+
+def activity_condition(model, activity: str):
+    """WHERE condition for leads, accounts or contacts with this activity ("upcoming", "past" or "none")."""
+    tasks = _tasks_of(model)
+    has = tasks.exists()
+    upcoming = tasks.where(Task.status == "Open", Task.due_date >= now()).exists()
+    if activity == "upcoming":
+        return upcoming
+    if activity == "past":
+        return and_(has, not_(upcoming))
+    if activity == "none":
+        return not_(has)
+    raise HTTPException(status_code=400, detail=f"Unknown activity: use {', '.join(ACTIVITIES)}")
+
+
+def activity_of(db: Session, model, ids) -> dict[int, str]:
+    """{record id: "upcoming" | "past" | "none"} for these records, in two queries (lists show it per row)."""
+    ids = list(ids)
+    if not ids:
+        return {}
+    found = {}
+    for activity in ("upcoming", "past"):
+        for chunk in range(0, len(ids), 5000):
+            part = ids[chunk:chunk + 5000]
+            found.update({i: activity for i in db.scalars(
+                select(model.id).where(model.id.in_(part), activity_condition(model, activity)))})
+    return {i: found.get(i, "none") for i in ids}
+
+
+# ---------- demo dates: the business time zone ----------
+# Demo dates and times are entered and shown in the company's time zone, IST (Asia/Kolkata, UTC+05:30, no daylight
+# saving), whatever the server's or the browser's time zone. They are stored as before: without a zone, in server time
+# (TZ in docker-compose.yml), which reminders and every "now" check use. Demo dates saved before keep that meaning:
+# they are converted for display, never rewritten. The frontend has the same setting (frontend/src/businessTime.js).
+BUSINESS_TIMEZONE = ZoneInfo("Asia/Kolkata")
+BUSINESS_TZ_NAME = "IST"
+DEMO_IN_PAST = "Choose a demo date and time in the future"
+
+
+def demo_input(value: datetime) -> datetime:
+    """A demo date and time from a request, in server time (as stored). With an offset ("...+05:30", "...Z") it is
+    converted; without one it is read as IST."""
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=BUSINESS_TIMEZONE)
+    return value.astimezone().replace(tzinfo=None, microsecond=0)
+
+
+def require_future(when: datetime, message: str = DEMO_IN_PAST) -> datetime:
+    """A demo date and time in server time, refused unless it is after now() (the one clock every check uses)."""
+    if when <= now():
+        raise HTTPException(status_code=400, detail=message)
+    return when
+
+
+def future_demo(value: datetime, message: str = DEMO_IN_PAST) -> datetime:
+    return require_future(demo_input(value), message)
+
+
+def demo_instant(stored: datetime | None) -> datetime | None:
+    """A stored demo date and time (server time, no zone) as an instant in UTC, so every viewer gets the same time."""
+    return stored.astimezone(timezone.utc) if stored else None
+
+
+def demo_text(stored: datetime, pattern: str = "%d %b %Y %I:%M %p") -> str:
+    """A stored demo date and time as people read it, in IST: "20 Nov 2026 09:00 PM IST"."""
+    return f"{stored.astimezone(BUSINESS_TIMEZONE):{pattern}} {BUSINESS_TZ_NAME}"
 
 
 def start_of_today() -> datetime:
@@ -80,13 +162,19 @@ def record_stage_change(
     )
 
 
+def system_task(*kinds: str):
+    """SQL condition: one of the system's own tasks (is_auto) of these kinds, e.g. the close-date reminder. The system
+    names each one "<kind> - <record name>" (constants.py); a task a person adds is never is_auto, so it never matches."""
+    return Task.is_auto.is_(True) & or_(*(Task.title.startswith(f"{kind} - ") for kind in kinds))
+
+
 def auto_close_open_tasks(db: Session, *, lead_id: int | None = None, opportunity_id: int | None = None,
                           keep: tuple[str, ...] = ()) -> int:
     """Closes every Open task of a lead or an opportunity as Auto-closed. Returns how many.
     keep: system task titles to leave open (e.g. the close-date reminder survives Opportunity <-> Proposal)."""
     query = update(Task).where(Task.status == "Open")
     if keep:
-        query = query.where(not_(Task.is_auto.is_(True) & or_(*(Task.title.startswith(f"{t} - ") for t in keep))))
+        query = query.where(not_(system_task(*keep)))
     if lead_id is not None:
         query = query.where(Task.lead_id == lead_id)
     elif opportunity_id is not None:
@@ -225,7 +313,7 @@ def schedule_demo_tasks(db: Session, lead) -> Task | None:
         prep_due = None
     return upsert_timeline_task(
         db, title=DEMO_PREP_TASK, record_name=lead.name, due=prep_due, owner_id=lead.owner_id, lead_id=lead.id,
-        description=f"Demo with {lead.name} ({lead.company}) on {demo:%d %b %Y at %I:%M %p}." if demo else "",
+        description=f"Demo with {lead.name} ({lead.company}) on {demo_text(demo, '%d %b %Y at %I:%M %p')}." if demo else "",
     )
 
 
@@ -276,6 +364,16 @@ def handover_lines(db: Session, *, stage: str, tasks: list[Task], lead_id: int |
             lines.append(f"- and {len(tasks) - 8} more")
     else:
         lines.append("No open tasks: add the next follow-up.")
+    return lines
+
+
+def lead_details(lead: Lead) -> list[str]:
+    """The lead's details for an email, one per line (shown as a table in the email)."""
+    lines = [f"Lead: {lead.name}", f"Company: {lead.company or 'No company'}"]
+    if lead.email:
+        lines.append(f"Email: {lead.email}")
+    if lead.phone:
+        lines.append(f"Phone: {lead.phone}")
     return lines
 
 
@@ -422,6 +520,47 @@ def confirm_skipped(db: Session, *, flow: list[str], current: str, target_index:
     return previous
 
 
+# ---------- an opportunity moves forward only when its current stage's tasks are done ----------
+# Ticking a task only marks it Done; moving the deal on is always its own step (Change Stage, Mark as Won, Kanban,
+# Assistant). Every open task on an open opportunity is the work of its current stage: each stage change closes the
+# previous stage's follow-ups (auto_close_open_tasks) and adds the next stage's task (add_stage_task), and tasks added
+# by hand meanwhile belong to that stage too. Only date reminders are not stage work: they follow a date and stay open
+# from stage to stage (the close-date reminder; the demo preparation task on leads).
+DATE_REMINDER_TASKS = (CLOSE_DATE_TASK, DEMO_PREP_TASK)
+MAX_LISTED_TASKS = 5
+
+
+def is_date_reminder(task: Task) -> bool:
+    """The same test as system_task(*DATE_REMINDER_TASKS), for a task already loaded."""
+    return bool(task.is_auto) and any(task.title.startswith(f"{kind} - ") for kind in DATE_REMINDER_TASKS)
+
+
+def unfinished_stage_tasks(db: Session, opportunity_id: int) -> list[Task]:
+    """The open tasks of an opportunity's current stage (every open task except date reminders), soonest first."""
+    return db.scalars(select(Task).where(Task.opportunity_id == opportunity_id, Task.status == "Open",
+                                         not_(system_task(*DATE_REMINDER_TASKS)))
+                      .order_by(Task.due_date, Task.id)).all()
+
+
+def require_stage_tasks_done(db: Session, opp, target: str, by: int) -> None:
+    """Refuses (409) moving the deal forward to `target` (a later stage, or Won) while its current stage has open tasks.
+    Checked before anything is changed, so a refusal leaves the stage, tasks, history, notifications and files as
+    they were. Going back and Mark as Lost are not limited. by: the user asking (named "you" in the list)."""
+    tasks = unfinished_stage_tasks(db, opp.id)
+    if not tasks:
+        return
+    listed = "; ".join(
+        f'"{t.title}" (due {t.due_date:%d %b %Y}, '
+        f'{"you" if t.owner_id == by else (t.owner.full_name if t.owner else "another user")})'
+        for t in tasks[:MAX_LISTED_TASKS])
+    more = f"; and {len(tasks) - MAX_LISTED_TASKS} more" if len(tasks) > MAX_LISTED_TASKS else ""
+    count = f"{len(tasks)} open task{'s' if len(tasks) != 1 else ''}"
+    raise HTTPException(status_code=409, detail=(
+        f"Finish the {opp.stage} stage first: this opportunity has {count}: {listed}{more}. "
+        f"Mark each one as done in the Activity tab (Upcoming & Overdue) when the work is finished, then move it to "
+        f"{target} again. A task assigned to someone else is completed by them or a Manager. Nothing was changed."))
+
+
 def record_link(*, lead_id: int | None = None, opportunity_id: int | None = None) -> str:
     """App page for a record, used by notifications."""
     if lead_id is not None:
@@ -436,25 +575,96 @@ EMAIL_SETTING = {"stage": "email_stage_updates", "assignment": "email_assignment
 
 
 def notify(db: Session, user_id: int, title: str, message: str, *, task_id: int | None = None,
-           link: str | None = None, bell: bool = True, kind: str = "update", category: str | None = None) -> None:
+           link: str | None = None, bell: bool = True, kind: str = "update", category: str | None = None,
+           why: str = "You get this email because you are the owner in SalesTrack CRM.", email: bool = True) -> None:
     """Puts a notification on the user's bell and, if their settings say so, emails it (after the save is committed).
 
     category: "stage" (lead/deal moved on), "assignment" (assigned to you) or "reminder";
               default: "reminder" for kind="reminder", otherwise "stage".
     bell=False: saved as already read (no badge), the email still follows the settings.
+    why: the email's last line, saying why this person gets it.
+    email=False: the bell only, whatever the settings (lead deletions: they are in the Activity Log and Deleted Leads).
     """
+    # stamped by the API's clock (TZ), the zone server_instant sends it with, whatever the database's own time zone
     db.add(Notification(user_id=user_id, task_id=task_id, title=title, message=message[:500], link=link,
-                        kind=kind, is_read=not bell))
+                        kind=kind, is_read=not bell, created_at=now()))
     user = db.get(User, user_id)
     category = category or ("reminder" if kind == "reminder" else "stage")
-    if user and user.email and getattr(user, EMAIL_SETTING[category], True):
+    if email and user and user.email and getattr(user, EMAIL_SETTING[category], True):
+        # standard capitals in the email (title-case subject, people's names); the bell keeps the text as it is
+        first = mailer.person_name(user.full_name.split()[0])
+        text = mailer.tidy_text(message)
         mailer.queue(
             db,
             user.email,
-            f"[SalesTrack] {title}",
-            f"Hi {user.full_name.split()[0]},\n\n{message}\n\nOpen in SalesTrack: {mailer.app_link(link)}\n\n"
-            "You get this email because you are the owner in SalesTrack CRM.",
+            mailer.title_case(f"[SalesTrack] {title}"),
+            f"Hi {first},\n\n{text}\n\n{mailer.LINK_LABEL}: {mailer.app_link(link)}\n\n{why}",
+            html=mailer.notification_html(first, text, mailer.app_link(link), why),
         )
+
+
+# ---------- a new lead: its owner, and the owner's Manager (Reports To) ----------
+# There is no approval step for new leads: these say a lead was created, never that it waits for approval.
+# (Requests to have someone else's lead transferred are approved separately, see routers/transfer_requests.py.)
+
+def reporting_manager(db: Session, user: User | None) -> User | None:
+    """The active Manager this user reports to (Manage Access > People > Reports To), or None. Never another
+    Manager, the Admin or anyone else as a stand-in."""
+    if user is None or not user.reports_to_id:
+        return None
+    manager = db.get(User, user.reports_to_id)
+    return manager if manager is not None and manager.is_active and manager.role == "Manager" else None
+
+
+def lead_source_text(lead: Lead) -> str:
+    return f"{lead.source} ({lead.source_detail})" if lead.source == "Other" and lead.source_detail else lead.source
+
+
+def lead_created_notices(db: Session, lead: Lead, *, actor_id: int | None, task: Task | None = None) -> None:
+    """A lead was created (New Lead form or the AI Assistant): one notification for its owner (the one it always
+    had, now saying so plainly) and one for the owner's active Manager, if they have one. Bell now; email only by
+    each person's own settings and only after the save is committed (mailer.queue), so a refused or rolled-back
+    request tells nobody. Owner: "Lead assigned to you" (Email me: assignments) when someone else created it,
+    otherwise "Lead created" (Email me: stage updates), as before. Manager: stage-updates setting. The Manager isn't
+    told about a lead they created themselves, and is never told twice (owner and Manager the same person)."""
+    owner = db.get(User, lead.owner_id)
+    actor = db.get(User, actor_id) if actor_id is not None else None
+    assigned = actor_id is not None and actor_id != lead.owner_id
+    owner_name = owner.full_name if owner else "another user"
+    details = [*lead_details(lead), f"Source: {lead_source_text(lead)}"]
+    created_by = f"Created by: {actor.full_name}" if actor else None
+    link = record_link(lead_id=lead.id)
+    notify(db, lead.owner_id, "Lead assigned to you" if assigned else "Lead created",
+           "\n".join(["A new lead has been created and assigned to you.", *details, f"Owner: {owner_name}",
+                      *([created_by] if created_by and assigned else []), *task_line("Next follow-up", task)]),
+           task_id=task.id if task is not None else None, link=link,
+           category="assignment" if assigned else "stage")
+    manager = reporting_manager(db, owner)
+    if manager is None or manager.id in (lead.owner_id, actor_id):
+        return
+    # the details and the link only for a Manager who may open the lead (Manage Access > Permissions)
+    can_open = "view_team_records" in user_permissions(db, manager)
+    lines = ["A new lead has been created for your team member.", f"Owner: {owner_name}"]
+    if can_open:
+        lines += details + ([created_by] if created_by else [])
+    notify(db, manager.id, "Lead created for your team", "\n".join(lines), link=link if can_open else None,
+           category="stage", why=f"You get this email because {owner_name} reports to you in SalesTrack CRM.")
+
+
+def uploaded_leads_team_notice(db: Session, *, owner_id: int, count: int, actor: User, file_name: str) -> None:
+    """Leads uploaded from a file for a team member: one summary for the owner's active Manager per upload (never one
+    per row), unless the Manager uploaded them or owns them. Bell, and email by their stage-updates setting."""
+    owner = db.get(User, owner_id)
+    manager = reporting_manager(db, owner)
+    if manager is None or manager.id in (owner_id, actor.id) or count <= 0:
+        return
+    can_open = "view_team_records" in user_permissions(db, manager)
+    plural = "s have" if count != 1 else " has"
+    notify(db, manager.id, "Leads created for your team",
+           f"{count:,} new lead{plural} been created for your team member.\nOwner: {owner.full_name}\n"
+           f"Uploaded by: {actor.full_name} ({file_name})",
+           link="/leads" if can_open else None, category="stage",
+           why=f"You get this email because {owner.full_name} reports to you in SalesTrack CRM.")
 
 
 def touch_lead(db: Session, lead_id: int | None) -> None:

@@ -3,6 +3,8 @@
 - After login the API returns a signed token. The app sends it on every request:
       Authorization: Bearer <token>
   (file downloads may pass it as ?token=... because a plain link can't send headers).
+- The token names a server-side session (app/sessions.py), checked on every request: Log Out, the automatic sign-out
+  after inactivity, a password change or reset, and deactivation end it, so the token stops working at once.
 - Permissions (see PERMISSIONS): each role has a set of permissions, which the Admin can change on the
   Roles & Permissions page (saved in the role_permissions table). The API checks permissions, not role names.
       Salesperson  sees and changes only their own records (unless given team access)
@@ -13,7 +15,8 @@
 
 Settings (environment variables):
   SECRET_KEY      signs the tokens. Set your own value in .env (anyone with it could make tokens).
-  TOKEN_HOURS     how long a login lasts, default 12
+  TOKEN_HOURS     how long a login lasts at most, default 12 (however active the person is)
+  SESSION_IDLE_MINUTES / SESSION_WARNING_SECONDS   automatic sign-out after inactivity (app/sessions.py)
   ADMIN_NAME / ADMIN_EMAIL / ADMIN_PASSWORD   the default Admin account
 """
 import base64
@@ -31,8 +34,9 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app import passwords, sessions
 from app.database import get_db
-from app.models import User
+from app.models import Lead, User
 
 log = logging.getLogger("crm.security")
 
@@ -46,11 +50,14 @@ PERMISSION_GROUPS = {
     "Email": ("send_emails", "send_campaigns"),
     "Data": ("import_leads", "export_data"),
     "Administration": ("manage_users", "manage_permissions"),
+    # Home's two tabs (the Admin always has both)
+    "Home": ("home_dashboard", "home_analytics"),
 }
+BOTH = ("Manager", "Salesperson")
 PERMISSIONS = {
     "view_team_records": ("View team records", "See leads, deals, accounts, contacts and tasks owned by others",
                           ("Manager",)),
-    "view_team_dashboard": ("View team dashboard", "Use the Whole team view on Home", ("Manager",)),
+    "view_team_dashboard": ("View team dashboard", "Use the Team view on Home", ("Manager",)),
     "edit_team_records": ("Edit team records", "Change stages and details of records owned by others", ("Manager",)),
     "reassign_owner": ("Reassign owner", "Give any record you can see to another user, including transferring leads",
                        ("Manager",)),
@@ -68,6 +75,9 @@ PERMISSIONS = {
                     ("Manager", "Salesperson")),
     "manage_users": ("Manage users", "Add users, reset passwords, deactivate, transfer leads", ()),
     "manage_permissions": ("Manage roles & permissions", "Change this permission matrix", ()),
+    # Home's tabs (frontend/src/SellerHome.jsx and Analytics.jsx; the analytics API checks home_analytics too)
+    "home_dashboard": ("Dashboard", "Home > Dashboard: tasks, demos, pipeline, scorecard and activity cards", BOTH),
+    "home_analytics": ("Analytics", "Home > Analytics: build charts, download them and send reports", BOTH),
 }
 LOCKED_FOR_ADMIN = True  # the Admin keeps every permission, so nobody can lock themselves out
 
@@ -113,24 +123,37 @@ def _unb64(text: str) -> bytes:
     return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
 
 
-def make_token(user_id: int) -> str:
+def make_token(user_id: int, session_id: str | None = None) -> str:
+    """A signed login token. Only a token with a session (app/sessions.py start, at login) is accepted by the API."""
     hours = float(os.getenv("TOKEN_HOURS", "12"))
-    payload = _b64(json.dumps({"uid": user_id, "exp": int(time.time() + hours * 3600)}).encode())
+    claims = {"uid": user_id, "exp": int(time.time() + hours * 3600)}
+    if session_id:
+        claims["sid"] = session_id
+    payload = _b64(json.dumps(claims).encode())
     signature = _b64(hmac.new(_secret(), payload.encode(), hashlib.sha256).digest())
     return f"{payload}.{signature}"
 
 
-def read_token(token: str) -> int | None:
-    """The user id in a valid, unexpired token; otherwise None."""
+def read_claims(token: str) -> tuple[int, str | None] | None:
+    """(user id, session id or None) from a valid, unexpired token; otherwise None."""
     try:
         payload, signature = token.split(".")
         expected = _b64(hmac.new(_secret(), payload.encode(), hashlib.sha256).digest())
         if not hmac.compare_digest(signature, expected):
             return None
         data = json.loads(_unb64(payload))
-        return int(data["uid"]) if data["exp"] > time.time() else None
-    except (ValueError, KeyError, TypeError):
+        if data["exp"] <= time.time():
+            return None
+        session_id = data.get("sid")
+        return int(data["uid"]), (session_id if isinstance(session_id, str) and session_id else None)
+    except (ValueError, KeyError, TypeError, AttributeError):
         return None
+
+
+def read_token(token: str) -> int | None:
+    """The user id in a valid, unexpired token; otherwise None."""
+    claims = read_claims(token)
+    return claims[0] if claims else None
 
 
 @dataclass(frozen=True)
@@ -141,6 +164,7 @@ class Acting:
     full_name: str
     email: str
     permissions: frozenset = frozenset()
+    session_id: int | None = None  # this login's row in user_sessions
 
     def can(self, permission: str) -> bool:
         return permission in self.permissions
@@ -161,15 +185,20 @@ bearer = HTTPBearer(auto_error=False, description="The token from POST /api/auth
 
 async def authenticate(request: Request, credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
                        db: Session = Depends(get_db)) -> Acting:
-    """Dependency on every protected API: checks the token and remembers the user for this request.
+    """Dependency on every protected API: checks the token and its session, and remembers the user for this request.
     (async on purpose: the user is then visible to the sync endpoint that runs after it.)"""
     token = credentials.credentials if credentials else request.query_params.get("token", "")
-    user_id = read_token(token) if token else None
-    user = db.get(User, user_id) if user_id is not None else None
-    if user is None or not user.is_active:
-        raise HTTPException(status_code=401, detail="Please log in again", headers={"WWW-Authenticate": "Bearer"})
+    claims = read_claims(token) if token else None
+    user = db.get(User, claims[0]) if claims else None
+    session = sessions.find(db, user.id, claims[1]) if user is not None and claims[1] else None
+    reason = sessions.ended_reason(session) if user is not None and user.is_active else "unknown"
+    if reason:
+        if session is not None and session.ended_at is None:  # idle or expired: ended now, for good
+            sessions.end(session, reason)
+            db.commit()
+        raise HTTPException(status_code=401, detail=sessions.message(reason), headers={"WWW-Authenticate": "Bearer"})
     acting = Acting(id=user.id, role=user.role, full_name=user.full_name, email=user.email,
-                    permissions=frozenset(user_permissions(db, user)))
+                    permissions=frozenset(user_permissions(db, user)), session_id=session.id)
     _acting.set(acting)
     return acting
 
@@ -192,15 +221,6 @@ def require(permission: str) -> Acting:
     if not me.can(permission):
         label = PERMISSIONS[permission][0]
         raise HTTPException(status_code=403, detail=f"You don't have the \"{label}\" permission. Contact your Admin.")
-    return me
-
-
-def forbid_admin_create(what: str) -> Acting:
-    """Lead-conversion role restriction; direct opportunity creation does not use this check."""
-    me = acting_user()
-    if me.role == "Admin":
-        raise HTTPException(status_code=403, detail=f"Admins can't create {what} by converting a lead. "
-                            "Use New Opportunity instead. Lead conversion is available to Managers and Salespeople.")
     return me
 
 
@@ -249,6 +269,47 @@ def require_edit(owner_id: int | None, label: str = "record") -> Acting:
     return me
 
 
+# ---------- the Unassigned Pool: leads with no owner (bulk uploads start there) ----------
+# Everyone can list the pool and ask for one of its leads; only the Admin and Managers with "Reassign owner" give
+# them out, one lead at a time (a Manager: to the Salespeople who report to them). See routers/leads.py assign.
+
+def manages_pool(me: Acting | None = None) -> bool:
+    """Who assigns pooled leads (and approves requests for them): the Admin, and Managers with Reassign owner."""
+    me = me or acting_user()
+    return me.is_admin or (me.role == "Manager" and me.can("reassign_owner"))
+
+
+def sees_pool_contacts(me: Acting | None = None) -> bool:
+    """Who sees a pooled lead's contact details (email, phone, LinkedIn profile): the Admin, pool managers, and users
+    who already see everyone's records. Others (Salespeople) see the rest and can ask for the lead."""
+    me = me or acting_user()
+    return me.is_admin or me.sees_team or manages_pool(me)
+
+
+def campaign_leads(user_id: int, role: str, permissions) -> list:
+    """The leads a user's campaign may reach, as SQL conditions (any one is enough; the Admin: all of them).
+    Assigned leads: the owner, and Managers who see the team's records. Pooled leads: Managers with Reassign owner.
+    Other Salespeople's leads are never included, even with team access. The Send email campaigns permission is
+    checked separately. A plain function of the user, so the sender can check it again when each email goes."""
+    if role == "Admin":
+        return [Lead.id.is_not(None)]
+    allowed = [Lead.owner_id == user_id]
+    if role == "Manager" and "view_team_records" in permissions:
+        allowed.append(Lead.owner_id.is_not(None))
+    if role == "Manager" and "reassign_owner" in permissions:
+        allowed.append(Lead.owner_id.is_(None))
+    return allowed
+
+
+def may_campaign_to(lead, user_id: int, role: str, permissions) -> bool:
+    """The same rule as campaign_leads, for one lead already loaded."""
+    if role == "Admin" or lead.owner_id == user_id:
+        return True
+    if lead.owner_id is None:
+        return role == "Manager" and "reassign_owner" in permissions
+    return role == "Manager" and "view_team_records" in permissions
+
+
 def owner_for_new(owner_id: int | None) -> int:
     """Owner of a new record: the logged-in user by default. Giving it to someone else needs Reassign owner."""
     me = acting_user()
@@ -293,6 +354,10 @@ def ensure_default_admin(db: Session) -> User | None:
     password = os.getenv("ADMIN_PASSWORD", DEFAULT_ADMIN_PASSWORD)
     user = db.scalar(select(User).where(User.email == email))
     if user is None:
+        if passwords.problem(password):  # the same password rule as everywhere else (the password is never logged)
+            log.error("Default Admin not created: ADMIN_PASSWORD doesn't meet the password rule (%s) Set a stronger "
+                      "ADMIN_PASSWORD and restart.", passwords.RULE)
+            return None
         user = User(full_name=os.getenv("ADMIN_NAME", "Administrator"), email=email, password_hash=hash_password(password))
         db.add(user)
     user.role, user.is_active = "Admin", True

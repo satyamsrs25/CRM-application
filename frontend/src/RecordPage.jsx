@@ -1,11 +1,18 @@
-import React, { useState } from "react";
-import OpportunityAttachments from "./Attachments";
+import React, { useEffect, useState } from "react";
+import { AddToCalendar } from "./calendar";
+import { demoEvent } from "./calendarLinks";
+import { formatBusiness } from "./businessTime";
+import OpportunityAttachments, { PICK_ATTACHMENTS } from "./Attachments";
 import { EmailList, useEmails } from "./Email";
-import { can, canCreateSales, canTransferLead } from "./permissions";
+import { canAssignPool, canCreateSales, canEditRecord, canRequestPool, canTransferLead } from "./permissions";
 import { amount, dateTime, shortDate } from "./format";
+import { regionName } from "./phone";
 import { ActionMenu, Card, Icon, ObjectIcon, PathBar, PhoneReveal, StageBadge } from "./ui";
+import { AssignLeadDialog, RequestTransferDialog, TransferRequestList } from "./TransferRequests";
+import { api } from "./api";
+import { opportunityClockSummary, stageClockSummary } from "./listHelpers";
 
-import { LEAD_FLOW, LEAD_OPTIONAL_STAGES, OPPORTUNITY_FLOW } from "./domain";
+import { ATTACHMENT_UPLOAD_STAGES, isPooledLead, LEAD_FLOW, LEAD_OPTIONAL_STAGES, OPPORTUNITY_FLOW } from "./domain";
 
 // Unqualified comes first, as in the requirement: new leads start at New, and Unqualified is chosen (with a reason)
 // for a lead that isn't eligible
@@ -25,6 +32,56 @@ export function ExternalLink({ href, children }) {
 }
 
 const headcount = (n) => (n == null ? "" : Number(n).toLocaleString());
+
+// A lead or opportunity opened from a link (an assignment email's "Open in SalesTrack", a bookmark) that the server
+// answered but didn't return. "denied": this account can't open it. The server answers the same whether the record
+// doesn't exist or belongs to someone else (now: it may have been reassigned after the email was sent), so the page
+// doesn't tell those apart. It names the signed-in account and offers to sign in with another one: after signing in,
+// SalesTrack comes back to this same link (nothing in the link signs anyone in). Any other error says what the server
+// said, with Try again. A server that didn't answer is not this page: that is "Can't reach the server" (App.jsx).
+export function RecordUnavailable({ collection, problem, user, onSwitchAccount, onRetry }) {
+  const noun = collection === "opportunities" ? "opportunity" : "lead";
+  const list = collection === "opportunities" ? "Opportunities" : "Leads";
+  const denied = problem.kind === "denied";
+  return (
+    <div className="page">
+      <Card title={denied ? `You can't open this ${noun} with this account` : `This ${noun} couldn't be loaded`}>
+        <div className="pad record-unavailable" role="alert">
+          {denied ? (
+            <>
+              <p>
+                You&apos;re signed in as <b>{user.full_name}</b> ({user.email}). This {noun} doesn&apos;t exist, or this
+                account doesn&apos;t have access to it.
+              </p>
+              <p className="muted">
+                If the link was sent to a different account, sign in with that account. If the {noun} was reassigned
+                after the email was sent, ask its new owner or your Manager.
+              </p>
+            </>
+          ) : (
+            <p>
+              The server answered: {problem.message} {problem.status ? `(${problem.status})` : ""}
+            </p>
+          )}
+          <div className="record-unavailable-actions">
+            {denied ? (
+              <button type="button" className="sf-button brand" onClick={onSwitchAccount}>
+                Sign in with a different account
+              </button>
+            ) : (
+              <button type="button" className="sf-button brand" onClick={onRetry}>
+                Try again
+              </button>
+            )}
+            <a className="sf-button" href={`#/${collection}`}>
+              Go to {list}
+            </a>
+          </div>
+        </div>
+      </Card>
+    </div>
+  );
+}
 
 function Field({ label, children, onEdit }) {
   return (
@@ -86,7 +143,7 @@ export function TaskLine({ task, toggleTask, setModal }) {
   );
 }
 
-function ActivityTab({ item, tasks, toggleTask, setModal, openTask, collection, emails, sendEmail }) {
+function ActivityTab({ item, tasks, toggleTask, setModal, openTask, collection, emails, sendEmail, addFiles, canAddTask = true, canEmail = true }) {
   const open = tasks.filter((t) => !t.completed).sort((a, b) => a.due_date.localeCompare(b.due_date));
   const done = tasks.filter((t) => t.completed);
   const past = [
@@ -96,15 +153,28 @@ function ActivityTab({ item, tasks, toggleTask, setModal, openTask, collection, 
   return (
     <div className="activity-tab">
       <div className="activity-actions">
-        <button className="sf-button" onClick={() => openTask(item.id, collection)}>
-          <ObjectIcon type="task" size={18} /> New Task
-        </button>
-        <button className="sf-button" onClick={sendEmail}>
-          <ObjectIcon type="event" size={18} /> Email
-        </button>
-        <button className="sf-button" onClick={() => setModal({ type: "note", collection, record: item })}>
-          <ObjectIcon type="note" size={18} /> New Note
-        </button>
+        {/* a lead in the Unassigned Pool gets its follow-ups once it is assigned (there is nobody to do them yet) */}
+        {canAddTask && (
+          <button className="sf-button" onClick={() => openTask(item.id, collection)}>
+            <ObjectIcon type="task" size={18} /> New Task
+          </button>
+        )}
+        {canEmail && (
+          <button className="sf-button" onClick={sendEmail}>
+            <ObjectIcon type="event" size={18} /> Email
+          </button>
+        )}
+        {canEmail && (
+          <button className="sf-button" onClick={() => setModal({ type: "note", collection, record: item })}>
+            <ObjectIcon type="note" size={18} /> New Note
+          </button>
+        )}
+        {/* opportunities: the proposal, pricing or signed order go to the Attachments card (open or Won deals) */}
+        {addFiles && (
+          <button className="sf-button" onClick={addFiles} title="Add files to this opportunity's Attachments">
+            <ObjectIcon type="note" size={18} /> Add Files
+          </button>
+        )}
       </div>
       <h3 className="activity-heading">Upcoming &amp; Overdue</h3>
       {open.length ? (
@@ -143,10 +213,32 @@ function ActivityTab({ item, tasks, toggleTask, setModal, openTask, collection, 
   );
 }
 
-export default function RecordPage({ collection, item, data, user, openLead, openTask, toggleTask, convert, setModal, openEmail, emailVersion }) {
+// In stage under the status path: "In New for 13 days" with its rating, or a plain badge and a line saying why a
+// lead isn't timed (Not started, Not recorded) or that closed leads aren't
+function StageClockLine({ clock, since }) {
+  if (clock.state === "closed") return <p className="stage-clock muted">{clock.text}</p>;
+  return (
+    <p className="stage-clock" title={since ? `Since ${dateTime(since)}` : undefined}>
+      {clock.state === "timed" && <span className="stage-clock-text">{clock.text}</span>}
+      {clock.badge && <span className={`stage-badge in-stage ${clock.tone}`}>{clock.badge}</span>}
+      {clock.state !== "timed" && <span className="stage-clock-text muted">{clock.text}</span>}
+    </p>
+  );
+}
+
+export default function RecordPage({ collection, item, data, user, openLead, openTask, toggleTask, convert, setModal, openEmail, emailVersion, reload }) {
   const lead = collection === "leads";
   const [tab, setTab] = useState("activity");
-  const { emails } = useEmails(lead ? "lead_id" : "opportunity_id", item?.id, emailVersion);
+  // (a pooled lead shown without its contact details has no emails to show this user: none are asked for)
+  const { emails } = useEmails(lead ? "lead_id" : "opportunity_id", lead && item?.contact_hidden ? null : item?.id, emailVersion);
+  // lead transfer requests: asking for someone else's lead, and approving requests for this one
+  const [requests, setRequests] = useState([]);
+  const [asking, setAsking] = useState(false);
+  const [assigning, setAssigning] = useState(false); // the Unassigned Pool: Assign (Admin / authorised Manager)
+  const loadRequests = () => {
+    if (lead && item?.id) api.leadTransferRequests(item.id).then(setRequests).catch(() => setRequests([]));
+  };
+  useEffect(loadRequests, [lead, item?.id, item?.owner_id]); // eslint-disable-line react-hooks/exhaustive-deps
   if (!item)
     return (
       <div className="page">
@@ -159,21 +251,49 @@ export default function RecordPage({ collection, item, data, user, openLead, ope
     );
 
   const closed = ["Won", "Lost", "Converted", "Unqualified"].includes(item.stage);
+  // the Unassigned Pool: no owner yet. It keeps its stage until it is assigned (no stage change, conversion, closing,
+  // follow-ups or transfer); a user who can only request it sees it without the person's contact details
+  const pooled = lead && isPooledLead(item);
+  const summaryOnly = pooled && !!item.contact_hidden;
   // Salespeople change only their own records; Managers and Admins can change any (the backend checks it too)
-  const canEdit = item.owner_id === user?.id || can(user, "edit_team_records");
-  const canConvert = canEdit && canCreateSales(user); // Lead conversion is reserved for Managers and Salespeople
+  const canEdit = canEditRecord(user, item);
+  const canWork = canEdit && !pooled; // stage, conversion, closing, demo: only once the lead has an owner
+  const canConvert = canEdit && canCreateSales(user) && !pooled; // the Admin, Managers and Salespeople convert leads they may edit
   const canTransfer = lead && canTransferLead(user, item); // Admin: any lead; owner with "Transfer leads": their own
   const transfers = (lead && item.transfers) || [];
+  const askedAlready = requests.some((r) => r.status === "Pending" && r.requested_by_id === user.id);
+  // anyone but the Admin (who transfers directly) can ask for an open lead they don't own; approval is required
+  const canRequest =
+    lead && !pooled && !closed && user.role !== "Admin" && item.owner_id !== user.id &&
+    !askedAlready;
+  // a pooled lead: the Admin or a Manager with "Reassign owner" assigns it; a Salesperson requests it (approval needed)
+  const canAssign = pooled && !closed && canAssignPool(user);
+  const canAskForPool = pooled && !closed && canRequestPool(user) && !askedAlready;
   const tasks = data.tasks.filter((t) => t.relatedId === item.id && t.relatedType === collection);
+  // New Task: anyone who can open the record, except on a pooled lead (nobody to do it yet; the backend says the same)
+  const canAddTask = !pooled;
+  // In stage: the list's clock from the server (item.in_stage), the same start and time; leads also get the rating
+  // (and the notice), opportunities stay neutral (no limits agreed for them)
+  const stageClock = lead ? stageClockSummary(item.in_stage, item.stage, pooled) : opportunityClockSummary(item.in_stage, item.stage);
   const edit = () => (lead ? openLead(item) : setModal({ type: "opportunity", record: item }));
+  // the pencils on the Details tab follow the same rule as Actions > Edit (none for a view-only user)
+  const editField = canEdit ? edit : undefined;
   const convertedTo = lead && data.opportunities.find((o) => o.leadId === item.id);
   const sourceLead = !lead && item.leadId && data.leads.find((l) => l.id === item.leadId);
   const contact = !lead && data.contacts.find((c) => c.id === item.primary_contact_id);
+  // Any stage, Lost included: the composer only drafts and opens Outlook (no stage, owner or task changes). To is the
+  // lead's email or the opportunity's primary contact's; noEmail says why it is empty.
   const sendEmail = () =>
     openEmail(
       lead
-        ? { type: "lead", field: "lead_id", id: item.id, name: item.name, email: item.email, firstName: item.first_name, stage: item.stage }
-        : { type: "opportunity", field: "opportunity_id", id: item.id, name: item.name, email: contact?.email, firstName: contact?.first_name, stage: item.stage },
+        ? { type: "lead", field: "lead_id", id: item.id, name: item.name, email: item.email, firstName: item.first_name, stage: item.stage,
+            noEmail: "This lead has no email address." }
+        : { type: "opportunity", field: "opportunity_id", id: item.id, name: item.name, email: contact?.email, firstName: contact?.first_name, stage: item.stage,
+            noEmail: contact
+              ? `The primary contact, ${contact.full_name || contact.last_name}, has no email address.`
+              : item.primary_contact_id
+                ? "The primary contact's email isn't available to you."
+                : "This opportunity has no primary contact." },
     );
 
   const path = lead ? LEAD_PATH : OPP_PATH;
@@ -239,7 +359,7 @@ export default function RecordPage({ collection, item, data, user, openLead, ope
     : [
         ["Account Name", item.account_id && <a href={`#/accounts/${item.account_id}`}>{item.account_name}</a>],
         ["Close Date", shortDate(item.expected_close_date)],
-        ["Amount", amount(item.value)],
+        ["Amount", amount(item.value, item.currency)],
         ["Opportunity Owner", item.owner],
       ];
 
@@ -256,18 +376,28 @@ export default function RecordPage({ collection, item, data, user, openLead, ope
             </h1>
           </div>
           <div className="button-group">
-            <button className="sf-button" onClick={sendEmail}>
-              Send Email
-            </button>
-            <button className="sf-button" onClick={() => openTask(item.id, collection)}>
-              New Task
-            </button>
+            {canAssign && (
+              <button className="sf-button brand" onClick={() => setAssigning(true)}>
+                Assign
+              </button>
+            )}
+            {canAskForPool && (
+              <button className="sf-button brand" onClick={() => setAsking(true)}>
+                Request Assignment
+              </button>
+            )}
+            {!summaryOnly && (
+              <button className="sf-button" onClick={sendEmail}>
+                Send Email
+              </button>
+            )}
+            {/* New Task is in the Activity tab (the same form, already linked to this record) */}
             {canConvert && lead && !closed && (
               <button className="sf-button" onClick={() => convert(item.id)}>
                 Convert
               </button>
             )}
-            {canEdit && !closed && (
+            {canWork && !closed && (
               <button className="sf-button" onClick={() => setModal({ type: "lost", collection, record: item })}>
                 Mark as Lost
               </button>
@@ -280,12 +410,13 @@ export default function RecordPage({ collection, item, data, user, openLead, ope
                   label: "Transfer",
                   onClick: () => setModal({ type: "transfer", record: item }),
                 },
-                canEdit && lead && item.stage === "Demo" && {
+                canRequest && { label: "Request Transfer", onClick: () => setAsking(true) },
+                canWork && lead && item.stage === "Demo" && {
                   label: "Reschedule / Cancel Demo",
                   onClick: () => setModal({ type: "cancelDemo", record: item }),
                 },
                 // not eligible: closes the lead with a reason (it can be reopened later)
-                canEdit && lead && !closed && {
+                canWork && lead && !closed && {
                   label: "Mark as Unqualified",
                   onClick: () => setModal({ type: "unqualified", record: item }),
                 },
@@ -328,22 +459,51 @@ export default function RecordPage({ collection, item, data, user, openLead, ope
       </section>
 
       <section className="card path-card">
-        <PathBar
-          stages={pathStages}
-          skipped={skippedStages}
-          notReached={notReached}
-          stepState={stepState}
-          current={item.stage}
-          closed={closed}
-          onSelect={canEdit ? selectStage : () => {}}
-          lostLabel={item.stage === "Lost" ? (lead ? "Lost" : "Closed Lost") : null}
-        />
-        {!canEdit && !closed && (
+        <div className="path-main">
+          <PathBar
+            stages={pathStages}
+            skipped={skippedStages}
+            notReached={notReached}
+            stepState={stepState}
+            current={item.stage}
+            closed={closed}
+            onSelect={canWork ? selectStage : () => {}}
+            lostLabel={item.stage === "Lost" ? (lead ? "Lost" : "Closed Lost") : null}
+            currentNote={stageClock?.duration}
+          />
+          {stageClock && <StageClockLine clock={stageClock} since={item.in_stage?.since} />}
+          {stageClock?.notice && (
+            <div className={`stage-clock-notice ${stageClock.tone}`}>
+              <Icon name="warn" size={16} />
+              <span>
+                <b>{stageClock.badge}.</b> {stageClock.notice}
+              </span>
+              {canAddTask && (
+                <button type="button" className="sf-button small" onClick={() => openTask(item.id, collection)}>
+                  <ObjectIcon type="task" size={16} /> New Task
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+        {pooled && !closed && (
+          <span className="read-only-note pool-note">
+            <Icon name="lock" size={14} /> In the Unassigned Pool: no owner yet.{" "}
+            {canAssign
+              ? "Assign it to a Salesperson before its status can change."
+              : canRequestPool(user)
+                ? askedAlready
+                  ? "You have asked for it: your Manager or the Admin decides."
+                  : "Request it if you should work on it: your Manager or the Admin decides."
+                : "The Admin or a Manager assigns it."}
+          </span>
+        )}
+        {!canEdit && !pooled && !closed && (
           <span className="read-only-note">
             <Icon name="lock" size={14} /> Owned by {item.owner}. Only the owner or a Manager can change it.
           </span>
         )}
-        {canEdit && !closed && nextStage && (nextStage !== "Converted" || canConvert) && (
+        {canWork && !closed && nextStage && (nextStage !== "Converted" || canConvert) && (
           <button className="sf-button brand" onClick={() => selectStage(nextStage)}>
             <Icon name="check" size={14} />
             {nextStage === "Converted" ? "Convert" : nextStage === "Won" ? "Mark as Won" : `Mark ${lead ? "Status" : "Stage"} as Complete`}
@@ -356,7 +516,7 @@ export default function RecordPage({ collection, item, data, user, openLead, ope
               : item.stage === "Unqualified"
                 ? `Unqualified: ${item.unqualified_reason || ""}`
               : item.stage === "Won"
-                ? `Closed Won • ${amount(item.final_value)}`
+                ? `Closed Won • ${amount(item.final_value, item.currency)}`
                 : "Converted"}
           </span>
         )}
@@ -381,30 +541,53 @@ export default function RecordPage({ collection, item, data, user, openLead, ope
               collection={collection}
               emails={emails}
               sendEmail={sendEmail}
+              canAddTask={canAddTask}
+              canEmail={!summaryOnly}
+              addFiles={
+                !lead && canEdit && ATTACHMENT_UPLOAD_STAGES.includes(item.stage)
+                  ? () => window.dispatchEvent(new Event(PICK_ATTACHMENTS))
+                  : undefined
+              }
             />
           ) : lead ? (
             <>
               <Section title="Lead Information">
                 <Field label="Lead Owner">{item.owner}</Field>
+                {summaryOnly && (
+                  <Field label="Contact Details">
+                    <span className="muted">Shown to the lead&apos;s owner once it is assigned</span>
+                  </Field>
+                )}
                 <Field label="Lead Status"><StageBadge stage={item.stage} /></Field>
-                <Field label="Name" onEdit={edit}>
+                <Field label="Name" onEdit={editField}>
                   {[item.salutation, item.first_name, item.last_name].filter(Boolean).join(" ")}
                 </Field>
-                <Field label="Company" onEdit={edit}>{item.company}</Field>
-                <Field label="Title" onEdit={edit}>{item.title}</Field>
-                <Field label="Industry" onEdit={edit}>{item.industry}</Field>
-                <Field label="Email" onEdit={edit}>{item.email && <a href={`mailto:${item.email}`}>{item.email}</a>}</Field>
-                <Field label="Phone" onEdit={edit}><PhoneReveal value={item.phone} /></Field>
-                <Field label="Lead LinkedIn URL" onEdit={edit}><ExternalLink href={item.linkedin_url} /></Field>
-                <Field label="Location" onEdit={edit}>{item.location}</Field>
-                <Field label="Lead Source" onEdit={edit}>{item.source}</Field>
-                <Field label="Demo Date">{dateTime(item.demo_date)}</Field>
+                <Field label="Company" onEdit={editField}>{item.company}</Field>
+                <Field label="Title" onEdit={editField}>{item.title}</Field>
+                <Field label="Industry" onEdit={editField}>{item.industry}</Field>
+                <Field label="Email" onEdit={editField}>{item.email && <a href={`mailto:${item.email}`}>{item.email}</a>}</Field>
+                <Field label="Phone" onEdit={editField}><PhoneReveal value={item.phone} /></Field>
+                {/* the country chosen beside the phone, named as in the Leads Region filter (empty when none was chosen) */}
+                <Field label="Region" onEdit={editField}>{regionName(item.phone_country) || item.region}</Field>
+                <Field label="Lead LinkedIn URL" onEdit={editField}><ExternalLink href={item.linkedin_url} /></Field>
+                <Field label="Location" onEdit={editField}>{item.location}</Field>
+                <Field label="Lead Source" onEdit={editField}>
+                  {item.source}
+                  {item.source === "Other" && item.source_detail ? ` (${item.source_detail})` : ""}
+                </Field>
+                <Field label="Demo Date">
+                  <span className="demo-date-value">
+                    <span>{formatBusiness(item.demo_at)}</span>
+                    {/* only for a demo that is booked now: a lead at Demo with a date (not Converted, Lost or cancelled) */}
+                    <AddToCalendar event={demoEvent(item)} />
+                  </span>
+                </Field>
               </Section>
               <Section title="Company Details">
-                <Field label="Company Website" onEdit={edit}><ExternalLink href={item.company_website} /></Field>
-                <Field label="Company LinkedIn URL" onEdit={edit}><ExternalLink href={item.company_linkedin_url} /></Field>
-                <Field label="Turnover" onEdit={edit}>{item.annual_revenue != null ? `$${amount(item.annual_revenue)}` : ""}</Field>
-                <Field label="Headcount" onEdit={edit}>{headcount(item.employees)}</Field>
+                <Field label="Company Website" onEdit={editField}><ExternalLink href={item.company_website} /></Field>
+                <Field label="Company LinkedIn URL" onEdit={editField}><ExternalLink href={item.company_linkedin_url} /></Field>
+                <Field label="Turnover" onEdit={editField}>{amount(item.annual_revenue, item.currency)}</Field>
+                <Field label="Headcount" onEdit={editField}>{headcount(item.employees)}</Field>
               </Section>
               {item.stage === "Lost" && (
                 <Section title="Lost Details">
@@ -425,7 +608,12 @@ export default function RecordPage({ collection, item, data, user, openLead, ope
                 </Section>
               )}
               <Section title="System Information">
+                <Field label="Created By">{item.created_by_name}</Field>
                 <Field label="Created">{dateTime(item.created_at)}</Field>
+                {/* when the current owner got the lead (an older lead's assignment date wasn't recorded) */}
+                <Field label="Assigned Date">
+                  {pooled ? "Not assigned yet" : item.owner_since ? dateTime(item.owner_since) : <span className="muted">Not recorded</span>}
+                </Field>
                 <Field label="Last Modified">{dateTime(item.updated_at)}</Field>
                 <Field label="Last Transferred">
                   {transfers[0] && `${dateTime(transfers[0].transferred_at)} (to ${transfers[0].to_user_name})`}
@@ -437,27 +625,27 @@ export default function RecordPage({ collection, item, data, user, openLead, ope
           ) : (
             <>
               <Section title="Opportunity Information">
-                <Field label="Opportunity Owner" onEdit={edit}>{item.owner}</Field>
-                <Field label="Opportunity Name" onEdit={edit}>{item.name}</Field>
+                <Field label="Opportunity Owner" onEdit={editField}>{item.owner}</Field>
+                <Field label="Opportunity Name" onEdit={editField}>{item.name}</Field>
                 <Field label="Account Name">
                   {item.account_id && <a href={`#/accounts/${item.account_id}`}>{item.account_name}</a>}
                 </Field>
-                <Field label="Primary Contact" onEdit={edit}>
+                <Field label="Primary Contact" onEdit={editField}>
                   {contact && <a href={`#/contacts/${contact.id}`}>{contact.full_name}</a>}
                 </Field>
-                <Field label="Close Date" onEdit={edit}>{shortDate(item.expected_close_date)}</Field>
-                <Field label="Amount" onEdit={edit}>{amount(item.expected_value)}</Field>
+                <Field label="Close Date" onEdit={editField}>{shortDate(item.expected_close_date)}</Field>
+                <Field label="Amount" onEdit={editField}>{amount(item.expected_value, item.currency)}</Field>
                 <Field label="Stage"><StageBadge stage={item.stage} /></Field>
-                {item.stage === "Won" && <Field label="Final Amount">{amount(item.final_value)}</Field>}
+                {item.stage === "Won" && <Field label="Final Amount">{amount(item.final_value, item.currency)}</Field>}
                 <Field label="Converted From">
                   {sourceLead && <a href={`#/leads/${sourceLead.id}`}>{sourceLead.name}</a>}
                 </Field>
               </Section>
               <Section title="Discovery">
-                <Field label="Needs / Pain Points" onEdit={edit}>{item.discovery_needs}</Field>
-                <Field label="Budget" onEdit={edit}>{item.discovery_budget}</Field>
-                <Field label="Decision Maker" onEdit={edit}>{item.discovery_decision_maker}</Field>
-                <Field label="Timeline" onEdit={edit}>{item.discovery_timeline}</Field>
+                <Field label="Needs / Pain Points" onEdit={editField}>{item.discovery_needs}</Field>
+                <Field label="Budget" onEdit={editField}>{item.discovery_budget}</Field>
+                <Field label="Decision Maker" onEdit={editField}>{item.discovery_decision_maker}</Field>
+                <Field label="Timeline" onEdit={editField}>{item.discovery_timeline}</Field>
               </Section>
               {item.stage === "Lost" && (
                 <Section title="Lost Details">
@@ -497,9 +685,11 @@ export default function RecordPage({ collection, item, data, user, openLead, ope
             title={`Notes (${item.notes.length})`}
             icon="note"
             actions={
-              <button className="sf-button small" onClick={() => setModal({ type: "note", collection, record: item })}>
-                New
-              </button>
+              !summaryOnly && (
+                <button className="sf-button small" onClick={() => setModal({ type: "note", collection, record: item })}>
+                  New
+                </button>
+              )
             }
           >
             {item.notes.length ? (
@@ -517,6 +707,18 @@ export default function RecordPage({ collection, item, data, user, openLead, ope
               <p className="muted pad">No notes yet.</p>
             )}
           </Card>
+          {lead && requests.length > 0 && (
+            <Card title={`${pooled || requests.some((r) => r.pool) ? "Requests" : "Transfer Requests"} (${requests.length})`} icon="contact">
+              <TransferRequestList
+                rows={requests}
+                onChange={(saved) => {
+                  loadRequests();
+                  // the lead has a new owner (or someone else decided first: the page is loaded again)
+                  if (!saved || saved.status === "Approved") reload?.();
+                }}
+              />
+            </Card>
+          )}
           {lead && (
             <Card title={`Transfer History (${transfers.length})`} icon="contact">
               {transfers.length ? (
@@ -524,17 +726,23 @@ export default function RecordPage({ collection, item, data, user, openLead, ope
                   {transfers.map((t) => (
                     <li key={t.id}>
                       <b>
-                        {t.from_user_name || "Unassigned"} → {t.to_user_name}
+                        {t.from_user_name || (t.from_user_id == null ? "Unassigned Pool" : "Unassigned")} → {t.to_user_name}
                       </b>
                       {t.note && <p className="history-note">{t.note}</p>}
                       <small>
+                        {t.from_user_id == null ? "Assigned by " : ""}
                         {t.transferred_by_name} • {dateTime(t.transferred_at)}
+                        {t.request_id ? ` • Request #${t.request_id}` : ""}
                       </small>
                     </li>
                   ))}
                 </ul>
               ) : (
-                <p className="muted pad">Not transferred yet. Owned by {item.owner} since {dateTime(item.created_at)}.</p>
+                <p className="muted pad">
+                  {pooled
+                    ? `In the Unassigned Pool since ${dateTime(item.created_at)}: not assigned yet.`
+                    : `Not transferred yet. Owned by ${item.owner} since ${dateTime(item.created_at)}.`}
+                </p>
               )}
             </Card>
           )}
@@ -553,6 +761,29 @@ export default function RecordPage({ collection, item, data, user, openLead, ope
           {!lead && <OpportunityAttachments key={item.id} opportunity={item} user={user} canEdit={canEdit} />}
         </aside>
       </div>
+      {asking && (
+        <RequestTransferDialog
+          lead={{ id: item.id, name: item.name, owner_name: pooled ? null : item.owner, pool: pooled }}
+          onClose={() => setAsking(false)}
+          onDone={() => {
+            setAsking(false);
+            loadRequests();
+          }}
+        />
+      )}
+      {assigning && (
+        <AssignLeadDialog
+          lead={{ id: item.id, name: item.name }}
+          user={user}
+          users={data.users || []}
+          onClose={() => setAssigning(false)}
+          onDone={() => {
+            setAssigning(false);
+            loadRequests();
+            reload?.(); // the lead has an owner now
+          }}
+        />
+      )}
     </div>
   );
 }

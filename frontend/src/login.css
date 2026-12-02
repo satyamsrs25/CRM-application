@@ -42,6 +42,9 @@
 .signin-field { display: flex; align-items: center; gap: 10px; min-height: 46px; margin-top: 6px; padding: 0 14px; border: 1px solid #d7dbe2; border-radius: 10px; background: #fff; color: #7b7e85; box-shadow: 0 1px 3px #18264404; }
 .signin-field input { width: 100%; min-width: 0; height: 44px; padding: 0; border: 0; outline: 0; background: transparent; font-size: 15px; color: #182644; }
 .signin-field input::placeholder { color: #878990; opacity: 1; }
+/* Edge adds its own reveal (eye) and clear buttons to password fields: the app's Show / Hide password button is the
+   only one here */
+#signin-password::-ms-reveal, #signin-password::-ms-clear { display: none; }
 .signin-field:focus-within { border-color: #2463df; box-shadow: 0 0 0 3px #2463df15; }
 .signin-forgot { color: #2452ab; font-size: 13px; font-weight: 600; text-align: right; }
 .signin-forgot:hover { text-decoration: underline; }
@@ -50,6 +53,8 @@
 .signin-submit:hover:not(:disabled) { background: #1037b7; }
 .signin-submit:disabled { opacity: .65; cursor: wait; }
 .signin-error { padding: 12px 14px; border: 1px solid #f7b2ac; border-radius: 10px; color: #b52a20; background: #fff2f0; font-size: 14px; overflow-wrap: anywhere; }
+.signin-field.invalid, .signin-field.invalid:focus-within { border-color: #c23934; box-shadow: 0 0 0 3px #c2393415; }
+.signin-field-problem { margin: 6px 0 0; color: #b52a20; font-size: 13px; }
 .signin-password-help { margin-top: 10px; padding: 12px; color: #254f98; background: #eff5ff; border-radius: 8px; font-size: 13px; line-height: 1.5; }
 .signin-help { margin: 20px 0 0; color: #747780; font-size: 13px; line-height: 1.6; text-align: center; }
 .signin-account-note { display: flex; align-items: center; justify-content: center; gap: 8px; margin-top: 8px; color: #858a96; font-size: 12px; text-align: center; }
@@ -87,3 +92,9 @@
 .signin-submit { border-color: #0167b8; background: #0176d3; }
 .signin-submit:hover:not(:disabled) { background: #015ba6; }
 .signin-forgot { color: #0176d3; }
+/* a record link opened while signed out (an assignment email's Open in SalesTrack): signing in goes straight to it */
+.signin-destination { margin: 14px 0 0; padding: 10px 12px; border: 1px solid #b9d7f5; border-radius: 10px; color: #0b4a8b; background: #eef6ff; font-size: 14px; line-height: 1.45; }
+/* Forgot password / Set your password (SetPassword.jsx) */
+.signin-back { align-self: center; margin-top: 2px; }
+.signin-after { width: 100%; margin-top: 16px; }
+.signin-rule { margin: -8px 0 0; color: #747780; font-size: 12px; }

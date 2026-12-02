@@ -11,6 +11,7 @@ from app.main import app
 from app.models import CampaignRecipient, Lead
 from app.services import now
 from tests.conftest import login_as
+from conftest import alpha
 
 NUMBERS = itertools.count(1)
 
@@ -51,7 +52,7 @@ def run_round(**kw):
 
 def lead(client, first="Mia", email=True, **extra):
     n = next(NUMBERS)
-    body = {"first_name": first, "last_name": f"Camp{n}", "company": "Bluebird",
+    body = {"first_name": first, "last_name": f"Camp{alpha(n)}", "company": "Bluebird", "source": "Website",
             **({"email": f"{first.lower()}{n}@bluebird.example"} if email else {}), **extra}
     res = client.post("/api/leads", json=body)
     assert res.status_code == 201, res.text
@@ -81,7 +82,7 @@ def test_preview_and_send_leave_out_invalid_unsubscribed_and_no_email(client, se
     ids = [good["id"], invalid["id"], gone["id"], none["id"]]
     preview = client.post("/api/campaigns/preview", json={"lead_ids": ids}).json()
     assert (preview["eligible"], preview["left_out"]) == (1, 3)
-    assert preview["reasons"] == {"unsubscribed": 1, "invalid": 1, "no_email": 1, "other": 0}
+    assert preview["reasons"] == {"unsubscribed": 1, "invalid": 1, "no_email": 1, "not_allowed": 0, "other": 0}
 
     res = make(client, ids)
     assert res.status_code == 201, res.text
@@ -120,17 +121,17 @@ def test_unsubscribe_link_asks_first_then_unsubscribes_and_can_subscribe_again(c
     one = lead(client)
     token = campaigns.unsubscribe_token(one["id"])
     page = client.get("/api/public/unsubscribe", params={"t": token})
-    assert page.status_code == 200 and "Are you sure you want to unsubscribe?" in page.text and ">Cancel<" in page.text
+    assert page.status_code == 200 and "Unsubscribe from SalesTrack emails?" in page.text and ">Keep me subscribed<" in page.text
     assert client.get(f"/api/leads/{one['id']}").json()["unsubscribed_at"] is None  # opening the link changes nothing
     # Outlook / Gmail one-click (RFC 8058): POST with the token in the URL
     done = client.post(f"/api/public/unsubscribe?t={token}", data={"List-Unsubscribe": "One-Click"})
-    assert "Thank you. You've been unsubscribed." in done.text and "won't receive further" in done.text
+    assert "You've been unsubscribed" in done.text and "Thank you for letting us know" in done.text
     assert client.get(f"/api/leads/{one['id']}").json()["unsubscribed_at"] is not None
     assert [l["id"] for l in client.get("/api/leads/page", params={"view": "unsubscribed"}).json()["items"]] == [one["id"]]
     assert any(n["title"] == "Lead unsubscribed" for n in client.get("/api/notifications").json())
     assert make(client, [one["id"]]).status_code == 400  # nobody left to email
     again = client.post("/api/public/unsubscribe", data={"t": token, "action": "subscribe"})
-    assert "Thank you. You're subscribed again." in again.text and make(client, [one["id"]]).status_code == 201
+    assert "Thank you for subscribing!" in again.text and make(client, [one["id"]]).status_code == 201
     # a wrong token does nothing
     assert "isn't valid" in client.get("/api/public/unsubscribe", params={"t": f"{one['id']}.forged"}).text
 
@@ -234,9 +235,9 @@ def test_subscribe_link_stays_until_the_person_subscribes_then_only_unsubscribe(
     assert "action=subscribe" in sent.items[1]["body"]
     # the Subscribe link asks first; once they confirm, emails carry only Unsubscribe, and the owner is told
     page = client.get("/api/public/unsubscribe", params={"t": token, "action": "subscribe"})
-    assert "Subscribe" in page.text and "Cancel" in page.text
+    assert "Subscribe to SalesTrack emails?" in page.text and ">Not now<" in page.text
     client.post("/api/public/unsubscribe", data={"t": token, "action": "subscribe"})
-    assert "You're subscribed" in client.get("/api/public/unsubscribe", params={"t": token, "action": "subscribe"}).text
+    assert "You're already subscribed" in client.get("/api/public/unsubscribe", params={"t": token, "action": "subscribe"}).text
     make(client, [one["id"]])
     run_round()
     third = sent.items[2]["body"]
@@ -245,7 +246,7 @@ def test_subscribe_link_stays_until_the_person_subscribes_then_only_unsubscribe(
     # unsubscribing undoes it; Subscribe again subscribes (and later emails are Unsubscribe-only again)
     unsubscribe(client, one["id"])
     page = client.get("/api/public/unsubscribe", params={"t": token, "action": "subscribe"})
-    assert "Subscribe again" in page.text and client.get(f"/api/leads/{one['id']}").json()["unsubscribed_at"]
+    assert "Subscribe to SalesTrack emails again?" in page.text and client.get(f"/api/leads/{one['id']}").json()["unsubscribed_at"]
     client.post("/api/public/unsubscribe", data={"t": token, "action": "subscribe"})
     assert client.get(f"/api/leads/{one['id']}").json()["unsubscribed_at"] is None
     make(client, [one["id"]])
@@ -287,26 +288,29 @@ def test_typed_in_emails_people_not_in_the_crm(client, sent):
     token = campaigns.recipient_token(row["id"])
     assert f"unsubscribe?t={token}\n" in ravi["body"] and f"t={token}&action=subscribe" in ravi["body"]
     assert "Subscribe" in client.get("/api/public/unsubscribe", params={"t": token, "action": "subscribe"}).text
-    assert "Are you sure" in client.get("/api/public/unsubscribe", params={"t": token}).text
+    assert "Unsubscribe from" in client.get("/api/public/unsubscribe", params={"t": token}).text
     client.post("/api/public/unsubscribe", data={"t": token, "action": "unsubscribe"})
     again = client.post("/api/campaigns/preview", json={"emails": [{"email": "RAVI.KUMAR@acme-retail.example"}]}).json()
     assert again["eligible"] == 0 and again["left_out_sample"][0]["reason"] == "Unsubscribed"
     # ...and back again with Subscribe
     client.post("/api/public/unsubscribe", data={"t": token, "action": "subscribe"})
     assert client.post("/api/campaigns/preview", json={"emails": [{"email": "ravi.kumar@acme-retail.example"}]}).json()["eligible"] == 1
-    assert client.get("/api/public/unsubscribe", params={"t": "r99999.bad"}).text.count("isn't valid") == 1
+    assert client.get("/api/public/unsubscribe", params={"t": "r99999.bad"}).text.count(">This link isn't valid</h1>") == 1
 
 
 def test_unsubscribing_a_typed_address_also_unsubscribes_the_lead_with_it(client, sent):
-    """The same person can be a lead for one salesperson and a typed address for another: one opt-out covers both."""
-    login_as(client, 1)
-    theirs = lead(client, "Omar")  # Priya's lead; Ravi can't see it
+    """The same person can be a typed address for one salesperson and (later) a lead for another: one opt-out covers
+    both. (Typing in the address of someone else's lead doesn't email it: test_unassigned_pool.py.)"""
+    address = "omar.typed@bluebird.example"
     login_as(client, 2)
     made = client.post("/api/campaigns", json={"name": "Ravi typed", "subject": "Hello", "body": "Hello there friend",
-                                               "emails": [{"email": theirs["email"]}]}).json()
+                                               "emails": [{"email": address}]}).json()
     run_round()
     row = client.get(f"/api/campaigns/{made['id']}").json()["recipients"]["items"][0]
-    assert row["lead_id"] is None and row["name"] != theirs["name"]  # Priya's lead stays private to Ravi
+    assert row["lead_id"] is None and row["status"] == "Sent"
+    login_as(client, 1)  # Priya adds the same person as her lead afterwards
+    theirs = client.post("/api/leads", json={"first_name": "Omar", "last_name": "Typed", "company": "Bluebird",
+                                             "source": "Website", "email": address}).json()
     client.post("/api/public/unsubscribe", data={"t": campaigns.recipient_token(row["id"]), "action": "unsubscribe"})
     assert login_as(client, 1).get(f"/api/leads/{theirs['id']}").json()["unsubscribed_at"]
     res = client.post("/api/campaigns/preview", json={"lead_ids": [theirs["id"]]}).json()
@@ -333,7 +337,7 @@ def test_cancel_on_the_unsubscribe_page_changes_nothing(client, sent):
     one = lead(client)
     token = campaigns.unsubscribe_token(one["id"])
     page = client.get("/api/public/unsubscribe", params={"t": token, "action": "cancel"})
-    assert "Nothing changed" in page.text and "still subscribed" in page.text
+    assert "No changes made" in page.text and "still subscribed" in page.text
     assert client.get(f"/api/leads/{one['id']}").json()["unsubscribed_at"] is None
 
 
@@ -377,16 +381,18 @@ def test_a_real_email_is_built_and_handed_to_the_mail_server(monkeypatch):
         def login(self, *a):
             pass
 
-        def send_message(self, msg):
+        def send_message(self, msg, to_addrs=None):  # to_addrs: the envelope (the recipient and any Cc)
             handed.append(msg.as_bytes())
 
     monkeypatch.setattr(campaigns.smtplib, "SMTP", FakeSMTP)
     link = campaigns.unsubscribe_link(42)
     body = "Hi Mia,\n\n" + "A long line of text for the email. " * 20 + campaigns.footer(42)
     result = campaigns.send_one("mia@bluebird.example", "Hello", body, sender_name="Asha Rao",
-                                reply_to="asha@company.example", unsubscribe=link)
+                                reply_to="asha@company.example", unsubscribe=link,
+                                html=campaigns.email_html("Hi Mia,\n\nHello there.", 42))
     assert result.outcome == "sent", result
     raw = handed[0].decode()
+    assert "multipart/alternative" in raw and "text/plain" in raw and "text/html" in raw
     assert f"List-Unsubscribe: <{link}>\r\n" in raw  # one line, not folded
     assert "List-Unsubscribe-Post: List-Unsubscribe=One-Click" in raw
     assert all(len(line) <= 78 for line in raw.split("\r\n\r\n", 1)[1].splitlines())  # quoted-printable body
@@ -436,3 +442,33 @@ def test_dashboard_counts_people_who_unsubscribed_after_a_campaign(client, sent)
     assert (emails["unsubscribed"], emails["people"], emails["sent"]) == (2, 3, 4)
     got = client.get("/api/campaigns/recipients", params={"status": "Unsubscribed"}).json()
     assert got["total"] == 2 and {r["email"] for r in got["items"]} == {one["email"], "zoe@acme-retail.example"}
+
+
+def test_campaign_emails_have_a_subscribe_or_unsubscribe_button(client, sent):
+    """The HTML version: a Subscribe button (plus a small Unsubscribe link) until the person subscribes, then only an
+    Unsubscribe button. The plain-text version keeps the links."""
+    one = lead(client)
+    token = campaigns.unsubscribe_token(one["id"])
+    make(client, [one["id"]])
+    run_round()
+    html = sent.items[0]["html"]
+    assert ">Subscribe</a>" in html and f"unsubscribe?t={token}&amp;action=subscribe" in html
+    assert ">Unsubscribe</a>" in html and "You're receiving this email from" in html
+    assert "font-size:12px" in html and "padding:5px 14px" in html  # a small button, not a large block
+    assert "<table" not in html  # new Outlook puts an "expand table" arrow on tables
+    assert "Unsubscribe: " not in html  # buttons, not raw links
+    client.post("/api/public/unsubscribe", data={"t": token, "action": "subscribe"})
+    make(client, [one["id"]])
+    run_round()
+    html = sent.items[1]["html"]
+    assert ">Unsubscribe</a>" in html and "action=subscribe" not in html and "You're subscribed to emails" in html
+    # one click: the page opened from the button confirms by itself (scanners without scripts only see the question)
+    page = client.get("/api/public/unsubscribe", params={"t": token})
+    assert 'id="choice"' in page.text and ".submit()" in page.text and "Unsubscribing you" in page.text
+    assert client.get(f"/api/leads/{one['id']}").json()["unsubscribed_at"] is None  # opening it changes nothing by itself
+    assert '/api/public/logo.png' in page.text and "Email preferences" not in page.text and "close this page" not in page.text
+    logo = client.get("/api/public/logo.png")
+    assert logo.status_code == 200 and logo.headers["content-type"] == "image/png"
+    # the text is kept as written, safely
+    assert campaigns.email_html("Hi <Mia>,\n\nSee you\nsoon") .count("<p ") >= 3
+    assert "&lt;Mia&gt;" in campaigns.email_html("Hi <Mia>")

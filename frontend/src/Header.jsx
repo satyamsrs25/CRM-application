@@ -3,6 +3,7 @@ import { api } from "./api";
 import { BrandMark } from "./Login";
 import { can, canManageAccess } from "./permissions";
 import { Avatar, Icon, ObjectIcon } from "./ui";
+import { notificationTime, notificationTimeFull, shortNotification } from "./notificationText";
 
 export const TABS = [
   ["home", "Home", "/", "home"],
@@ -64,8 +65,8 @@ const routeFor = {
   Task: "tasks",
 };
 
-// Closes a popover when clicking outside it or pressing Escape
-function useDismiss(open, setOpen) {
+// Closes a popover when clicking outside it or pressing Escape (also the campaign engagement Help)
+export function useDismiss(open, setOpen) {
   const ref = useRef(null);
   useEffect(() => {
     if (!open) return;
@@ -142,16 +143,6 @@ function GlobalSearch() {
 }
 
 const POLL_MS = 15000;
-// "5 min ago", "3 h ago", "Yesterday", then the date
-function when(value) {
-  if (!value) return "";
-  const minutes = Math.round((Date.now() - new Date(value).getTime()) / 60000);
-  if (minutes < 1) return "Just now";
-  if (minutes < 60) return `${minutes} min ago`;
-  if (minutes < 24 * 60) return `${Math.round(minutes / 60)} h ago`;
-  if (minutes < 48 * 60) return "Yesterday";
-  return new Date(value).toLocaleDateString("en-US", { month: "short", day: "numeric" });
-}
 const iconFor = (n) =>
   n.kind === "reminder" ? "task" : n.title.startsWith("Lead") ? "lead" : n.title.startsWith("Opportunity") ? "opportunity" : "task";
 
@@ -212,6 +203,7 @@ function Bell({ data, open, setOpen, notify }) {
       key={n.id}
       className={`notification ${n.kind === "reminder" ? "reminder" : ""} ${n.is_read ? "read" : "unread"}`}
       onClick={() => go(n)}
+      title={n.message || undefined}
     >
       <ObjectIcon type={iconFor(n)} size={24} />
       <span>
@@ -219,8 +211,10 @@ function Bell({ data, open, setOpen, notify }) {
           {n.title}
           {!n.is_read && <i className="new-dot" aria-label="new" />}
         </b>
-        <small>{n.message}</small>
-        <small className="when">{when(n.created_at)}</small>
+        <small className="notification-text">{shortNotification(n.message)}</small>
+        <small className="when" title={notificationTimeFull(n.created_at)}>
+          {notificationTime(n.created_at)}
+        </small>
       </span>
     </button>
   );
@@ -230,7 +224,7 @@ function Bell({ data, open, setOpen, notify }) {
   return (
     <>
       <button
-        className="plain-icon"
+        className="plain-icon header-icon"
         title="Notifications"
         aria-label={`Notifications${unread.length ? `, ${unread.length} new` : ""}`}
         aria-expanded={open}
@@ -273,7 +267,7 @@ function Bell({ data, open, setOpen, notify }) {
                 <span>
                   <small>{n.kind === "reminder" ? "Reminder" : "Update"}</small>
                   <b>{n.title}</b>
-                  <span>{n.message?.split("\n")[0]}</span>
+                  <span>{shortNotification(n.message).split("\n")[0]}</span>
                 </span>
               </button>
               <button className="popup-close" aria-label="Dismiss" onClick={() => setPopups((p) => p.filter((x) => x.id !== n.id))}>
@@ -287,7 +281,7 @@ function Bell({ data, open, setOpen, notify }) {
   );
 }
 
-export default function Header({ section, user, data, onLogout, openNew, notify, openPassword, openProfile, toggleSidebar }) {
+export default function Header({ section, user, data, onLogout, openNew, notify, openPassword, openProfile, toggleSidebar, navCollapsed = false }) {
   const [menu, setMenu] = useState(null); // "apps" (App Launcher, hidden for now) | "bell" | "user"
   const toggle = (name) => setMenu((m) => (m === name ? null : name));
   const ref = useDismiss(!!menu, () => setMenu(null));
@@ -296,7 +290,14 @@ export default function Header({ section, user, data, onLogout, openNew, notify,
     <header className="global-header" ref={ref}>
       <div className="header-top">
         <div className="header-left">
-          <button className="plain-icon menu-toggle" aria-label="Show or hide the navigation" onClick={toggleSidebar}>
+          <button
+            className="plain-icon menu-toggle"
+            aria-label="Show or hide the navigation"
+            title={navCollapsed ? "Show page names" : "Show icons only"}
+            aria-controls="main-nav"
+            aria-expanded={!navCollapsed}
+            onClick={toggleSidebar}
+          >
             <Icon name="list" size={20} />
           </button>
           {/* App Launcher - hidden for now. Remove these comment marks to show it again.
@@ -338,7 +339,6 @@ export default function Header({ section, user, data, onLogout, openNew, notify,
                   <Avatar name={user.full_name} size={44} />
                   <div>
                     <b>{user.full_name}</b>
-                    <small>{user.email}</small>
                     <small>{user.role}</small>
                   </div>
                 </div>
@@ -369,7 +369,7 @@ export default function Header({ section, user, data, onLogout, openNew, notify,
 export function Sidebar({ section, data, user, collapsed }) {
   const openTasks = data.tasks.filter((t) => !t.completed && t.owner_id === user.id).length;
   return (
-    <nav className={`sidebar ${collapsed ? "collapsed" : ""}`} aria-label="Main navigation">
+    <nav id="main-nav" className={`sidebar ${collapsed ? "collapsed" : ""}`} aria-label="Main navigation">
       <ul>
         {[
           ...TABS,
@@ -379,13 +379,26 @@ export function Sidebar({ section, data, user, collapsed }) {
           <li key={key}>
             <a
               href={`#${path}`}
-              className={section === key || (key === "users" && ["permissions", "activity", "team-activity"].includes(section)) ? "active" : ""}
+              className={
+                section === key ||
+                (key === "users" && ["permissions", "activity", "team-activity"].includes(section)) ||
+                (key === "leads" && section === "transfer-requests") ||
+                (key === "home" && section === "analytics")
+                  ? "active"
+                  : ""
+              }
               aria-current={section === key ? "page" : undefined}
               title={collapsed ? label : undefined}
             >
               <ObjectIcon type={icon} size={24} />
-              {!collapsed && <span>{label}</span>}
-              {!collapsed && key === "tasks" && openTasks > 0 && <span className="nav-count">{openTasks}</span>}
+              {/* icons only (collapsed, or a narrow screen): the name is still read out, and the task count stays as a badge */}
+              <span className={`nav-label ${collapsed ? "sr-only" : ""}`}>{label}</span>
+              {key === "tasks" && openTasks > 0 && (
+                <span className="nav-count">
+                  {openTasks}
+                  <span className="sr-only"> open</span>
+                </span>
+              )}
             </a>
           </li>
         ))}

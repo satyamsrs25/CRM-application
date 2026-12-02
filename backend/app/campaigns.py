@@ -45,15 +45,19 @@ from datetime import datetime, timedelta
 from email import policy
 from email.message import EmailMessage
 from email.utils import formataddr
+from html import escape
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app import mailer
+from app import mailer, tracking
 from app.models import Campaign, CampaignRecipient, EmailAddress, Lead, User
+from app.security import may_campaign_to, user_permissions
 from app.services import log_activity, notify, now
 
 log = logging.getLogger("crm.campaigns")
+# a lead the campaign's sender may not email (security.campaign_leads), or an address that belongs only to such leads
+NOT_YOURS = "Not yours to email: in the Unassigned Pool or owned by someone else"
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[A-Za-z]{2,}$")
 RETRY_AFTER = (timedelta(minutes=5), timedelta(minutes=30), timedelta(hours=2))  # then it counts as Failed
@@ -249,15 +253,30 @@ class Person:
         return cls(email, first or None, last or None, name or None, (company or "").strip() or None)
 
 
+# values that mean "no value" in imported data: a recipient's email never says "useful for ..." or "Hi N/A"
+EMPTY_VALUES = {"na", "n/a", "none", "null", "nil", "unknown", "not available", "tbd", "-", "--"}
+
+
+def usable(value: str | None) -> str:
+    """The value, or "" when it is blank or a stand-in for nothing ("...", "-", "N/A", "none")."""
+    text = " ".join((value or "").split())
+    if not text or not any(ch.isalnum() for ch in text) or text.lower() in EMPTY_VALUES:
+        return ""
+    return text
+
+
 def fill(text: str, lead, sender: User) -> str:
-    """The {fields} in the subject and message, filled for this person. Missing ones fill themselves: the company from
-    the email's domain, the first name as 'there'."""
+    """The {fields} in the subject and message, filled for this person. Missing ones (blank, or a stand-in like "..."
+    or "N/A") fill themselves: the company from the email's domain (else "your team"), the full name from the first
+    and last name (else the first name, else "there")."""
+    first, last = usable(lead.first_name), usable(lead.last_name)
+    full = usable(lead.name) or " ".join(part for part in (first, last) if part)
     values = {
-        "first_name": lead.first_name or lead.last_name or "there",
-        "last_name": lead.last_name or "",
-        "full_name": lead.name or lead.last_name or "",
-        "company": lead.company or company_from_email(lead.email) or "your team",
-        "sender_name": sender.full_name,
+        "first_name": first or last or "there",
+        "last_name": last,
+        "full_name": full or "there",
+        "company": usable(lead.company) or company_from_email(lead.email) or "your team",
+        "sender_name": usable(sender.full_name) or sender.email,
     }
     return re.sub(r"\{(\w+)\}", lambda m: values.get(m.group(1), m.group(0)), text)
 
@@ -270,6 +289,47 @@ def footer(lead_id: int | None = None, *, token: str | None = None, subscribe: b
     if subscribe:
         lines.append(f"Subscribe: {unsubscribe_link(lead_id, 'subscribe', token=token)}")
     return "\n".join(lines)
+
+
+# ---------- the HTML version (Outlook and Gmail show this; the plain text above stays as the fallback) ----------
+
+def _button(href: str, label: str, primary: bool) -> str:
+    """A small button: a styled link, no table (new Outlook puts an "expand table" arrow on tables)."""
+    bg, fg, border = ("#0176d3", "#ffffff", "#0176d3") if primary else ("#ffffff", "#0176d3", "#c9c9c9")
+    return (f'<a href="{escape(href)}" style="display:inline-block;padding:5px 14px;border:1px solid {border};'
+            f'border-radius:4px;background:{bg};font-family:Segoe UI,Arial,sans-serif;font-size:12px;line-height:16px;'
+            f'font-weight:600;color:{fg};text-decoration:none">{label}</a>')
+
+
+def email_html(body: str, lead_id: int | None = None, *, token: str | None = None, subscribe: bool = True,
+               links: dict[str, str] | None = None, pixel_token: str | None = None) -> str:
+    """The email as HTML: the text as written, then a one-line footer with a small button.
+    - Not subscribed yet: a Subscribe button (and a small Unsubscribe link: every campaign email must offer it).
+    - Subscribed: an Unsubscribe button.
+    One click on either opens the page that makes the change (see routers/campaigns.py page(auto=True)).
+    Tracking (app/tracking.py), only when this email has it: links = the message's links -> their tracking addresses
+    (shown as the original address); pixel_token = the transparent open image. The footer's links are never tracked."""
+    paragraphs = [p for p in re.split(r"\n\s*\n", body.strip()) if p.strip()]
+    text = "".join(f'<p style="margin:0 0 14px">'
+                   f'{tracking.paragraph_html(p, links) if links else escape(p).replace(chr(10), "<br>")}</p>'
+                   for p in paragraphs)
+    company = escape(mailer.company_name())
+    unsubscribe = unsubscribe_link(lead_id, token=token)
+    small = "font-family:Segoe UI,Arial,sans-serif;font-size:12px;line-height:16px;color:#706e6b"
+    if subscribe:
+        note = f"You're receiving this email from {company}."
+        action = (_button(unsubscribe_link(lead_id, "subscribe", token=token), "Subscribe", True)
+                  + f'&nbsp;&nbsp; Not interested? <a href="{escape(unsubscribe)}" '
+                    f'style="color:#706e6b;text-decoration:underline">Unsubscribe</a>')
+    else:
+        note = f"You're subscribed to emails from {company}."
+        action = _button(unsubscribe, "Unsubscribe", False)
+    return (f'<!doctype html><html><body style="margin:0;padding:0">'
+            f'<div style="font-family:Segoe UI,Arial,sans-serif;font-size:14px;line-height:1.55;color:#181818;'
+            f'max-width:640px">{text}'
+            f'<div style="margin-top:24px;padding-top:14px;border-top:1px solid #e5e5e5">'
+            f'<p style="margin:0 0 10px;{small}">{note}</p><p style="margin:0;{small}">{action}</p></div></div>'
+            f'{tracking.pixel_html(pixel_token) if pixel_token else ""}</body></html>')
 
 
 @dataclass
@@ -297,22 +357,31 @@ def classify_smtp(exc: Exception) -> Result:
     return Result("retry", (str(exc) or exc.__class__.__name__)[:300])  # network problems: try again later
 
 
-def send_one(to: str, subject: str, body: str, *, sender_name: str, reply_to: str, unsubscribe: str) -> Result:
-    """Sends one campaign email and says what happened (used for every recipient; tests replace it)."""
+def send_one(to: str, subject: str, body: str, *, sender_name: str, reply_to: str, unsubscribe: str,
+             html: str | None = None, cc: list[str] | None = None) -> Result:
+    """Sends one campaign email and says what happened (used for every recipient; tests replace it).
+    html: the version with the Subscribe / Unsubscribe button; body (plain text) is the fallback.
+    cc: the campaign's Cc addresses, copied on this email: in the Cc header (so Outlook shows them) and in the SMTP
+    envelope (so the server delivers to them); with Graph, the message's ccRecipients. Every recipient's email carries
+    the same Cc, so each Cc address gets one copy per recipient (that is what a campaign's Cc means here)."""
     if mailer.provider() == "graph":
-        return _send_graph(to, subject, body, sender_name=sender_name, reply_to=reply_to)
+        return _send_graph(to, subject, body, sender_name=sender_name, reply_to=reply_to, html=html, cc=cc)
     cfg = mailer.settings()
     if not cfg["host"]:
         return Result("setup", "Email isn't set up (SMTP_HOST is empty)")
     msg = EmailMessage(policy=policy.SMTP)
     msg["From"] = formataddr((sender_name, cfg["sender"]))
     msg["To"] = to
+    if cc:
+        msg["Cc"] = ", ".join(cc)
     msg["Reply-To"] = reply_to
     msg["Subject"] = subject
     # one-click unsubscribe button in Outlook and Gmail (RFC 8058)
     msg["List-Unsubscribe"] = f"<{unsubscribe}>"
     msg["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
     msg.set_content(body, cte="quoted-printable")  # keeps body lines short whatever the message
+    if html:
+        msg.add_alternative(html, subtype="html", cte="quoted-printable")
     # then no header folding: List-Unsubscribe must stay one plain <URL> for Outlook / Gmail to show the button.
     # (Set after the body: Python 3.12 can't encode a body with max_line_length=None.)
     msg.policy = policy.SMTP.clone(max_line_length=None)
@@ -323,21 +392,23 @@ def send_one(to: str, subject: str, body: str, *, sender_name: str, reply_to: st
                 smtp.starttls()
             if cfg["user"]:
                 smtp.login(cfg["user"], cfg["password"])
-            smtp.send_message(msg)
+            smtp.send_message(msg, to_addrs=mailer.envelope([to], cc))  # the recipient and the Cc addresses
         return Result("sent")
     except (OSError, smtplib.SMTPException) as exc:
         return classify_smtp(exc)
 
 
-def _send_graph(to: str, subject: str, body: str, *, sender_name: str, reply_to: str) -> Result:
+def _send_graph(to: str, subject: str, body: str, *, sender_name: str, reply_to: str, html: str | None = None,
+                cc: list[str] | None = None) -> Result:
     if not all(os.getenv(k) for k in ("MS_TENANT_ID", "MS_CLIENT_ID", "MS_CLIENT_SECRET")):
         return Result("setup", "Outlook isn't set up: MS_TENANT_ID, MS_CLIENT_ID and MS_CLIENT_SECRET are needed")
     sender = mailer.settings()["sender"]
     message = {
         "subject": subject,
-        "body": {"contentType": "Text", "content": body},
+        "body": {"contentType": "HTML", "content": html} if html else {"contentType": "Text", "content": body},
         "from": {"emailAddress": {"address": sender, "name": sender_name}},
         "toRecipients": [{"emailAddress": {"address": to}}],
+        "ccRecipients": [{"emailAddress": {"address": a}} for a in cc or []],
         "replyTo": [{"emailAddress": {"address": reply_to}}],
     }
     try:
@@ -401,6 +472,26 @@ def domain_accepts_mail(domain: str) -> bool:
 _lock = threading.Lock()
 
 
+def cc_list(value: str | None) -> list[str]:
+    """The campaign's stored Cc ("a@x.com, b@y.com") as a list."""
+    return [a.strip() for a in (value or "").split(",") if a.strip()]
+
+
+def start_soon(session_factory) -> None:
+    """A campaign that is due now starts sending at once (one round in the background) instead of waiting for the
+    next minute's round: a one-person "campaign" goes out in seconds. MAIL_ASYNC=false (tests) leaves it to run()."""
+    if os.getenv("MAIL_ASYNC", "true").lower() != "true":
+        return
+
+    def work():
+        try:
+            with session_factory() as db:
+                run(db)
+        except Exception:  # the minute's round tries again
+            log.exception("Campaign round failed")
+    threading.Thread(target=work, daemon=True, name="crm-campaign-now").start()
+
+
 def sent_last_24h(db: Session) -> int:
     return db.scalar(select(func.count()).select_from(CampaignRecipient)
                      .where(CampaignRecipient.sent_at >= now() - timedelta(hours=24))) or 0
@@ -458,6 +549,8 @@ def _run(db: Session, budget: int | None, pause_seconds: float | None) -> dict:
         .order_by(Campaign.send_at, Campaign.id, CampaignRecipient.id).limit(budget)
     ).all()
     touched = set()
+    rights: dict = {}  # each sender's role and permissions, read once per round
+    tracking_allowed = tracking.enabled(db)  # the Admin's setting (app/tracking.py), read once per round
     for i, row in enumerate(rows):
         campaign = row.campaign
         db.refresh(campaign)
@@ -466,10 +559,12 @@ def _run(db: Session, budget: int | None, pause_seconds: float | None) -> dict:
         touched.add(campaign.id)
         lead = db.get(Lead, row.lead_id) if row.lead_id and not row.manual else None
         if row.manual:  # typed in: not a lead (or not one this user could see)
-            reason = address_exclusion(db, row.email)
+            reason = sender_may_not_email(db, campaign, row.email, None, rights) or address_exclusion(db, row.email)
             person = Person.typed(row.email, row.name, row.company)
         else:
-            reason = "The lead was deleted" if lead is None else (exclusion(lead) or address_exclusion(db, lead.email))
+            reason = "The lead was deleted" if lead is None else (
+                sender_may_not_email(db, campaign, lead.email, lead, rights)
+                or exclusion(lead) or address_exclusion(db, lead.email))
             person = Person.of_lead(lead) if lead else None
             if reason is None and lead.email.lower() != (row.email or "").lower():
                 row.email = lead.email  # the email was corrected after the campaign was made
@@ -485,13 +580,25 @@ def _run(db: Session, budget: int | None, pause_seconds: float | None) -> dict:
         sender = campaign.created_by
         token = row_token(row)
         subscribe = not is_subscribed(db, row.email)
+        text = fill(campaign.body, person, sender)
+        # tracking only when the Admin allows it now AND the campaign asked for it; the same token and links on a
+        # retry (saved before the email goes, so every sent email's links work)
+        opens = tracking_allowed and campaign.track_opens
+        links = tracking.tracked_links(db, row, text) if tracking_allowed and campaign.track_clicks else {}
+        pixel = tracking.ensure_token(row) if opens else None
+        if opens or links:
+            db.commit()
         result = send_one(row.email, fill(campaign.subject, person, sender),
-                          fill(campaign.body, person, sender) + footer(row.lead_id, token=token, subscribe=subscribe),
+                          tracking.rewrite_text(text, links) + footer(row.lead_id, token=token, subscribe=subscribe),
                           sender_name=sender.full_name, reply_to=sender.email,
-                          unsubscribe=unsubscribe_link(row.lead_id, token=token))
+                          unsubscribe=unsubscribe_link(row.lead_id, token=token),
+                          html=email_html(text, row.lead_id, token=token, subscribe=subscribe, links=links,
+                                          pixel_token=pixel),
+                          cc=cc_list(campaign.cc))
         row.attempts += 1
         if result.outcome == "sent":
             row.status, row.sent_at, row.error = "Sent", now(), None
+            row.opens_tracked, row.clicks_tracked = bool(opens), bool(links)  # what this email carried
             done["sent"] += 1
         elif result.outcome == "invalid":
             row.status, row.error = "Invalid", result.detail
@@ -524,6 +631,24 @@ def _run(db: Session, budget: int | None, pause_seconds: float | None) -> dict:
     return done
 
 
+def sender_may_not_email(db: Session, campaign: Campaign, email: str | None, lead: Lead | None, rights: dict) -> str | None:
+    """Checked again just before each email: the lead may have been given to someone else (or the typed-in address
+    may now belong to a lead) since the campaign was made. The campaign's sender must still be allowed to email it
+    (security.may_campaign_to: the same rule as when the campaign was made). Returns why not, or None."""
+    sender = campaign.created_by
+    if sender is None:
+        return None
+    if sender.id not in rights:
+        rights[sender.id] = (sender.role, user_permissions(db, sender))
+    role, permissions = rights[sender.id]
+    if lead is not None:
+        return None if may_campaign_to(lead, sender.id, role, permissions) else NOT_YOURS
+    found = leads_with(db, email or "")
+    if found and not any(may_campaign_to(l, sender.id, role, permissions) for l in found):
+        return NOT_YOURS
+    return None
+
+
 async def loop(session_factory) -> None:
     """Runs a round every minute while the API is up (CAMPAIGN_INTERVAL_SECONDS)."""
     import asyncio
@@ -532,6 +657,7 @@ async def loop(session_factory) -> None:
         try:
             def work():
                 with session_factory() as db:
+                    tracking.purge(db)  # signals older than TRACKING_RETENTION_DAYS (at most once an hour)
                     return run(db)
             await asyncio.to_thread(work)
         except Exception:  # keep the loop alive; the next round tries again

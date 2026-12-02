@@ -498,7 +498,9 @@ export default function AssistantPage({ user, reload }) {
               <div className="alert ai-off" role="status">
                 <Icon name="warn" size={16} />
                 <span>
-                  The AI Assistant isn't set up yet. Add <code>OPENAI_API_KEY</code> to the <code>.env</code> file and restart the app.
+                  The AI Assistant isn't set up yet. Add <code>OPENAI_API_KEY</code>, or an open-source model:{" "}
+                  <code>OLLAMA_MODEL</code> (Ollama), or <code>LLM_BASE_URL</code> and <code>LLM_MODEL</code> (vLLM, LM Studio
+                  or another OpenAI-compatible server), to the <code>.env</code> file and restart the app.
                 </span>
               </div>
             )}

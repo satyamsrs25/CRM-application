@@ -9,11 +9,37 @@ export function compact(value) {
   return String(+n.toFixed(2));
 }
 
-export function amount(value) {
+// Currency of a lead's turnover or an opportunity's amounts (chosen per record; never converted)
+export const CURRENCIES = ["USD", "INR", "EUR", "CAD", "AUD", "AED"];
+export const DEFAULT_CURRENCY = "USD";
+// USD -> "$", INR -> "₹", EUR -> "€", CAD -> "CA$", AUD -> "A$", AED -> "AED"
+export function currencySymbol(currency = DEFAULT_CURRENCY) {
+  const code = CURRENCIES.includes(currency) ? currency : DEFAULT_CURRENCY;
+  const parts = new Intl.NumberFormat("en-US", { style: "currency", currency: code }).formatToParts(0);
+  return parts.find((p) => p.type === "currency")?.value || code;
+}
+const joinSymbol = (symbol, text) => (/^[A-Z]{3}$/.test(symbol) ? `${symbol} ${text}` : `${symbol}${text}`);
+
+// 1234.5 -> "1,234.5"; with a currency: "$1,234.5", "₹1,234.5", "AED 1,234.5"
+export function amount(value, currency) {
   if (value == null || value === "") return "";
-  return new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 }).format(
-    value,
-  );
+  const text = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 }).format(value);
+  return currency ? joinSymbol(currencySymbol(currency), text) : text;
+}
+
+// Short money for cards: 2550000, "USD" -> "$2.55M"
+export const compactMoney = (value, currency = DEFAULT_CURRENCY) =>
+  value == null || value === "" ? "—" : joinSymbol(currencySymbol(currency), compact(value));
+
+// Totals per currency from the API ({USD: 12000, INR: 500000}) -> "$12K + ₹500K". Amounts in different
+// currencies are never added together. Empty -> "$0".
+export function compactMoneyMix(values) {
+  const entries = Object.entries(values || {}).filter(([, v]) => v);
+  if (!entries.length) return compactMoney(0);
+  return entries
+    .sort(([a], [b]) => CURRENCIES.indexOf(a) - CURRENCIES.indexOf(b))
+    .map(([currency, v]) => compactMoney(v, currency))
+    .join(" + ");
 }
 
 const asDate = (value) =>
@@ -86,6 +112,10 @@ export function formatPhone(value) {
   return text.replace(/[\s\-.()]+/g, " ").replace(/\s+/g, " ");
 }
 
+// A number that came in already partly hidden by its source (an import or a data provider), e.g. "+1 212-555-01**" or
+// "98200 XXXXX": the app can't show those digits, and never makes them up. An extension ("x204") isn't hiding anything.
+export const sourceMaskedPhone = (value) => /[*•#]|[xX]{2,}/.test(String(value ?? ""));
+
 // Lists show only the start of a phone number; the full number is on the record page.
 // "+1 (416) 555-0114" -> "+1 (416) •••-••••", "+91 98200 00110" -> "+91 982•• •••••"
 export function maskPhone(value) {
@@ -95,4 +125,15 @@ export function maskPhone(value) {
   let shown = 0;
   const keep = country + 3; // country code + first 3 digits
   return text.replace(/\d/g, (d) => (++shown <= keep ? d : "•"));
+}
+
+// File sizes: "220 KB", "1.4 MB"
+export const fileSize = (bytes) =>
+  bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+
+// New Email: the line beside Attach files, so the attachments are clear while the chooser is closed
+export function attachedSummary(files, limit = "25 MB") {
+  if (!files.length) return "No files attached";
+  const bytes = files.reduce((sum, f) => sum + f.size, 0);
+  return `${files.length} file${files.length === 1 ? "" : "s"} attached · ${fileSize(bytes)} of ${limit}`;
 }

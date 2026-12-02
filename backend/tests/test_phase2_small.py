@@ -8,7 +8,7 @@ LEAD = {"first_name": "Maria", "last_name": "Lopez", "company": "Bluebird", "ema
 
 
 def new_lead(client, **extra):
-    res = client.post("/api/leads", json={**LEAD, **extra})
+    res = client.post("/api/leads", json={"first_name": "Test", "source": "Website", **LEAD, **extra})
     assert res.status_code == 201, res.text
     return res.json()
 
@@ -35,7 +35,7 @@ def test_owner_transfers_own_lead_without_approval_and_history_is_saved(client):
 
 
 def test_salesperson_cannot_transfer_someone_elses_lead(client):
-    priyas = login_as(client, 1).post("/api/leads", json={**LEAD, "email": "p@x.example"}).json()
+    priyas = login_as(client, 1).post("/api/leads", json={"first_name": "Test", "source": "Website", **LEAD, "email": "p@x.example"}).json()
     # Ravi can't even see Priya's lead
     assert login_as(client, 2).post(f"/api/leads/{priyas['id']}/transfer", json={"to_user_id": 2}).status_code == 404
 
@@ -68,7 +68,7 @@ def test_admin_can_turn_off_transfer_for_salespeople(client):
 # ---------- Admin creates leads (item 1) ----------
 
 def test_admin_creates_and_edits_leads(client):
-    made = login_as(client, 3).post("/api/leads", json={**LEAD, "owner_id": 2})
+    made = login_as(client, 3).post("/api/leads", json={"first_name": "Test", "source": "Website", **LEAD, "owner_id": 2})
     assert made.status_code == 201 and made.json()["owner_name"] == "Ravi Kumar"
     assert client.put(f"/api/leads/{made.json()['id']}", json={"title": "CTO"}).json()["title"] == "CTO"
 
@@ -93,7 +93,7 @@ def test_role_change_is_dated_logged_and_resets_team_access(client):
 def test_cancel_demo(client):
     lead = new_lead(client)
     client.put(f"/api/leads/{lead['id']}/stage",
-               json={"task": TASK, "stage": "Demo", "demo_date": "2026-12-01T11:00:00", "completed_stages": ["New", "Nurturing"], "note": "Synthetic test note"})
+               json={"task": TASK, "stage": "Demo", "demo_date": "2037-12-01T11:00:00", "completed_stages": ["New", "Nurturing"], "note": "Synthetic test note"})
     res = client.post(f"/api/leads/{lead['id']}/cancel-demo", json={"task": TASK, "reason": "Client travelling"})
     assert res.status_code == 200, res.text
     out = res.json()
@@ -110,7 +110,7 @@ def test_cancel_demo(client):
 def test_only_company_emails_for_users(client, monkeypatch):
     monkeypatch.setenv("ALLOWED_EMAIL_DOMAINS", "srsconsultinginc.com")
     login_as(client, 3)
-    new = {"full_name": "New Person", "password": "Sales2026", "role": "Salesperson"}
+    new = {"full_name": "New Person", "password": "Sales@2026", "role": "Salesperson"}
     bad = client.post("/api/users", json={**new, "email": "someone@gmail.com"})
     assert bad.status_code == 422 and "@srsconsultinginc.com" in bad.json()["detail"]
     assert client.post("/api/users", json={**new, "email": "New.Person@SRSConsultingInc.com"}).status_code == 201
@@ -124,9 +124,9 @@ def test_reschedule_demo_instead_of_cancelling(client):
     lead = new_lead(client)
     first = (datetime.now() + timedelta(days=3)).replace(hour=11, minute=0, second=0, microsecond=0)
     client.put(f"/api/leads/{lead['id']}/stage",
-               json={"task": TASK, "stage": "Demo", "demo_date": first.isoformat(), "completed_stages": ["New", "Nurturing"], "note": "Synthetic test note"})
+               json={"task": TASK, "stage": "Demo", "demo_date": first.astimezone().isoformat(), "completed_stages": ["New", "Nurturing"], "note": "Synthetic test note"})
     new = first + timedelta(days=2, hours=3)
-    res = client.post(f"/api/leads/{lead['id']}/cancel-demo", json={"reason": "Client asked", "reschedule_to": new.isoformat()})
+    res = client.post(f"/api/leads/{lead['id']}/cancel-demo", json={"reason": "Client asked", "reschedule_to": new.astimezone().isoformat()})  # server time
     assert res.status_code == 200, res.text
     out = res.json()
     assert out["stage"] == "Demo" and out["demo_date"] == new.isoformat()  # still at Demo, new date
@@ -150,7 +150,7 @@ def test_managers_and_admins_are_told_about_transfers(client, monkeypatch):
     admin_bell = login_as(client, 3).get("/api/notifications").json()
     assert admin_bell[0]["title"] == "Lead transferred"
     assert "from Ravi Kumar to Priya Sharma by Ravi Kumar" in admin_bell[0]["message"] and "Region change" in admin_bell[0]["message"]
-    assert any(to == ["asha@crm.test"] and "Lead transferred" in subject for to, subject, _ in sent)  # emailed too
+    assert any(to == ["asha@crm.test"] and "Lead Transferred" in subject for to, subject, _ in sent)  # emailed too
     # the Admin moves it on: the Manager (previous owner) is told once, not twice
     login_as(client, 3).post(f"/api/leads/{lead['id']}/transfer", json={"to_user_id": 2})
     priya = [n["title"] for n in login_as(client, 1).get("/api/notifications", params={"unread_only": False}).json()]

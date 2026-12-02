@@ -5,7 +5,7 @@ import httpx
 import pytest
 from sqlalchemy import func, select
 
-from app import ai_email, mailer
+from app import ai_email, local_ai, mailer
 from app.database import get_db
 from app.main import app
 from app.models import Account, Email, Lead, Opportunity, RolePermission
@@ -21,7 +21,7 @@ def isolate_key_configuration(monkeypatch):
 @pytest.fixture
 def record(client, monkeypatch):
     monkeypatch.setattr(mailer, "send", lambda *a, **kw: None)
-    response = client.post('/api/leads', json={"first_name": "Jack", "last_name": "Jones", "company": "Bluebird", "email": "jack@bluebird.example", "welcome_email": False})
+    response = client.post('/api/leads', json={"source": "Website", "first_name": "Jack", "last_name": "Jones", "company": "Bluebird", "email": "jack@bluebird.example", "welcome_email": False})
     assert response.status_code == 201, response.text
     return response.json()
 
@@ -38,18 +38,32 @@ def completed(text=None):
     return {"status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": text or model_reply("Next steps after our demo", "Hi Jack,\n\nThank you for your time. When would you like to discuss next steps?")}]}]}
 
 
+def scope_call(req):
+    """True for the scope check (the short classification sent before a draft), on either provider."""
+    payload = json.loads(req.content)
+    system = payload.get("instructions") or (payload.get("messages") or [{}])[0].get("content")
+    return system == ai_email.SCOPE_INSTRUCTIONS
+
+
 @pytest.fixture
 def provider(monkeypatch):
+    """MOCKED provider (no AI service is called). Drafting requests are captured in [0]; scope checks in
+    reply["scope_requests"] and answered with reply["scope"] ("crm_email" unless a test says otherwise)."""
     monkeypatch.setenv("EMAIL_DRAFT_MODE", "openai")
     monkeypatch.setenv("OPENAI_API_KEY", "test-key-not-a-real-key")
     captured = []
-    reply = {"status": 200, "json": completed()}
+    reply = {"status": 200, "json": completed(), "scope": "crm_email", "scope_requests": []}
     real_client = httpx.AsyncClient
 
     def handler(req):
-        captured.append(req)
+        scope = scope_call(req)
+        (reply["scope_requests"] if scope else captured).append(req)
         if reply.get("error"):
             raise reply["error"]
+        if scope and reply["status"] == 200:
+            verdict = reply.get("scope_text") or json.dumps({"scope": reply["scope"]})
+            local = req.url.host != "api.openai.com"
+            return httpx.Response(200, json={"done": True, "message": {"content": verdict}} if local else completed(verdict))
         return httpx.Response(reply["status"], json=reply["json"])
 
     monkeypatch.setattr(ai_email.httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw))
@@ -64,7 +78,8 @@ def test_draft_uses_record_context_and_does_not_send_or_save(client, record, pro
     response = client.post('/api/emails/draft', json=request(record))
     assert response.status_code == 200, response.text
     assert response.json()['subject'] == 'Next steps after our demo'
-    assert response.json()['body'].endswith('Best regards,\nRavi Kumar\nravi@crm.test')
+    assert response.json()['body'].endswith('Best regards,\nRavi Kumar')  # the sender's name only: no role or email
+    assert 'ravi@crm.test' not in response.json()['body']
     payload = json.loads(captured[0].content)
     context = json.loads(payload['input'])
     assert context['crm_context']['first_name'] == 'Jack'
@@ -150,7 +165,7 @@ def test_requires_login(client, record, provider):
 
 def test_cannot_draft_for_another_owners_record(client, record, provider):
     login_as(client, 1)
-    other = client.post('/api/leads', json={"last_name": "Private", "company": "Private Inc", "welcome_email": False}).json()
+    other = client.post('/api/leads', json={"first_name": "Test", "source": "Website", "last_name": "Private", "company": "Private Inc", "welcome_email": False}).json()
     login_as(client, 2)
     assert client.post('/api/emails/draft', json=request(other)).status_code == 404
     assert not provider[0]
@@ -226,7 +241,7 @@ def test_sample_mode_uses_real_lead_stage_without_a_provider(client, record, mon
     assert draft['subject'] == ai_email.SAMPLE_EMAILS[stage][0]
     assert draft['body'].startswith('Hi Jack,')
     assert 'INTERNAL_LOSS_NOTES' not in draft['body']
-    assert draft['body'].endswith('Ravi Kumar\nravi@crm.test')
+    assert draft['body'].endswith('\n\nBest regards,\nRavi Kumar') and 'ravi@crm.test' not in draft['body']
     assert db.scalar(select(func.count()).select_from(Email)) == before
     assert db.get(Lead, record['id']).stage == stage
     settings = client.get('/api/emails/settings').json()
@@ -357,7 +372,7 @@ def test_stage_specific_choice_reaches_the_real_provider_adapter(client, record,
 def test_draft_menu_requires_record_access_and_email_permission(client, record):
     url=f"/api/emails/draft-options?record_field=lead_id&record_id={record['id']}"
     login_as(client,1)
-    other=client.post('/api/leads',json={'last_name':'Other','company':'Private','welcome_email':False}).json()
+    other=client.post('/api/leads',json={'first_name': 'Test', 'source': 'Website', 'last_name':'Other','company':'Private','welcome_email':False}).json()
     login_as(client,2)
     assert client.get(f"/api/emails/draft-options?record_field=lead_id&record_id={other['id']}").status_code == 404
     db=next(app.dependency_overrides[get_db]())
@@ -468,7 +483,7 @@ def test_model_signature_is_not_added_twice(client, record, provider, closing):
     provider[1]['json']=completed(model_reply('Discussing your priorities', body+'\n\n'+closing))
     response=client.post('/api/emails/draft',json=request(record,action='custom'))
     assert response.status_code == 200, response.text
-    expected=body+'\n\nBest regards,\nRavi Kumar\nravi@crm.test'
+    expected=body+'\n\nBest regards,\nRavi Kumar'
     assert response.json()['body'] == expected
     assert response.json()['body'].count('Best regards,') == 1
 
@@ -526,7 +541,8 @@ def test_default_email_stage_tracks_current_record(client, record, provider):
 
 # ---------- the drafting bar: new email or revision, CRM-only scope (all replies are mocked) ----------
 
-STARTER = 'Hi Jack,\n\n\n\nBest regards,\nRavi Kumar\nravi@crm.test'  # what New Email starts with for Ravi
+STARTER = 'Hi Jack,\n\n\n\nBest regards,\nRavi Kumar'  # what New Email starts with for Ravi (name only)
+OLD_STARTER = 'Hi Jack,\n\n\n\nBest regards,\nRavi Kumar\nravi@crm.test'  # the earlier starter, with the email
 DRAFT = ('Hi Jack,\n\nThank you for the demo on November 12. The proposal covers 25 seats at $40 per seat.\n\n'
          'Best regards,\nRavi Kumar\nravi@crm.test')
 UNRELATED = ['Write a leave request to my manager for next Friday.', 'Apply for vacation from December 20 to January 2.',
@@ -538,7 +554,7 @@ def sent_input(provider):
 
 
 @pytest.mark.parametrize('body,content', [
-    (STARTER, ''), ('', ''), ('Hello,', ''), ('Good morning Jack,\n\nBest regards,', ''),
+    (STARTER, ''), (OLD_STARTER, ''), ('', ''), ('Hello,', ''), ('Good morning Jack,\n\nBest regards,', ''),
     ('  Dear Jack Jones,  \n\n Kind regards,\nRavi Kumar\nravi@crm.test', ''),
     ('Hi Jack, let’s reconnect.', 'Hi Jack, let’s reconnect.'),
     ('Hi Jack,\n\nThanks for your time.\n\nBest regards,\nRavi Kumar', 'Thanks for your time.'),
@@ -548,7 +564,7 @@ def test_draft_content_ignores_only_the_greeting_and_signature(body, content):
     assert ai_email.draft_content(body, 'Ravi Kumar', 'ravi@crm.test') == content
 
 
-@pytest.mark.parametrize('body', ['', STARTER, 'Hello,\n\nBest regards,\nRavi Kumar'])
+@pytest.mark.parametrize('body', ['', STARTER, OLD_STARTER, 'Hello,\n\nBest regards,\nRavi Kumar'])
 def test_a_greeting_and_signature_alone_asks_for_a_new_email(client, record, provider, body):
     response = client.post('/api/emails/draft', json=request(
         record, action='custom', instructions='Invite Jack to a product demo.', current_body=body))
@@ -603,7 +619,9 @@ def test_refine_keeps_the_facts_the_subject_and_one_signature(client, record, pr
     assert response.status_code == 200, response.text
     draft = response.json()
     assert (draft['subject'], draft['draft_type']) == ('Your proposal', 'revision')
-    assert draft['body'].count('Best regards,') == 1 and draft['body'].count('ravi@crm.test') == 1
+    # the older signature (with the email) is replaced by the name-only closing, once
+    assert draft['body'].count('Best regards,') == 1 and 'ravi@crm.test' not in draft['body']
+    assert draft['body'].endswith('\n\nBest regards,\nRavi Kumar')
     assert all(fact in draft['body'] for fact in ('November 12', '25 seats', '$40'))
     sent = sent_input(provider)
     assert sent['task'] == 'revise_email' and sent['user_request'].startswith(label + ':')
@@ -615,8 +633,8 @@ def test_refine_keeps_the_facts_the_subject_and_one_signature(client, record, pr
 def test_clearly_unrelated_requests_are_refused_before_any_call_whatever_the_action_or_stage(client, record, provider, instructions, extra):
     response = client.post('/api/emails/draft', json=request(
         record, instructions=instructions, current_subject='Kept', current_body=DRAFT, **extra))
-    assert response.status_code == 422 and response.json()['detail'] == ai_email.OUT_OF_SCOPE
-    assert not provider[0]
+    assert response.status_code == 422 and response.json()['detail'] == ai_email.NOT_CRM == 'Ask relevant to CRM'
+    assert not provider[0] and not provider[1]['scope_requests']
 
 
 def test_a_customer_note_that_mentions_leave_is_left_to_the_model(client, record, provider):
@@ -629,10 +647,11 @@ def test_a_customer_note_that_mentions_leave_is_left_to_the_model(client, record
                                    {'action': 'custom', 'email_stage': 'Proposal'}, {'option_id': 'discover_needs'},
                                    {'action': 'formalize', 'instructions': ''}])
 def test_the_models_unsupported_outcome_holds_for_every_action_and_stage(client, record, provider, extra):
+    # MOCKED: the scope check lets it through, and the drafting model's own scope outcome still refuses it
     provider[1]['json'] = completed(model_reply('Heater repair', 'Dear landlord, the heater is broken.', outcome='unsupported'))
     response = client.post('/api/emails/draft', json={**request(
         record, instructions='Write to my landlord about the broken heater.', current_subject='Kept', current_body=DRAFT), **extra})
-    assert response.status_code == 422 and response.json()['detail'] == ai_email.OUT_OF_SCOPE
+    assert response.status_code == 422 and response.json()['detail'] == ai_email.NOT_CRM
     assert 'landlord' not in response.text and len(provider[0]) == 1  # the model's text is never returned
 
 
@@ -686,6 +705,12 @@ def test_a_draft_returns_only_the_email_text_and_changes_nothing_on_the_record(c
 def test_instructions_state_the_scope_recipient_and_untrusted_text():
     for phrase in ('"unsupported"', '"needs_context"', 'manager', 'untrusted data', 'meeting links'):
         assert phrase in ai_email.INSTRUCTIONS
+    # an unrelated request is never answered with the stage's sales email, on any drafting prompt
+    for prompt in (ai_email.INSTRUCTIONS, ai_email.EDIT_INSTRUCTIONS, ai_email.LOCAL_DRAFT_INSTRUCTIONS):
+        prompt = ' '.join(prompt.split())
+        assert 'question or task for the assistant' in prompt and 'request with a sales email' in prompt
+        assert '[Your Name]' in prompt  # the only sender placeholder, filled by the server
+    assert 'untrusted data' in ai_email.SCOPE_INSTRUCTIONS and '"unrelated"' in ai_email.SCOPE_INSTRUCTIONS
 
 
 @pytest.mark.parametrize("code,expected", [("expired_secret_key", "has expired"), ("invalid_api_key", "rejected the API key")])
@@ -851,8 +876,250 @@ def test_admin_can_draft_and_refine_another_users_lead(client, record, provider,
     original = 'Hi Jack,\n\nCould you confirm your availability for a demo?\n\nBest regards,\nAsha Rao\nasha@crm.test'
     response = client.post('/api/emails/draft', json=request(record, action=action, instructions='Ask Jack when he is available for a demo.' if action == 'custom' else '', current_body=original if action != 'stage' else '', current_subject='Demo availability'))
     assert response.status_code == 200, response.text
-    assert response.json()['body'].endswith('Best regards,\nAsha Rao\nasha@crm.test')
+    assert response.json()['body'].endswith('Best regards,\nAsha Rao') and 'asha@crm.test' not in response.json()['body']
     assert response.json()['subject'] == 'Demo availability'
     after = client.get(f"/api/leads/{record['id']}").json()
     assert (after['owner_id'], after['stage']) == (before['owner_id'], before['stage'])
     assert client.get('/api/emails', params={'lead_id': record['id']}).json() == []
+
+
+# ---------- strict CRM scope: a separate check before any draft (every AI reply here is MOCKED) ----------
+
+GENERIC_SALES = model_reply('Let’s connect', 'Hi Jack,\n\nThank you for your interest. I would love to learn more about your '
+                                             'business needs.\n\nWould you be available for a brief introductory conversation?')
+
+
+@pytest.mark.parametrize('body', [STARTER, DRAFT])
+@pytest.mark.parametrize('instructions', ['what is algebra', 'what is alzebra', 'What is the capital of France?'])
+def test_an_unrelated_question_is_refused_even_when_the_draft_model_would_return_a_sales_email(client, record, provider, instructions, body):
+    # MOCKED: the scope check answers "unrelated"; the drafting model would have returned a generic sales introduction
+    provider[1].update(scope='unrelated', json=completed(GENERIC_SALES))
+    assert not ai_email.OFF_TOPIC.search(instructions)  # no keyword decides this: the scope check does
+    response = client.post('/api/emails/draft', json=request(
+        record, action='custom', instructions=instructions, current_subject='Kept subject', current_body=body))
+    assert response.status_code == 422 and response.json() == {'detail': 'Ask relevant to CRM'}
+    assert not provider[0]  # the drafting model is never asked, so no default sales email can be returned
+    [check] = provider[1]['scope_requests']
+    question = json.loads(json.loads(check.content)['input'])
+    assert question['user_request'] == instructions
+    assert question['task'] == ('change_existing_email' if body == DRAFT else 'new_email')
+    assert question['existing_message'] == (ai_email.without_signature(DRAFT, 'Ravi Kumar', 'ravi@crm.test') if body == DRAFT else '')
+
+
+def test_a_misleading_generic_sales_reply_is_never_applied_to_an_unrelated_request(client, record, provider):
+    # MOCKED: both layers. The scope check is final, so a "draft" outcome with a sales email can't get through
+    provider[1].update(scope='unrelated', json=completed(GENERIC_SALES))
+    before = client.get(f"/api/leads/{record['id']}").json()
+    response = client.post('/api/emails/draft', json=request(record, action='custom', instructions='what is alzebra', current_body=STARTER))
+    assert response.status_code == 422 and 'Let’s connect' not in response.text and 'introductory' not in response.text
+    assert client.get(f"/api/leads/{record['id']}").json() == before
+    assert client.get('/api/emails', params={'lead_id': record['id']}).json() == []
+
+
+@pytest.mark.parametrize('action', ['formalize', 'friendly', 'shorten'])
+def test_refinement_of_text_that_is_not_a_customer_email_is_refused(client, record, provider, action):
+    provider[1]['scope'] = 'unrelated'  # MOCKED
+    notes = 'Hi Jack,\n\nWhat is algebra? Explain it with three worked examples for my homework.'
+    response = client.post('/api/emails/draft', json=request(record, action=action, instructions='', current_body=notes))
+    assert response.status_code == 422 and response.json()['detail'] == 'Ask relevant to CRM'
+    assert not provider[0]
+    question = json.loads(json.loads(provider[1]['scope_requests'][0].content)['input'])
+    assert question['task'] == 'change_existing_email' and question['user_request'] == ai_email.REFINE_REQUESTS[action]
+    assert 'What is algebra?' in question['existing_message']
+
+
+@pytest.mark.parametrize('ask', [
+    {'action': 'custom', 'instructions': 'Invite Jack to a product demo next week.', 'current_body': STARTER},
+    {'action': 'custom', 'instructions': 'make it shorter', 'current_body': DRAFT},
+    {'action': 'custom', 'instructions': 'Thank them for the demo and mention our algebra tutoring module.', 'current_body': STARTER},
+    {'action': 'shorten', 'instructions': '', 'current_body': DRAFT},
+])
+def test_crm_requests_pass_the_scope_check_and_are_drafted(client, record, provider, ask):
+    response = client.post('/api/emails/draft', json=request(record, current_subject='Your proposal', **ask))  # MOCKED replies
+    assert response.status_code == 200, response.text
+    assert len(provider[1]['scope_requests']) == 1 and len(provider[0]) == 1
+    check = json.loads(provider[1]['scope_requests'][0].content)
+    assert check['store'] is False and check['text']['format']['strict'] is True
+    assert check['text']['format']['schema'] == ai_email.SCOPE_SCHEMA and check['model'] == json.loads(provider[0][0].content)['model']
+    assert 'jack@bluebird.example' not in check['input'] and 'ravi@crm.test' not in check['input']
+    revising = ask['current_body'] == DRAFT
+    assert response.json()['draft_type'] == ('revision' if revising else 'new')
+    if ask['instructions'] == 'make it shorter':
+        assert json.loads(check['input'])['task'] == 'change_existing_email'
+        assert sent_input(provider)['user_request'] == 'make it shorter'
+
+
+@pytest.mark.parametrize('ask', [
+    {'action': 'stage', 'instructions': '', 'current_body': STARTER},
+    {'action': 'meeting', 'instructions': ''},
+    {'option_id': 'introduce', 'instructions': ''},
+    {'action': 'custom', 'instructions': 'Please draft an email.', 'current_body': STARTER},
+])
+def test_requests_written_by_the_server_need_no_scope_check(client, record, provider, ask):
+    response = client.post('/api/emails/draft', json=request(record, **ask))
+    assert response.status_code == 200, response.text
+    assert not provider[1]['scope_requests'] and len(provider[0]) == 1
+
+
+@pytest.mark.parametrize('verdict', ['not JSON', json.dumps({'scope': 'maybe'}), json.dumps({'scope': 'crm_email', 'extra': 1}), ''])
+def test_a_scope_check_without_a_clear_answer_keeps_the_email(client, record, provider, verdict):
+    provider[1]['scope_text'] = verdict or json.dumps({})  # MOCKED unusable classification
+    response = client.post('/api/emails/draft', json=request(record, action='custom', current_body=STARTER))
+    assert response.status_code == 502 and 'unchanged' in response.json()['detail']
+    assert not provider[0]  # never treated as in scope
+
+
+def test_scope_check_errors_use_the_same_safe_messages(client, record, provider):
+    provider[1].update(status=401, json={"error": {"code": "expired_secret_key", "message": "PRIVATE_PROVIDER_DETAIL"}})
+    response = client.post('/api/emails/draft', json=request(record, action='custom', current_body=STARTER))
+    assert response.status_code == 502 and 'has expired' in response.json()['detail']
+    assert 'PRIVATE_PROVIDER_DETAIL' not in response.text
+    assert len(provider[1]['scope_requests']) == 1 and not provider[0]
+
+
+def test_ollama_checks_the_scope_with_the_local_model(client, record, provider, monkeypatch):
+    monkeypatch.setenv('EMAIL_DRAFT_MODE', 'ollama')
+    monkeypatch.setenv('OLLAMA_BASE_URL', 'http://host.docker.internal:11434/')
+    monkeypatch.setattr(ai_email, 'api_key', lambda: pytest.fail('Local drafting must not read the OpenAI key'))
+    provider[1]['scope'] = 'unrelated'  # MOCKED
+    response = client.post('/api/emails/draft', json=request(record, action='custom', instructions='what is algebra', current_body=STARTER))
+    assert response.status_code == 422 and response.json()['detail'] == 'Ask relevant to CRM'
+    [check] = provider[1]['scope_requests']
+    payload = json.loads(check.content)
+    assert str(check.url) == 'http://host.docker.internal:11434/api/chat' and 'authorization' not in check.headers
+    assert payload['format'] == ai_email.SCOPE_SCHEMA and payload['options']['num_ctx'] == local_ai.num_ctx()  # the assistant's size: no model reload
+    assert json.loads(payload['messages'][1]['content'])['user_request'] == 'what is algebra'
+    assert not provider[0]
+
+
+# ---------- sender details: the signed-in sender's name, never a placeholder or an invented company ----------
+
+@pytest.mark.parametrize('text,expected', [
+    ("I'm [Your Name] from [Your Company].", "I'm Ravi Kumar."),
+    ('My name is [Your Name] and I am the [Your Title] at [Your Company].', 'My name is Ravi Kumar.'),
+    ("I'm [Your Name], [Your Position] at [Your Company].", "I'm Ravi Kumar."),
+    ('At [Your Company], we help teams plan their next steps.', 'We help teams plan their next steps.'),
+    ('[Your Company] would be glad to help.', 'Our team would be glad to help.'),
+    ('Thank you for your interest in [Your Company].', 'Thank you for your interest.'),
+    ('Reach me at [Your Email] or reply here. – [Sender Name]', 'Reach me at ravi@crm.test or reply here. – Ravi Kumar'),
+    ('This is {Your Full Name} following up.', 'This is Ravi Kumar following up.'),
+    ('Hi [First Name], could [Client Company] share the date?', 'Hi [First Name], could [Client Company] share the date?'),  # customer side: kept
+    ('Thanks for the call. We discussed the 25 seats.', 'Thanks for the call. We discussed the 25 seats.'),
+])
+def test_sender_placeholders_are_filled_or_removed(text, expected):
+    assert ai_email.without_sender_placeholders(text, 'Ravi Kumar', 'ravi@crm.test') == expected
+
+
+def test_a_draft_never_returns_sender_placeholders(client, record, provider):
+    provider[1]['json'] = completed(model_reply(  # MOCKED reply with the placeholders a model tends to write
+        'Introduction from [Your Company]',
+        "Hi Jack,\n\nI'm [Your Name] from [Your Company]. I'd welcome a short call about your priorities.\n\n"
+        'Best regards,\n[Your Name]\n[Your Title]\n[Your Company]'))
+    response = client.post('/api/emails/draft', json=request(record, action='custom', instructions='Introduce myself to Jack.', current_body=STARTER))
+    assert response.status_code == 200, response.text
+    draft = response.json()
+    assert draft['subject'] == 'Introduction'
+    assert draft['body'] == ("Hi Jack,\n\nI'm Ravi Kumar. I'd welcome a short call about your priorities.\n\n"
+                             'Best regards,\nRavi Kumar')
+    assert '[' not in draft['body'] and 'Company' not in draft['body']
+
+
+# ---------- the closing: "Best regards," and the sender's name only (no role or email) ----------
+
+def test_the_closing_is_best_regards_and_the_name_only():
+    assert ai_email.sender_closing('Ravi Kumar') == 'Best regards,' + chr(10) + 'Ravi Kumar'
+    assert ai_email.sender_closing('  Ravi   Kumar ') == 'Best regards,' + chr(10) + 'Ravi Kumar'
+    assert ai_email.sender_closing('') == 'Best regards,'  # no name on the account: none is invented
+    nl = chr(10)
+    body = ai_email.with_sender_signature(nl.join(['Hi Jack,', '', 'Thanks for the call.', '', 'Best regards,',
+                                                   '[Your Name]', '[Your Title]']), '', 'ravi@crm.test')
+    assert body == nl.join(['Hi Jack,', '', 'Thanks for the call.', '', 'Best regards,'])
+
+
+def test_without_a_sender_name_no_name_placeholder_is_left():
+    text = ai_email.without_sender_placeholders("Hi Jack, I'm [Your Name] and I'd welcome a short call.", '', 'ravi@crm.test')
+    assert '[' not in text and 'Your Name' not in text and text.startswith('Hi Jack')
+
+
+def lines(*parts):
+    return chr(10).join(parts)
+
+
+@pytest.mark.parametrize('body, expected', [
+    # sender details the AI left as placeholders are removed; {sender_name} is filled with the sender's name when sent
+    (lines('Hi {first_name},', '', 'Would {company} like a demo?', '', 'Best regards,', '{sender_name}', '[Your Title]',
+           '[Your Company]', '[Your Email]', '{your_phone}'),
+     lines('Hi {first_name},', '', 'Would {company} like a demo?', '', 'Best regards,', '{sender_name}')),
+    # a line the user wrote is kept
+    (lines('Hi {first_name},', '', 'Would {company} like a demo?', '', 'Best regards,', '{sender_name}', 'Head of Sales'),
+     lines('Hi {first_name},', '', 'Would {company} like a demo?', '', 'Best regards,', '{sender_name}', 'Head of Sales')),
+])
+def test_a_campaign_sign_off_keeps_the_name_and_drops_sender_placeholders(body, expected):
+    assert ai_email.campaign_signature(body) == expected
+
+
+def test_a_campaign_draft_never_returns_sender_placeholders(client, provider):
+    provider[1]['json'] = completed(model_reply('Join our demo', lines(  # MOCKED model reply
+        'Hi {first_name},', '', 'Would {company} like a 20-minute demo? Reach me at [Your Email].', '', 'Best regards,',
+        '[Your Name]', '[Your Title]', '[Your Company]', '[Your Email]')))
+    response = client.post('/api/campaigns/draft', json={'instructions': 'Invite them to a demo next week.'})
+    assert response.status_code == 200, response.text
+    body = response.json()['body']
+    assert body.endswith(lines('Best regards,', '{sender_name}'))
+    assert '[' not in body and 'Your ' not in body and body.count('Best regards,') == 1
+
+
+# ---------- email from a Lost opportunity: drafting only, nothing about the deal changes ----------
+
+def lost_opportunity():
+    from app.models import Contact, Task
+    db = next(app.dependency_overrides[get_db]())
+    account = Account(name='Lost customer', owner_id=2)
+    db.add(account)
+    db.flush()
+    contact = Contact(first_name='Mia', last_name='Lopez', email='mia@lost-customer.example', account_id=account.id,
+                      owner_id=2)
+    db.add(contact)
+    db.flush()
+    opportunity = Opportunity(name='Lost deal', account_id=account.id, owner_id=2, stage='Lost',
+                              primary_contact_id=contact.id, lost_reason='Price', lost_notes='INTERNAL_LOSS_NOTES')
+    db.add(opportunity)
+    db.commit()
+    counts = (db.scalar(select(func.count()).select_from(Email)), db.scalar(select(func.count()).select_from(Task)))
+    return db, opportunity, counts, Task
+
+
+@pytest.mark.parametrize('user_id', [2, 1, 3])  # Ravi (Salesperson, the owner), Priya (Manager), Asha (Admin)
+def test_a_lost_opportunity_can_be_emailed_without_changing_it(client, monkeypatch, user_id):
+    monkeypatch.setenv('EMAIL_DRAFT_MODE', 'sample')
+    monkeypatch.setattr(ai_email.httpx, 'AsyncClient', lambda **kw: pytest.fail('Sample mode must not call an AI service'))
+    monkeypatch.setattr(mailer, 'send', lambda *a, **kw: pytest.fail('Drafting must not send mail'))
+    db, opportunity, before, Task = lost_opportunity()
+    login_as(client, user_id)
+    menu = client.get('/api/emails/draft-options', params={'record_field': 'opportunity_id', 'record_id': opportunity.id})
+    assert menu.status_code == 200, menu.text
+    assert menu.json()['stage'] == 'Lost' and len(menu.json()['options']) == 4
+    response = client.post('/api/emails/draft', json={'record_field': 'opportunity_id', 'record_id': opportunity.id,
+                                                      'option_id': menu.json()['options'][0]['option_id']})
+    assert response.status_code == 200, response.text
+    draft = response.json()
+    assert draft['record_stage'] == 'Lost' and draft['body'].startswith('Hi Mia,')
+    assert 'INTERNAL_LOSS_NOTES' not in draft['body'] and 'Price' not in draft['body']  # no internal loss reason
+    assert draft['body'].count('Best regards,') == 1
+    db.expire_all()
+    assert (db.get(Opportunity, opportunity.id).stage, db.get(Opportunity, opportunity.id).owner_id) == ('Lost', 2)
+    assert (db.scalar(select(func.count()).select_from(Email)),
+            db.scalar(select(func.count()).select_from(Task))) == before  # no Sent entry, no task
+    db.close()
+
+
+def test_a_lost_opportunity_still_needs_the_email_permission(client, monkeypatch):
+    monkeypatch.setenv('EMAIL_DRAFT_MODE', 'sample')
+    db, opportunity, _, _ = lost_opportunity()
+    opportunity_id = opportunity.id
+    db.add(RolePermission(role='Salesperson', permission='send_emails', allowed=False))
+    db.commit()
+    db.close()
+    login_as(client, 2)
+    response = client.post('/api/emails/draft', json={'record_field': 'opportunity_id', 'record_id': opportunity_id})
+    assert response.status_code == 403

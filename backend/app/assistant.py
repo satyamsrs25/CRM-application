@@ -12,10 +12,24 @@ How it works
   carries a "pending" action and the user clicks Confirm (POST /api/assistant/confirm) before anything happens.
 
 Settings (.env)
-  OPENAI_API_KEY    required to turn the assistant on
-  OPENAI_MODEL      default gpt-4o-mini
-  OPENAI_BASE_URL   default https://api.openai.com/v1 (any OpenAI-compatible endpoint)
+  OpenAI (or any OpenAI-compatible endpoint):
+    OPENAI_API_KEY    turns the assistant on
+    OPENAI_MODEL      default gpt-4o-mini
+    OPENAI_BASE_URL   default https://api.openai.com/v1
+  An open-source model with Ollama (Qwen, Llama, Mistral, Granite...), no API key needed:
+    OLLAMA_MODEL      turns the assistant on, e.g. qwen3.5:9b or llama3.1:8b (must match `ollama list`; it must
+                      support tools)
+    OLLAMA_BASE_URL   default http://host.docker.internal:11434 (the same one email drafting uses)
+    OLLAMA_NUM_CTX    the model's context window, default 16384 (the CRM's tools alone are about 6,000 tokens:
+                      Ollama's small default would cut them off)
+    OLLAMA_KEEP_ALIVE default 30m (keeps the model loaded between messages)
+  An open-source model on any OpenAI-compatible server (vLLM, LM Studio, llama.cpp, LocalAI, TGI...):
+    LLM_BASE_URL, LLM_MODEL (a model with tool calling), LLM_API_KEY (only if the server needs one): see
+    app/local_ai.py
+  ASSISTANT_PROVIDER  openai, ollama or openai_compatible (default: openai if OPENAI_API_KEY is set, otherwise
+                      ollama if OLLAMA_MODEL is set, otherwise openai_compatible if LLM_BASE_URL is set)
 """
+import contextvars
 import json
 import logging
 import os
@@ -26,34 +40,65 @@ from decimal import Decimal
 import httpx
 from fastapi import HTTPException
 from pydantic import BaseModel, ValidationError
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app import schemas
-from app.assistant_reports import PERIODS, crm_report
-from app.constants import (LEAD_FLOW, LEAD_STAGES, OPPORTUNITY_FLOW, OPPORTUNITY_STAGES, REVISIT_REASONS,
-                           UNQUALIFIED_REASONS)
+from app import local_ai, schemas
+from app.assistant_reports import PERIODS, assignment_report, crm_report, deleted_leads_report
+from app.constants import (CURRENCIES, LEAD_FLOW, LEAD_SOURCE_DETAIL_MAX, LEAD_SOURCES, LEAD_STAGES, OPPORTUNITY_FLOW,
+                           OPPORTUNITY_STAGES, REVISIT_REASONS, UNQUALIFIED_REASONS)
 from app.models import Lead, User
 from app.routers import accounts, activity, home, leads, opportunities, tasks
+from app.routers.deleted_leads import RESTORED_NOTE
 from app.security import acting_user
-from app.services import log_activity
+from app.services import BUSINESS_TIMEZONE, demo_input, log_activity
 
 log = logging.getLogger("crm.assistant")
-MAX_STEPS = 10         # model <-> tool round trips per message
+MAX_STEPS = max(2, int(os.getenv("ASSISTANT_MAX_STEPS", "10") or 10))  # model <-> tool round trips per message
+# True only for the last step: the model gets no tools and must answer in words with what it already found
+_final_answer = contextvars.ContextVar("assistant_final_answer", default=False)
+FINAL_ANSWER_NUDGE = ("You have used all your tool steps. Do not call any more tools. Answer the user now, in words, "
+                      "using only the tool results above. If something could not be found or done, say so plainly.")
+REPEAT_CALL = ("You already ran this exact call in this conversation turn and its result is above. Do not repeat it: use "
+               "that result and answer the user now.")
 MAX_LIST = 25          # rows a list tool returns to the model
 MAX_USER_CHARS = 90_000  # a message with pasted details or attached files' text (kept whole in the history)
-MAX_TOOL_CHARS = 12_000  # a tool result the model reads
+MAX_TOOL_CHARS = int(os.getenv("ASSISTANT_MAX_TOOL_CHARS", "12000") or 12000)  # a tool result the model reads
+# a model server with a small context window (e.g. a gateway to a local model) stalls on long prompts: set
+# ASSISTANT_MAX_TOOL_CHARS=1500 and ASSISTANT_COMPACT_TOOLS=true in .env to send less
 
 
 def settings() -> dict:
+    """Which model the assistant uses: OpenAI (OPENAI_API_KEY) or a local Ollama model (OLLAMA_MODEL)."""
+    key = os.getenv("OPENAI_API_KEY", "").strip()
+    local_model = local_ai.assistant_model()
+    chosen = os.getenv("ASSISTANT_PROVIDER", "").strip().lower()
+    if chosen in ("openai", "ollama", "openai_compatible"):
+        provider = chosen
+    else:
+        provider = ("openai" if key else "ollama" if local_model else
+                    "openai_compatible" if local_ai.llm_base_url() else "openai")
+    if provider == "ollama":
+        return {
+            "provider": "ollama", "key": "", "model": local_model, "base_url": local_ai.base_url(),
+        }
+    if provider == "openai_compatible":
+        return {"provider": "openai_compatible", "key": local_ai.llm_api_key(), "model": local_ai.llm_model(),
+                "base_url": local_ai.llm_base_url()}
     return {
-        "key": os.getenv("OPENAI_API_KEY", "").strip(),
+        "provider": "openai", "key": key,
         "model": os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini",
         "base_url": os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/"),
     }
 
 
 def enabled() -> bool:
-    return bool(settings()["key"])
+    cfg = settings()
+    if cfg["provider"] == "ollama":
+        return bool(cfg["model"])
+    if cfg["provider"] == "openai_compatible":
+        return bool(cfg["model"] and cfg["base_url"])
+    return bool(cfg["key"])
 
 
 # ---------- tool definitions (what the model can ask for) ----------
@@ -82,12 +127,24 @@ TASK_ARGS = {
     "task_description": S,
 }
 TASK_REQUIRED = ["task_title", "task_due_date"]
+CURRENCY = {"type": "string", "enum": CURRENCIES, "description": "Currency of the amount (default USD)"}
 LEAD_FIELDS = {
     "salutation": {"type": "string", "enum": ["Mr.", "Ms.", "Mrs.", "Dr.", "Prof."]},
-    "first_name": S, "last_name": S, "company": S, "title": S, "industry": S, "email": S, "phone": S,
-    "source": {"type": "string", "enum": ["Website", "Referral", "Phone", "Email", "Event", "Social Media", "Other"]},
-    "location": S, "linkedin_url": S, "company_website": S, "company_linkedin_url": S,
-    "annual_revenue": {"type": "number", "description": "Turnover in USD"},
+    "first_name": S, "last_name": S, "company": S, "title": S, "industry": S, "email": S,
+    "phone": {"type": "string", "description": "Optional. Checked like the New Lead form: for phone_country, or with its "
+              "own +country code (otherwise for IN, India)"},
+    "phone_country": {"type": "string", "description": "The lead's Region: two-letter country of the phone, e.g. IN, US, "
+                      "CA (saved; leave it out unless the user said it)"},
+    "confirm_shared_phone": {"type": "boolean", "description": "Only after the tool said the phone is on other records "
+                             "and the user confirmed it is a shared business number"},
+    "source": {"type": "string", "enum": [s for s in LEAD_SOURCES if s != "Upload"],  # Upload: bulk upload only
+               "description": "Lead Source. LinkedIn needs linkedin_url; Other needs source_detail"},
+    "source_detail": {"type": "string", "description": "What the source is, when source is Other (the user's words, "
+                      f"at most {LEAD_SOURCE_DETAIL_MAX} characters)"},
+    "location": S, "linkedin_url": {"type": "string", "description": "The person's LinkedIn Profile URL"},
+    "company_website": S, "company_linkedin_url": S,
+    "annual_revenue": {"type": "number", "description": "Turnover, in the lead's currency"},
+    "currency": CURRENCY,
     "employees": {"type": "integer", "description": "Headcount"},
 }
 LOST = {"type": "string", "enum": ["Price", "Competitor", "No response", "No budget", "Not interested", "Other"]}
@@ -113,34 +170,62 @@ TOOLS = [
     _tool("crm_report", "Exact statistics and reports counted in the database: leads created / converted / lost, "
           "conversion rate, opportunities created / won / lost with amounts, win rate, average deal, pipeline by "
           "stage, won by owner, lost reasons, biggest open deals, tasks open / overdue / completed. Use it for EVERY "
-          "number, total, rate or comparison (never count from list results, which are capped).", {
+          "number, total, rate or comparison (never count from list results, which are capped). It has no "
+          "assignment counts: use assignment_report for leads assigned from the Unassigned Pool.", {
               "period": {"type": "string", "enum": PERIODS, "description": "Default all_time"},
               "date_from": DATE, "date_to": DATE,
               "owner_name": {"type": "string", "description": "Only this user's records"}}),
+    _tool("assignment_report", "Exact counts of leads ASSIGNED from the Unassigned Pool (unassigned leads given to a "
+          "person with Assign, for one lead or several selected leads, or by approving a request), counted from each "
+          "lead's Transfer History by WHEN they were assigned, in IST days. Use it for every question about "
+          "assignments: 'how many unassigned leads were assigned today', 'how many did I assign', 'how many were "
+          "assigned to Sai on 20 Nov'. Never answer these from crm_report (its created counts are leads created). "
+          "Transfers between owners are not counted.", {
+              "period": {"type": "string", "enum": PERIODS, "description": "Default all_time; 'today' is today in IST"},
+              "date_from": DATE, "date_to": DATE,
+              "assigned_to_name": {"type": "string", "description": "Only assignments to this user"},
+              "assigned_by_me": {"type": "boolean", "description": "Only assignments the signed-in user made "
+                                 "('how many did I assign', or 'how many did you assign' asked about the user's own work)"},
+              "assigned_by_name": {"type": "string", "description": "Only assignments made by this user"}}),
+    _tool("deleted_leads_report", "Deleted and restored leads (Leads > Deleted Leads): which leads were RESTORED "
+          "(back to the Unassigned Pool), by whom and when, and which deleted leads are still waiting in Deleted Leads "
+          "(restorable for 90 days, with the days left), in IST days. Use it for every question about deleted or "
+          "restored leads ('which leads were restored today', 'who restored Ana', 'what is in Deleted Leads').", {
+              "period": {"type": "string", "enum": PERIODS, "description": "Default all_time; 'today' is today in IST"},
+              "date_from": DATE, "date_to": DATE}),
     _tool("list_accounts", "List accounts (companies) the user can see.", {"search": S}),
     _tool("get_account", "One account with its contacts and opportunities.", {"account_id": I}, ["account_id"]),
     _tool("list_contacts", "List contacts (people at accounts).", {"search": S, "account_id": I}),
-    _tool("create_account", "Create an account (company) without a lead. Industry and phone are required: take them "
-          "from what the user gave, otherwise ask; never make them up.", {
-        "name": S, "industry": S, "phone": S, "website": S, "address": S}, ["name", "industry", "phone"]),
-    _tool("create_contact", "Add a contact (person) to an account. Email and phone are required: take them from what "
-          "the user gave, otherwise ask; never make them up.", {
+    _tool("create_account", "Create an account (company) without a lead. Account Name and Industry are required "
+          "(Website and Company LinkedIn URL are optional): take them from what the user gave, otherwise ask; never make "
+          "them up.", {
+        "name": S, "industry": S, "website": S, "linkedin_url": {"type": "string", "description": "The company's "
+        "LinkedIn page"}, "address": S}, ["name", "industry"]),
+    _tool("create_contact", "Add a contact (person) to an account. First Name and Email are required; Last Name, Phone "
+          "(with phone_country, the Region) and the person's LinkedIn Profile URL are optional. Take them from what the user gave, otherwise ask; never "
+          "make them up.", {
         "account_id": I, "salutation": LEAD_FIELDS["salutation"], "first_name": S, "last_name": S, "job_title": S,
-        "email": S, "phone": S}, ["account_id", "last_name", "email", "phone"]),
+        "email": S, "phone": {"type": "string", "description": "Optional. Checked for phone_country (default IN, India) unless it starts with + and its country code"}, "phone_country": {"type": "string", "description": "The contact's Region: two-letter country of the phone, e.g. IN, US, CA (saved; leave it out unless the user said it; the phone is then checked for IN)"}, "linkedin_url": {"type": "string", "description": "The person's LinkedIn profile "
+        "(linkedin.com/in/...)"}}, ["account_id", "first_name", "email"]),
     _tool("create_opportunity", "Create a new opportunity directly (without converting a lead). Give the account "
           "(account_id, or account_name: an existing account with that company name is reused) and the contact "
-          "(contact_id, or contact_last_name and the rest: an existing contact with that email or name is reused). "
+          "(contact_id, or a new contact's contact_first_name and contact_email, which are required, and an optional "
+          "contact_last_name, like New Contact: an existing contact with that email or name is reused). "
           "The same open opportunity for the same person and company can't be created twice.", {
               "name": {"type": "string", "description": "Opportunity name"}, "account_id": I, "account_name": S,
               "contact_id": I, "contact_first_name": S, "contact_last_name": S, "contact_email": S, "contact_title": S,
-              "contact_phone": S, "amount": N, "close_date": DATE,
+              "contact_phone": {"type": "string", "description": "Optional. Checked for contact_phone_country (default "
+                                "IN) unless it starts with + and its country code"},
+              "contact_phone_country": {"type": "string", "description": "The new contact's Region: two-letter country of contact_phone (saved; leave it out unless the user said it)"},
+              "contact_linkedin_url": {"type": "string", "description": "The new contact's LinkedIn profile"},
+              "amount": N, "currency": CURRENCY, "close_date": DATE,
               "owner_name": {"type": "string", "description": "Only when the user names another owner"},
               "note": {"type": "string", "description": "Required: why the opportunity is opened, in the user's own "
                        "words (take them from what the user said; ask only if they gave no reason)."},
               **TASK_ARGS}, ["name", "note", *TASK_REQUIRED]),
     _tool("update_opportunity", "Change an opportunity's name, amount, close date, contact or discovery details "
           "(not its stage or owner).", {
-              "opportunity_id": I, "name": S, "amount": N, "close_date": DATE, "primary_contact_id": I,
+              "opportunity_id": I, "name": S, "amount": N, "currency": CURRENCY, "close_date": DATE, "primary_contact_id": I,
               "discovery_needs": S, "discovery_budget": S, "discovery_decision_maker": S, "discovery_timeline": S},
           ["opportunity_id"]),
     _tool("update_task", "Change a task: reschedule it, rename it or change its priority or description.", {
@@ -148,11 +233,12 @@ TOOLS = [
         "description": S}, ["task_id"]),
     _tool("reopen_lead", "Bring an Unqualified lead back to New.", {"lead_id": I, "note": NOTE, **TASK_ARGS},
           ["lead_id", "note", *TASK_REQUIRED]),
-    _tool("create_lead", "Create a lead at stage New. Required, like the New Lead form: Last Name, Company, Email, "
-          "Company Website and Company LinkedIn URL (Lead Source defaults to Other). Take them from what the user gave; "
-          "ask only for the missing required ones, never make them up.", {
+    _tool("create_lead", "Create a lead at stage New. Required, like the New Lead form: First Name, Company, "
+          "Email and Lead Source (Last Name and Phone are optional); the LinkedIn Profile URL when the source is LinkedIn, and what the source is "
+          "(source_detail) when it is Other. Company Website and Company LinkedIn URL are optional. Take them from what "
+          "the user gave; ask only for the missing required ones, never make them up.", {
         **LEAD_FIELDS, "owner_name": {"type": "string", "description": "Only when the user names another owner"}},
-        ["last_name", "company", "email", "company_website", "company_linkedin_url"]),
+        ["first_name", "company", "email", "source"]),
     _tool("update_lead", "Change details of a lead (not its stage or owner).", {"lead_id": I, **LEAD_FIELDS}, ["lead_id"]),
     _tool("move_lead_stage", "Move a lead to New, Nurturing, Revisit or Demo. Demo needs demo_date; Revisit needs revisit_date and revisit_reason.", {
         "lead_id": I, "stage": {"type": "string", "enum": LEAD_FLOW}, "demo_date": DATE_TIME,
@@ -161,7 +247,7 @@ TOOLS = [
     _tool("reschedule_demo", "Move a booked demo to a new date and time (the lead stays at Demo).", {
         "lead_id": I, "new_date": DATE_TIME, "reason": S}, ["lead_id", "new_date"]),
     _tool("convert_lead", "Convert a lead into an account, contact and opportunity.", {
-        "lead_id": I, "note": CONVERSION_COMMENT, "opportunity_name": S, "amount": N, "close_date": DATE,
+        "lead_id": I, "note": CONVERSION_COMMENT, "opportunity_name": S, "amount": N, "currency": CURRENCY, "close_date": DATE,
         "completed_stages": COMPLETED, **TASK_ARGS}, ["lead_id", "note", *TASK_REQUIRED]),
     _tool("move_opportunity_stage", "Move an opportunity to Opportunity, Discovery or Proposal.", {
         "opportunity_id": I, "stage": {"type": "string", "enum": OPPORTUNITY_FLOW}, "note": NOTE,
@@ -212,11 +298,9 @@ TASK_MISSING = (f"{schemas.STAGE_TASK_REQUIRED} Ask the user for the task's subj
 # run: the model is told to ask the user for exactly those, in one question. (New account / contact: the API's own
 # checks already name the missing Industry, Phone or Email.)
 REQUIRED_FIELDS = {
-    "create_lead": [("last_name", "Last Name"), ("company", "Company"), ("email", "Email"),
-                    ("company_website", "Company Website"), ("company_linkedin_url", "Company LinkedIn URL")],
+    "create_lead": [("first_name", "First Name"), ("company", "Company"), ("email", "Email"), ("source", "Lead Source")],
     "create_task": [("title", "Subject"), ("due_date", "Due Date")],
-    "create_opportunity": [("name", "Opportunity Name"), (("account_id", "account_name"), "Account (company)"),
-                           (("contact_id", "contact_last_name"), "Contact Last Name")],
+    "create_opportunity": [("name", "Opportunity Name"), (("account_id", "account_name"), "Account (company)")],
 }
 
 
@@ -229,6 +313,14 @@ def missing_required(name: str, args: dict) -> list[str]:
     for keys, label in REQUIRED_FIELDS.get(name, []):
         if not any(given(k) for k in (keys if isinstance(keys, tuple) else (keys,))):
             missing.append(label)
+    if name == "create_lead":  # what the chosen Lead Source needs, as on the New Lead form
+        if args.get("source") == "LinkedIn" and not given("linkedin_url"):
+            missing.append("LinkedIn Profile URL")
+        if args.get("source") == "Other" and not given("source_detail"):
+            missing.append("Specify lead source")
+    if name == "create_opportunity" and not given("contact_id"):  # a new contact: the New Contact fields
+        missing += [label for key, label in (("contact_first_name", "Contact First Name"),
+                                             ("contact_email", "Contact Email")) if not given(key)]
     return missing
 
 
@@ -240,28 +332,44 @@ def required_message(missing: list[str]) -> str:
 # ---------- what each role is offered (the API still checks every call) ----------
 
 READ_TOOLS = {"search", "list_leads", "get_lead", "list_opportunities", "get_opportunity", "list_tasks", "list_users",
-              "pipeline_summary", "crm_report", "list_accounts", "get_account", "list_contacts"}
+              "pipeline_summary", "crm_report", "assignment_report", "deleted_leads_report", "list_accounts", "get_account",
+              "list_contacts"}
 SALES_TOOLS = {"create_lead", "update_lead", "move_lead_stage", "reschedule_demo", "convert_lead", "move_opportunity_stage",
                "mark_lead_lost", "cancel_demo", "mark_opportunity_won", "mark_opportunity_lost", "mark_lead_unqualified",
                "reopen_lead"}
 NEEDS_PERMISSION = {"transfer_lead": ("transfer_leads", "reassign_owner")}
+# The Admin converts leads like Managers and Salespeople (the same API checks); no other sales action is offered.
+ADMIN_ACTIONS = {"convert_lead"}
 
 
 def tools_for(me) -> list[dict]:
     """The tools offered to this user, by role and permissions:
-    - Admin: reports, lists and user information only - no sales actions (leads, stages, deals, tasks)
+    - Admin: reports, lists and user information, and lead conversion - no other sales actions (creating or changing
+      leads, other stage changes, deals, tasks)
     - Manager / Salesperson: the sales tools; transfer and delete only with those permissions.
     Record access is unchanged: every tool runs through the same API as the screens, as this user."""
     if me.role == "Admin":
-        return [t for t in TOOLS if t["function"]["name"] in READ_TOOLS]
-    return [t for t in TOOLS if not (need := NEEDS_PERMISSION.get(t["function"]["name"])) or any(me.can(p) for p in need)]
+        tools = [t for t in TOOLS if t["function"]["name"] in READ_TOOLS | ADMIN_ACTIONS]
+    else:
+        tools = [t for t in TOOLS if not (need := NEEDS_PERMISSION.get(t["function"]["name"])) or any(me.can(p) for p in need)]
+    if os.getenv("ASSISTANT_COMPACT_TOOLS", "").strip().lower() in ("1", "true", "yes", "on"):
+        tools = [compact_tool(t) for t in tools]  # about a quarter fewer tokens, for small-context model servers
+    return tools
+
+
+def compact_tool(tool: dict) -> dict:
+    """A copy of the tool without its parameters' descriptions (names, types and the tool's own description stay)."""
+    params = tool["function"]["parameters"]
+    props = {k: {kk: vv for kk, vv in v.items() if kk != "description"} for k, v in (params.get("properties") or {}).items()}
+    return {**tool, "function": {**tool["function"], "parameters": {**params, "properties": props}}}
 
 
 def role_guidance(me) -> str:
     if me.role == "Admin":
-        return ("Role: Admin. Help with reports, statistics, record look-ups and user information. You don't do sales "
-                "work (creating or changing leads, deals, stages, tasks or notes): if asked, say that the record's owner "
-                "or their Manager does it in SalesTrack.\n")
+        return ("Role: Admin. Help with reports, statistics, record look-ups and user information, and convert a lead "
+                "into an opportunity when asked (convert_lead, with the same Conversion Comment, task and stage rules). "
+                "You don't do other sales work (creating or changing leads, other stage changes, deals, tasks or "
+                "notes): if asked, say that the record's owner or their Manager does it in SalesTrack.\n")
     if me.role == "Manager":
         return ("Role: Manager. You can work on the team's records and report on the team. For a report about one "
                 "salesperson, pass their name as the owner.\n")
@@ -296,14 +404,16 @@ def fill_defaults(db: Session, name: str, args: dict) -> dict:
     args = dict(args)
     lead = db.get(Lead, args["lead_id"]) if isinstance(args.get("lead_id"), int) else None
     who = lead.name if lead else "the lead"
+    try:  # demo times are IST unless the time says otherwise; tasks are due in server time
+        when = datetime.fromisoformat(str(args["demo_date"]))
+    except ValueError:
+        when = None
     if not any(isinstance(args.get(k), str) and args[k].strip() for k in ("task_title", "task_due_date")):
-        args["task_title"], args["task_due_date"] = f"Demo with {who}", args["demo_date"]
+        args["task_title"] = f"Demo with {who}"
+        args["task_due_date"] = demo_input(when).isoformat() if when else args["demo_date"]
     if not user_note(name, args):
-        try:
-            when = datetime.fromisoformat(str(args["demo_date"])[:16])
-            args["note"] = f"Demo booked for {when:%d %b %Y, %I:%M %p}."
-        except ValueError:
-            args["note"] = f"Demo booked for {args['demo_date']}."
+        args["note"] = (f"Demo booked for {(when if when.tzinfo else when.replace(tzinfo=BUSINESS_TIMEZONE)).astimezone(BUSINESS_TIMEZONE):%d %b %Y, %I:%M %p} IST."
+                        if when else f"Demo booked for {args['demo_date']}.")
     return args
 
 
@@ -336,12 +446,16 @@ def _user_id(db: Session, name: str | None) -> int | None:
 
 
 def _lead_row(l):
-    return {k: l.get(k) for k in ("id", "name", "company", "title", "email", "phone", "stage", "source",
-                                  "owner_name", "demo_date", "created_at")}
+    row = {k: l.get(k) for k in ("id", "name", "company", "title", "email", "phone", "stage", "source",
+                                 "owner_name", "demo_date", "created_at")}
+    if l.get("demo_at"):  # the demo in IST, with its offset (how users give and read demo times)
+        row["demo_date"] = datetime.fromisoformat(str(l["demo_at"]).replace("Z", "+00:00")).astimezone(
+            BUSINESS_TIMEZONE).isoformat(timespec="minutes")
+    return row
 
 
 def _opp_row(o):
-    return {k: o.get(k) for k in ("id", "name", "account_name", "stage", "expected_value", "final_value",
+    return {k: o.get(k) for k in ("id", "name", "account_name", "stage", "expected_value", "final_value", "currency",
                                   "expected_close_date", "owner_name")}
 
 
@@ -379,6 +493,9 @@ def run_tool(db: Session, name: str, args: dict) -> tuple[dict, dict | None]:
     if name == "get_lead":
         out = _plain(leads.get_lead(lead_id=a["lead_id"], db=db))
         out["tasks"] = [_task_row(t) for t in out.get("tasks", []) if t.get("status") == "Open"]
+        restores = [n for n in out.get("notes", []) if str(n.get("body", "")).startswith(RESTORED_NOTE)]
+        if restores:  # deleted, then restored from Leads > Deleted Leads (newest first)
+            out["restored_from_deleted_leads"] = [{"note": n.get("body"), "at": n.get("created_at")} for n in restores]
         return out, _link("Lead", out)
     if name == "list_opportunities":
         rows = opportunities.list_opportunities(stage=a.get("stage"), owner_id=_user_id(db, a.get("owner_name")),
@@ -403,6 +520,13 @@ def run_tool(db: Session, name: str, args: dict) -> tuple[dict, dict | None]:
     if name == "crm_report":
         return crm_report(db, period=a.get("period"), date_from=a.get("date_from"), date_to=a.get("date_to"),
                           owner_id=_user_id(db, a.get("owner_name"))), None
+    if name == "assignment_report":
+        return assignment_report(db, period=a.get("period"), date_from=a.get("date_from"), date_to=a.get("date_to"),
+                                 assigned_to=a.get("assigned_to_name"), assigned_by=a.get("assigned_by_name"),
+                                 assigned_by_me=bool(a.get("assigned_by_me"))), None
+    if name == "deleted_leads_report":
+        return deleted_leads_report(db, period=a.get("period"), date_from=a.get("date_from"),
+                                    date_to=a.get("date_to")), None
     if name == "list_accounts":
         rows = [_account_row(_plain(r)) for r in accounts.list_accounts(search=a.get("search"), owner_id=None, db=db)]
         return {"count": len(rows), "accounts": rows[:MAX_LIST], "more": max(0, len(rows) - MAX_LIST)}, None
@@ -416,29 +540,32 @@ def run_tool(db: Session, name: str, args: dict) -> tuple[dict, dict | None]:
                                                                         search=a.get("search"), db=db)]
         return {"count": len(rows), "contacts": rows[:MAX_LIST], "more": max(0, len(rows) - MAX_LIST)}, None
     if name == "create_account":
-        data = schemas.AccountCreate(**{k: a[k] for k in ("name", "industry", "phone", "website", "address") if k in a})
+        data = schemas.AccountCreate(**{k: a[k] for k in ("name", "industry", "phone", "website", "linkedin_url", "address")
+                                        if k in a})
         out = _plain(accounts.create_account(data=data, db=db))
         return _account_row(out), _link("Account", out)
     if name == "create_contact":
-        fields = {k: a[k] for k in ("salutation", "first_name", "last_name", "job_title", "email", "phone", "account_id")
-                  if k in a}
+        fields = {k: a[k] for k in ("salutation", "first_name", "last_name", "job_title", "email", "phone",
+                                    "phone_country", "linkedin_url", "account_id") if k in a}
         out = _plain(accounts.create_contact(data=schemas.ContactCreate(**fields), db=db))
         return _contact_row(out), _link("Contact", out)
     if name == "create_opportunity":
         data = schemas.OpportunityCreate(
             name=a["name"], note=a.get("note"), task=stage_task(a), expected_value=a.get("amount"),
-            expected_close_date=a.get("close_date"), owner_id=_user_id(db, a.get("owner_name")),
+            currency=a.get("currency"), expected_close_date=a.get("close_date"), owner_id=_user_id(db, a.get("owner_name")),
             account_id=a.get("account_id"), account_name=a.get("account_name"), primary_contact_id=a.get("contact_id"),
             contact_first_name=a.get("contact_first_name"), contact_last_name=a.get("contact_last_name"),
             contact_email=a.get("contact_email"), contact_title=a.get("contact_title"),
-            contact_phone=a.get("contact_phone"))
+            contact_phone=a.get("contact_phone"), contact_linkedin_url=a.get("contact_linkedin_url"),
+            **({"contact_phone_country": a["contact_phone_country"]} if a.get("contact_phone_country") else {}))
         out = _plain(opportunities.create_opportunity(data=data, db=db))
         opp = out.get("opportunity") or {}
         return {"opportunity": _opp_row(opp), "account": (out.get("account") or {}).get("name"),
                 "contact": (out.get("contact") or {}).get("full_name"), "reused": out.get("reused")}, \
             _link("Opportunity", opp)
     if name == "update_opportunity":
-        fields = {"name": a.get("name"), "expected_value": a.get("amount"), "expected_close_date": a.get("close_date"),
+        fields = {"name": a.get("name"), "expected_value": a.get("amount"), "currency": a.get("currency"),
+                  "expected_close_date": a.get("close_date"),
                   "primary_contact_id": a.get("primary_contact_id"),
                   **{k: a.get(k) for k in ("discovery_needs", "discovery_budget", "discovery_decision_maker",
                                            "discovery_timeline")}}
@@ -460,6 +587,8 @@ def run_tool(db: Session, name: str, args: dict) -> tuple[dict, dict | None]:
     if name == "create_lead":
         fields = {k: a[k] for k in LEAD_FIELDS if k in a}
         data = schemas.LeadCreate(**fields, owner_id=_user_id(db, a.get("owner_name")))
+        # the New Lead form's own path: the phone stays optional, a given one is checked (for phone_country when the
+        # user named it, otherwise as the form does) and the duplicate-phone policy applies; then the shared creation
         out = _plain(leads.create_lead(data=data, db=db))
         return _lead_row(out), _link("Lead", out)
     if name == "update_lead":
@@ -478,8 +607,8 @@ def run_tool(db: Session, name: str, args: dict) -> tuple[dict, dict | None]:
         return _lead_row(out), _link("Lead", out)
     if name == "convert_lead":
         data = schemas.ConvertLead(note=a.get("note"), opportunity_name=a.get("opportunity_name"),
-                                   expected_value=a.get("amount"), expected_close_date=a.get("close_date"),
-                                   completed_stages=a.get("completed_stages", []), task=stage_task(a))
+                                   expected_value=a.get("amount"), currency=a.get("currency"),
+                                   expected_close_date=a.get("close_date"), completed_stages=a.get("completed_stages", []), task=stage_task(a))
         out = _plain(leads.convert_lead(lead_id=a["lead_id"], data=data, db=db))
         opp = out.get("opportunity") or {}
         return {"opportunity": _opp_row(opp), "account": (out.get("account") or {}).get("name")}, _link("Opportunity", opp)
@@ -545,6 +674,12 @@ def safe_run(db: Session, name: str, args: dict) -> tuple[dict, dict | None]:
     except (KeyError, TypeError, ValueError) as exc:
         db.rollback()
         return {"error": f"Missing or wrong value: {exc}"}, None
+    except SQLAlchemyError:
+        # a failed query is not a zero: the model is told plainly that the number isn't known
+        db.rollback()
+        log.exception("Assistant tool %s failed", name)
+        return {"error": "The data couldn't be read just now, so this number isn't known. Don't give a number; "
+                         "suggest trying again."}, None
 
 
 def log_ai_action(db: Session, name: str, args: dict, link: dict | None) -> None:
@@ -605,12 +740,41 @@ def greeting_reply(message: str, now: datetime | None = None) -> str | None:
     return f"Good {part}{', ' + first if first else ''}! How can I help you with SalesTrack CRM today?"
 
 
+def time_note() -> str:
+    """The current date and time, added to the end of the user's latest message (not to the instructions)."""
+    now, ist = datetime.now(), datetime.now(BUSINESS_TIMEZONE)
+    return (f"[Now: {now:%A, %d %B %Y, %I:%M %p} (America/New_York); in IST {ist:%A, %d %B %Y, %I:%M %p}. "
+            f"Today in IST is {ist:%d %B %Y}.]")
+
+
+def with_time_note(messages: list[dict]) -> list[dict]:
+    """The conversation with the current time added to the end of the latest user message, for this request only.
+    Keeping the time out of the instructions keeps them identical between messages, so a local model (Ollama, vLLM,
+    llama.cpp) reuses its work on the instructions and the ~6,000 tokens of tools instead of reading them again on
+    every message: the biggest wait on a computer without a GPU."""
+    out = list(messages)
+    for i in range(len(out) - 1, -1, -1):
+        if out[i].get("role") != "user":
+            continue
+        content = out[i].get("content")
+        if isinstance(content, list):
+            content = [*content, {"type": "text", "text": time_note()}]
+        else:
+            content = f"{content or ''}\n\n{time_note()}"
+        out[i] = {**out[i], "content": content}
+        break
+    return out
+
+
 def system_prompt() -> str:
+    """The assistant's instructions. They stay the same from message to message (the current time goes with the user's
+    message: with_time_note), so a model server can reuse its work on them."""
     me = acting_user()
-    now = datetime.now()
     return (
         "You are the SalesTrack CRM assistant. You help the logged-in user do their CRM work by calling tools. "
-        f"Today is {now:%A, %d %B %Y}, time {now:%I:%M %p} (America/New_York). "
+        "The current date and time are in the note in square brackets at the end of the user's latest message; use "
+        "them for words like 'today' or 'tomorrow', and never mention the note. "
+        "Demo dates and times are in IST (Asia/Kolkata, UTC+05:30); give demo_date / new_date in IST. "
         f"The user is {me.full_name} ({me.role}).\n"
         + role_guidance(me) +
         "Scope:\n"
@@ -644,10 +808,14 @@ def system_prompt() -> str:
         "- Every stage change except Lost and Unqualified also needs a new task: its subject and due date (for Won, "
         "a post-sale task such as handover or onboarding). Take them from what the user said; otherwise ask.\n"
         "- Required fields are the ones marked * in SalesTrack's forms:\n"
-        "  - New lead: Last Name, Company, Email, Company Website, Company LinkedIn URL (Lead Source defaults to Other).\n"
-        "  - New account: Account Name, Industry, Phone. New contact: Account, Last Name, Email, Phone.\n"
+        "  - New lead: First Name, Company, Email and Lead Source; also the LinkedIn Profile URL when the "
+        "source is LinkedIn, and what the source is when it is Other (Company Website and Company LinkedIn URL are "
+        "optional).\n"
+        "  - New account: Account Name, Industry (Website and Company LinkedIn URL optional). New contact: Account, "
+        "First Name, Email (Last Name, Phone and LinkedIn Profile URL optional).\n"
         "  - New task: Subject and Due Date (Priority defaults to Normal).\n"
-        "  - New opportunity: Opportunity Name, Account (company), Contact Last Name, the user's comment, and a task "
+        "  - New opportunity: Opportunity Name, Account (company), the contact (an existing one, or a new contact's "
+        "First Name and Email), the user's comment, and a task "
         "(subject and due date).\n"
         "  When the user starts a task without the details (e.g. 'Create a new lead'), ask for the required fields of "
         "that form only, as a short list, and add one line saying any other details (title, phone, industry...) are "
@@ -660,6 +828,18 @@ def system_prompt() -> str:
         "- Statistics and reports: always use crm_report (and pipeline_summary) for numbers, totals, rates and "
         "comparisons, and quote its figures exactly. Say which period and scope they cover. Never count list "
         "results, which are capped at 25. Show reports as short sections with bullet points or a markdown table.\n"
+        "- Assignments (leads assigned from the Unassigned Pool: how many, to whom, by whom, when): always use "
+        "assignment_report, never crm_report's created counts (leads created are not leads assigned). Its days are "
+        "IST days (today in IST is in the note). 'How many did I assign', or 'how "
+        "many did you assign' about the user's own work: assigned_by_me=true. If the user asks what the Assistant "
+        "itself did, say it can't assign pooled leads (assistant_assigned is 0). Give the count with its date, "
+        "time zone, who assigned and to whom, and the scope.\n"
+        "- Deleted or restored leads (Leads > Deleted Leads): always use deleted_leads_report. A restored lead is a "
+        "normal lead again, back in the Unassigned Pool (it may have been assigned since); get_lead shows "
+        "restored_from_deleted_leads for it. Deleted leads can be restored for 90 days; you can't restore them: say "
+        "the Admin or a Manager does it in Leads > Deleted Leads.\n"
+        "- Never turn a missing answer into 0: if a tool returns an error, or no tool covers the question, say you "
+        "can't tell. Answer 0 only when a tool returned 0 for exactly that question.\n"
         "- The CRM never emails leads or customers automatically; only the salesperson sends emails, from Send Email.\n"
         "- If a tool returns an error, explain it plainly (e.g. missing permission) and suggest what to do.\n"
         "- Answer briefly. Use short lists for several records. Dates like 5 Nov 2026, 3:00 PM. Amounts like 25,000.\n"
@@ -688,21 +868,149 @@ def suggestions_for(model_items: list[str], tools_used: list[str], links: list[d
 def call_model(messages: list[dict]) -> dict:
     """One Chat Completions call. Returns the assistant message (may contain tool_calls)."""
     cfg = settings()
+    if cfg["provider"] == "ollama":
+        return call_ollama(cfg, messages)
+    compatible = cfg["provider"] == "openai_compatible"
+    tools = tools_for(acting_user())
+    body = {"model": cfg["model"], "messages": messages, "temperature": 0.1}
+    if not _final_answer.get():  # the last step has no tools: the model must answer in words
+        body["tools"] = tools
+    # an open-source model on modest hardware can take minutes; it has 10 seconds to accept the connection.
+    # Also for OPENAI_BASE_URL pointing at a gateway that serves a local model (not api.openai.com).
+    timeout = (httpx.Timeout(local_ai.llm_timeout(), connect=10.0)
+               if compatible or "api.openai.com" not in cfg["base_url"] else 60)
+    headers = {"Authorization": f"Bearer {cfg['key']}"} if cfg["key"] else {}
     try:
-        res = httpx.post(f"{cfg['base_url']}/chat/completions", timeout=60,
-                         headers={"Authorization": f"Bearer {cfg['key']}"},
-                         json={"model": cfg["model"], "messages": messages, "tools": tools_for(acting_user()), "temperature": 0.1})
+        res = httpx.post(f"{cfg['base_url']}/chat/completions", timeout=timeout, headers=headers, json=body)
+        if compatible and res.status_code == 400 and "tool" in (res.text or "").lower():
+            raise HTTPException(status_code=502, detail=f"{cfg['model']} (or its server) doesn't support tool calling, "
+                                "which the assistant needs. Use a model with tool calling, and for vLLM start it with "
+                                "--enable-auto-tool-choice and a --tool-call-parser.")
+    except httpx.TimeoutException as exc:
+        raise HTTPException(status_code=504, detail="The AI model took too long to answer. Try again, or use a smaller "
+                            "or faster model.") from exc
     except httpx.HTTPError as exc:
-        raise HTTPException(status_code=502, detail=f"The AI service could not be reached: {exc}") from exc
+        where = f" at {cfg['base_url']}. Check that the model server is running and LLM_BASE_URL in .env" if compatible else ""
+        raise HTTPException(status_code=502, detail=f"The AI service could not be reached{where}.") from exc
     if res.status_code == 401:
-        raise HTTPException(status_code=502, detail="The AI service refused the API key. Check OPENAI_API_KEY in .env.")
+        name = "LLM_API_KEY" if compatible else "OPENAI_API_KEY"
+        raise HTTPException(status_code=502, detail=f"The AI service refused the API key. Check {name} in .env.")
+    if res.status_code == 404 and compatible:
+        raise HTTPException(status_code=502, detail=f"The model server has no model {cfg['model']} (or LLM_BASE_URL "
+                            "doesn't end with /v1). Check LLM_MODEL against the server's /v1/models list.")
     if res.status_code >= 400:
         try:
             msg = res.json().get("error", {}).get("message") or res.text
-        except ValueError:
+        except (ValueError, AttributeError):
             msg = res.text
-        raise HTTPException(status_code=502, detail=f"AI service error: {msg[:300]}")
-    return res.json()["choices"][0]["message"]
+        raise HTTPException(status_code=502, detail=f"AI service error: {str(msg)[:300]}")
+    try:
+        message = res.json()["choices"][0]["message"]
+    except (ValueError, KeyError, IndexError, TypeError):
+        raise HTTPException(status_code=502, detail="The AI model sent a reply SalesTrack couldn't read. Try again.") from None
+    return normalized_reply(message, tools)
+
+
+def tool_names(tools: list[dict]) -> set[str]:
+    return {t["function"]["name"] for t in tools}
+
+
+def normalized_reply(message: dict, tools: list[dict]) -> dict:
+    """An OpenAI-format reply from any model, cleaned the same way: reasoning removed, and a tool call the model wrote
+    as text (in any common format) turned into a real one (app/local_ai.py)."""
+    content = local_ai.without_thinking(message.get("content"))
+    calls = message.get("tool_calls") or []
+    if not calls:
+        written, content = local_ai.text_tool_calls(content, tool_names(tools))
+        calls = [{"id": f"call_{os.urandom(4).hex()}_{i}", "type": "function",
+                  "function": {"name": c["name"], "arguments": json.dumps(c["arguments"])}} for i, c in enumerate(written)]
+    return {"role": "assistant", "content": content, **({"tool_calls": calls} if calls else {})}
+
+
+# ---------- an open-source model with Ollama (Qwen, Llama, Mistral, Granite...) ----------
+
+
+
+def to_ollama(messages: list[dict]) -> list[dict]:
+    """The conversation (OpenAI format) for Ollama's /api/chat: tool call arguments as objects, and each tool result
+    named by its tool."""
+    names, out = {}, []
+    for m in messages:
+        if m.get("role") == "assistant" and m.get("tool_calls"):
+            calls = []
+            for c in m["tool_calls"]:
+                names[c["id"]] = c["function"]["name"]
+                try:
+                    args = json.loads(c["function"].get("arguments") or "{}")
+                except ValueError:
+                    args = {}
+                calls.append({"function": {"name": c["function"]["name"], "arguments": args}})
+            out.append({"role": "assistant", "content": m.get("content") or "", "tool_calls": calls})
+        elif m.get("role") == "tool":
+            out.append({"role": "tool", "content": m.get("content") or "", "tool_name": names.get(m.get("tool_call_id"), "")})
+        else:
+            out.append({"role": m["role"], "content": m.get("content") or ""})
+    return out
+
+
+def from_ollama(message: dict, names: set[str] | None = None) -> dict:
+    """Ollama's reply in OpenAI format: tool calls get ids and JSON arguments; a model's reasoning is left out.
+    A model that writes a tool call into the text (Qwen's <tool_call>, Llama's <|python_tag|>, Mistral's [TOOL_CALLS],
+    bare JSON...) instead of tool_calls has it read from there, so the action runs instead of the markup being shown
+    (app/local_ai.py). names: the tools the model was given."""
+    raw = [((c.get("function") or {}).get("name", ""), (c.get("function") or {}).get("arguments"))
+           for c in message.get("tool_calls") or []]
+    content = local_ai.without_thinking(message.get("content"))
+    if not raw:
+        written, content = local_ai.text_tool_calls(content, names)
+        raw = [(c["name"], c["arguments"]) for c in written]
+    calls = [{"id": f"call_{os.urandom(4).hex()}_{i}", "type": "function",
+              "function": {"name": name, "arguments": args if isinstance(args, str) else json.dumps(args or {})}}
+             for i, (name, args) in enumerate(raw) if name]
+    return {"role": "assistant", "content": content, **({"tool_calls": calls} if calls else {})}
+
+
+def call_ollama(cfg: dict, messages: list[dict]) -> dict:
+    """One /api/chat call to the local model (with the CRM's tools). Thinking is turned off: it only slows replies."""
+    tools = tools_for(acting_user())
+    names = tool_names(tools)
+    body = {"model": cfg["model"], "messages": to_ollama(messages), "stream": False,
+            "think": False, "keep_alive": os.getenv("OLLAMA_KEEP_ALIVE", "30m"),
+            "options": {"temperature": 0.1, "num_ctx": local_ai.num_ctx()}}
+    if not _final_answer.get():  # the last step has no tools: the model must answer in words
+        body["tools"] = tools
+    url = f"{cfg['base_url']}/api/chat"
+    # up to OLLAMA_TIMEOUT_SECONDS for an answer, but only 10 seconds to connect: an Ollama that can't be reached says
+    # so at once instead of after the full wait
+    timeout = httpx.Timeout(float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "300") or 300), connect=10.0)
+    try:
+        res = httpx.post(url, json=body, timeout=timeout)
+        if local_ai.refuses_think(res):  # a model without a thinking switch
+            body.pop("think")
+            res = httpx.post(url, json=body, timeout=timeout)
+        reply = from_ollama(res.json().get("message") or {}, names) if res.status_code < 400 else None
+        if reply is not None and not reply["content"] and not reply.get("tool_calls"):
+            # a model can answer with reasoning only (nothing left once it is removed): asked once more
+            res = httpx.post(url, json={**body, "options": {**body["options"], "temperature": 0}}, timeout=timeout)
+    except httpx.ConnectTimeout as exc:
+        raise HTTPException(status_code=502, detail=f"Ollama could not be reached at {cfg['base_url']} (no answer in 10 "
+                            "seconds). Check that Ollama is running and OLLAMA_BASE_URL in .env.") from exc
+    except httpx.TimeoutException as exc:
+        raise HTTPException(status_code=504, detail="The local AI model took too long to answer. Try again (the first "
+                            "message loads the model), or use a smaller model.") from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"Ollama could not be reached at {cfg['base_url']}. Check that Ollama "
+                            "is running and OLLAMA_BASE_URL in .env.") from exc
+    if res.status_code >= 400:
+        raise HTTPException(status_code=502, detail=local_ai.error_message(res, cfg["model"], what="assistant"))
+    try:
+        reply = from_ollama(res.json().get("message") or {}, names)
+    except (ValueError, AttributeError):
+        raise HTTPException(status_code=502, detail="The local AI model sent a reply SalesTrack couldn't read. Try again.") from None
+    if not reply["content"] and not reply.get("tool_calls"):
+        raise HTTPException(status_code=502, detail=f"{cfg['model']} returned an empty answer. Try again, or rephrase "
+                            "the request.")
+    return reply
 
 
 def converse(db: Session, history: list[dict]) -> dict:
@@ -710,10 +1018,25 @@ def converse(db: Session, history: list[dict]) -> dict:
     history: the conversation so far in OpenAI format (without the system message)."""
     messages = list(history)
     links, done, used = [], [], []
-    for _ in range(MAX_STEPS):
-        reply = call_model([{"role": "system", "content": system_prompt()}, *messages])
+    seen_calls: set[str] = set()
+    for step in range(MAX_STEPS):
+        last = step == MAX_STEPS - 1
+        prompt = [{"role": "system", "content": system_prompt()}, *with_time_note(messages)]
+        if last and step > 0:  # tool results are in hand but no answer yet: no more tools, answer in words
+            prompt.append({"role": "user", "content": FINAL_ANSWER_NUDGE})
+        token = _final_answer.set(last and step > 0)
+        try:
+            reply = call_model(prompt)
+        finally:
+            _final_answer.reset(token)
         msg = {"role": "assistant", "content": reply.get("content") or ""}
         calls = reply.get("tool_calls") or []
+        if last and step > 0:
+            calls = []  # whatever it asks for now is not run: its words are the answer
+            if not msg["content"].strip():
+                msg["content"] = "I couldn't finish that request. Please try again or break it into smaller requests."
+        log.info("assistant step=%d/%d tools=%s", step + 1, MAX_STEPS,
+                 [c["function"]["name"] for c in calls] or "answer")  # names only: arguments can hold lead details
         if calls:
             msg["tool_calls"] = [{"id": c["id"], "type": "function",
                                   "function": {"name": c["function"]["name"], "arguments": c["function"]["arguments"]}}
@@ -734,7 +1057,12 @@ def converse(db: Session, history: list[dict]) -> dict:
             args = fill_defaults(db, name, args)
             used.append(name)
             offered = {t["function"]["name"] for t in tools_for(acting_user())}
-            if name not in offered:  # e.g. a sales action asked of the Admin
+            call_key = name + json.dumps(args, sort_keys=True, default=str)
+            repeated = call_key in seen_calls
+            seen_calls.add(call_key)
+            if repeated and name not in CONFIRM_FIRST:  # a small model can ask for the same thing again and again
+                result, link = {"error": REPEAT_CALL}, None
+            elif name not in offered:  # e.g. a sales action asked of the Admin
                 result, link = {"error": f"{name} isn't available for the {acting_user().role} role."}, None
             elif missing := missing_required(name, args):
                 result, link = {"error": required_message(missing)}, None  # e.g. a lead without its Email

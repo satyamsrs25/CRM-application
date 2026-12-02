@@ -2,17 +2,20 @@
 over the records the user may see (their own, or the team's with "View team records").
 
 crm_report(period=..., owner_id=...) returns leads, opportunities and tasks figures for a period, plus a snapshot of
-what is open right now. Amounts are USD. Rates are percentages with one decimal.
+what is open right now. Amounts are in each deal's own currency (see "currency"). Rates are percentages with one decimal.
 """
+import os
 from datetime import date, datetime, time, timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.constants import LEAD_OPEN_STAGES, LEAD_STAGES, OPPORTUNITY_OPEN_STAGES, OPPORTUNITY_STAGES
-from app.models import Lead, Opportunity, Task, User
+from app.models import Lead, LeadTransfer, Opportunity, Task, User
 from app.security import acting_user
+from app.services import BUSINESS_TIMEZONE, BUSINESS_TZ_NAME
 
 PERIODS = ["today", "this_week", "last_week", "this_month", "last_month", "this_quarter", "last_quarter",
            "this_year", "last_year", "last_7_days", "last_30_days", "last_90_days", "all_time"]
@@ -104,7 +107,7 @@ def crm_report(db: Session, *, period: str | None = None, date_from: str | None 
             query = query.where(condition)
         if when is not None:
             query = _between(query, when, start, end)
-        return {(names.get(k, f"User {k}") if column.key == "owner_id" else k): n
+        return {(("Unassigned Pool" if k is None else names.get(k, f"User {k}")) if column.key == "owner_id" else k): n
                 for k, n in db.execute(query.group_by(column)).all()}
 
     lead_count = lambda *where, when=None: count(  # noqa: E731
@@ -185,10 +188,223 @@ def crm_report(db: Session, *, period: str | None = None, date_from: str | None 
         "completed_in_period": count(_between(task_scope(Task.status == "Done"), Task.completed_at, start, end)),
     }
     me = acting_user()
+    # amounts are added as entered: say so when the deals use more than one currency (there are no exchange rates)
+    used = sorted(set(db.scalars(_scope(select(Opportunity.currency).distinct(), Opportunity, owner_id)).all())) or ["USD"]
+    currency = used[0] if len(used) == 1 else (f"mixed ({', '.join(used)}): totals add the amounts as entered, "
+                                                "without converting; give the amounts per deal when this matters")
     return {
         "period": label, "from": start.date().isoformat() if start else None,
         "to": (end - timedelta(days=1)).date().isoformat() if end else (date.today().isoformat() if start else None),
         "scope": ("the whole team" if me.sees_team else "your own records") +
                  (f", owner {names.get(owner_id)}" if owner_id is not None else ""),
-        "currency": "USD", "leads": leads, "opportunities": opportunities, "tasks": tasks,
+        "currency": currency, "leads": leads, "opportunities": opportunities, "tasks": tasks,
+        "assignments": "Not in this report: leads assigned from the Unassigned Pool are counted by assignment_report (created_in_period counts leads created, not assigned).",
     }
+
+
+# ---------- leads assigned from the Unassigned Pool (issue 6) ----------
+# What counts: one assignment = one Transfer History row (lead_transfers) with no previous owner. Only Assign gives a
+# pooled lead its first owner (routers/leads.py assign_from_pool: Assign for one lead, Assign for several selected
+# leads, and an approved request); a transfer between owners always has a previous owner, so it never counts here.
+# The row keeps who got the lead, who assigned it and when, so later transfers or a lead going back to work don't
+# change the count, and nothing is counted from the lead's creation date or from who owns it now.
+# Days are IST days (the company's time zone: demo times and Home's "today" use it too). The rows are stored in
+# server time without a zone (TZ, America/New_York in docker-compose.yml, which has daylight saving), so an IST day
+# is turned into server time for the query, boundary by boundary.
+
+ASSIGNMENT_ROWS = 25
+ASSISTANT_NOTE = ("The AI Assistant has no action that assigns pooled leads: every assignment here was made by a "
+                  "person in SalesTrack (Assign, or approving a request).")
+
+
+def server_zone():
+    """The time zone the timestamps are stored in: TZ (docker-compose.yml), else this computer's own."""
+    try:
+        return ZoneInfo(os.environ["TZ"]) if os.getenv("TZ") else None
+    except (ZoneInfoNotFoundError, ValueError):
+        return None
+
+
+def ist_to_server(moment: datetime | None) -> datetime | None:
+    """A naive IST date and time (midnight that starts a day) -> the same instant in server time, naive as stored."""
+    if moment is None:
+        return None
+    return moment.replace(tzinfo=BUSINESS_TIMEZONE).astimezone(server_zone()).replace(tzinfo=None)
+
+
+def server_to_ist(stored: datetime) -> datetime:
+    zone = server_zone()
+    return (stored.replace(tzinfo=zone) if zone else stored.astimezone()).astimezone(BUSINESS_TIMEZONE)
+
+
+def ist_text(moment: datetime) -> str:
+    return f"{moment:%d %b %Y, %I:%M %p} {BUSINESS_TZ_NAME}"
+
+
+def assignment_window(period: str | None, date_from: str | None = None, date_to: str | None = None,
+                      today: date | None = None) -> tuple[datetime | None, datetime | None, dict]:
+    """(start, end, window): start inclusive and end exclusive in server time (what the query compares), and the same
+    window in IST for the answer. A period running up to now ("today", "this week") has no end."""
+    today = today or datetime.now(BUSINESS_TIMEZONE).date()
+    start, end, label = period_range(period, date_from, date_to, today=today)
+    window = {
+        "period": label,
+        "time_zone": f"{BUSINESS_TZ_NAME} (Asia/Kolkata, UTC+05:30)",
+        "from": ist_text(start.replace(tzinfo=BUSINESS_TIMEZONE)) if start else "the first recorded assignment",
+        "to": f"{ist_text(end.replace(tzinfo=BUSINESS_TIMEZONE))} (not included)" if end else "now",
+    }
+    return ist_to_server(start), ist_to_server(end), window
+
+
+def _any_user(db: Session, name: str | None) -> int | None:
+    """A user named in a report question, active or not (someone may have left since): 'Sai' -> their id."""
+    if not name:
+        return None
+    term = name.strip().lower()
+    users = db.query(User).all()
+    exact = [u for u in users if term in (u.full_name.lower(), u.email.lower())]
+    found = exact or [u for u in users if term in u.full_name.lower() or term in u.email.lower()]
+    if len(found) != 1:
+        listed = ", ".join(u.full_name for u in (found or users))
+        raise HTTPException(status_code=400, detail=f'No single user matches "{name}". Users: {listed}')
+    return found[0].id
+
+
+def assignment_report(db: Session, *, period: str | None = None, date_from: str | None = None,
+                      date_to: str | None = None, assigned_to: str | None = None, assigned_by: str | None = None,
+                      assigned_by_me: bool = False, today: date | None = None) -> dict:
+    """Leads assigned from the Unassigned Pool in a period, from the Transfer History. Scope: everyone's assignments
+    for a user who sees the team's records; otherwise only the assignments the user received or made."""
+    me = acting_user()
+    start, end, window = assignment_window(period, date_from, date_to, today)
+    to_id = _any_user(db, assigned_to)
+    by_id = me.id if assigned_by_me else _any_user(db, assigned_by)
+    names = dict(db.execute(select(User.id, User.full_name)).all())
+
+    def scoped(query):
+        if not me.sees_team:
+            query = query.where(or_(LeadTransfer.to_user_id == me.id, LeadTransfer.transferred_by_id == me.id))
+        if start is not None:
+            query = query.where(LeadTransfer.transferred_at >= start)
+        if end is not None:
+            query = query.where(LeadTransfer.transferred_at < end)
+        return query
+
+    query = scoped(select(LeadTransfer, Lead).join(Lead, Lead.id == LeadTransfer.lead_id)
+                   .where(LeadTransfer.from_user_id.is_(None)))
+    if to_id is not None:
+        query = query.where(LeadTransfer.to_user_id == to_id)
+    if by_id is not None:
+        query = query.where(LeadTransfer.transferred_by_id == by_id)
+    rows = db.execute(query.order_by(LeadTransfer.transferred_at.desc(), LeadTransfer.id.desc())).all()
+    between_owners = db.scalar(scoped(select(func.count()).select_from(LeadTransfer)
+                                      .where(LeadTransfer.from_user_id.is_not(None)))) or 0
+
+    def tally(key) -> dict:
+        out: dict = {}
+        for move, _ in rows:
+            out[key(move)] = out.get(key(move), 0) + 1
+        return dict(sorted(out.items(), key=lambda kv: (-kv[1], kv[0])))
+
+    person = lambda uid: names.get(uid, f"User {uid}")  # noqa: E731
+    via = lambda move: "approved request" if move.request_id else "Assign (one lead or several selected)"  # noqa: E731
+    return {
+        "what": "Leads assigned from the Unassigned Pool to a person (Assign for one lead or several selected leads, "
+                "and approved requests), one per Transfer History row. Transfers between owners aren't counted.",
+        **window,
+        "scope": "everyone's assignments (team access)" if me.sees_team
+                 else "only assignments you received or made (you don't have team access)",
+        "assigned_to": person(to_id) if to_id is not None else "anyone",
+        "assigned_by": person(by_id) if by_id is not None else "anyone",
+        "assignments": len(rows),
+        "distinct_leads": len({move.lead_id for move, _ in rows}),
+        "by_assignee": tally(lambda move: person(move.to_user_id)),
+        "by_assigner": tally(lambda move: person(move.transferred_by_id)),
+        "via": tally(via),
+        "transfers_between_owners_not_counted": between_owners,
+        "assistant_assigned": 0,
+        "assistant_note": ASSISTANT_NOTE,
+        "rows": [{"lead": lead.name, "company": lead.company, "assigned_to": person(move.to_user_id),
+                  "assigned_by": person(move.transferred_by_id), "at": ist_text(server_to_ist(move.transferred_at)),
+                  "via": via(move)} for move, lead in rows[:ASSIGNMENT_ROWS]],
+        "more_rows": max(0, len(rows) - ASSIGNMENT_ROWS),
+        "source": "Each lead's Transfer History. A lead deleted since then is not counted (its history is deleted "
+                  "with it); nothing is estimated.",
+    }
+
+
+DELETED_ROWS = 25
+
+
+def deleted_leads_report(db: Session, *, period: str | None = None, date_from: str | None = None,
+                         date_to: str | None = None, today: date | None = None) -> dict:
+    """Leads > Deleted Leads for the AI Assistant: the leads restored in a period (each restore adds a note starting
+    with RESTORED_NOTE, by the person who restored it) and, for the Admin and Managers, the deleted leads still waiting
+    in Deleted Leads (restorable for KEEP_DAYS days). Scope as on the screens: the Admin everyone's; a Manager their
+    own, their team's and pooled leads; a Salesperson only restored leads they now own (Deleted Leads is not theirs)."""
+    from app.models import DeletedLead, Note
+    from app.routers.deleted_leads import KEEP_DAYS, RESTORED_NOTE, _visible
+    from app.security import team_ids
+    from app.services import now
+
+    me = acting_user()
+    start, end, window = assignment_window(period, date_from, date_to, today)
+    if start is None:
+        window["from"] = "the first recorded restore or deletion"
+    names = dict(db.execute(select(User.id, User.full_name)).all())
+    person = lambda uid: names.get(uid, "someone")  # noqa: E731
+    manages = me.is_admin or me.role == "Manager"
+
+    def between(query, column):
+        if start is not None:
+            query = query.where(column >= start)
+        if end is not None:
+            query = query.where(column < end)
+        return query
+
+    query = between(select(Note, Lead).join(Lead, Lead.id == Note.lead_id)
+                    .where(Note.body.like(f"{RESTORED_NOTE}%")), Note.created_at)
+    if not me.is_admin:
+        if me.role == "Manager":
+            people = team_ids(db, me.id) | {me.id}
+            query = query.where(or_(Lead.owner_id.in_(people), Lead.owner_id.is_(None), Note.created_by_id.in_(people)))
+        else:
+            query = query.where(Lead.owner_id == me.id)
+    restored = db.execute(query.order_by(Note.created_at.desc(), Note.id.desc())).all()
+    out = {
+        "what": "Leads restored from Leads > Deleted Leads (a restored lead goes back to the Unassigned Pool with its "
+                "fields and notes, and may have been assigned since), and the deleted leads that can still be restored.",
+        **window,
+        "scope": "everyone's" if me.is_admin else ("your own, your team's and pooled leads" if me.role == "Manager"
+                                                   else "only restored leads you now own"),
+        "restored_count": len(restored),
+        "restored_by": dict(sorted({person(n.created_by_id): sum(1 for m, _ in restored if m.created_by_id == n.created_by_id)
+                                    for n, _ in restored}.items(), key=lambda kv: (-kv[1], kv[0]))),
+        "restored": [{"lead_id": lead.id, "lead": lead.name, "company": lead.company, "stage": lead.stage,
+                      "restored_by": person(note.created_by_id),
+                      "restored_at": ist_text(server_to_ist(note.created_at)) if note.created_at else None,
+                      "owner_now": lead.owner.full_name if lead.owner else "Unassigned Pool"}
+                     for note, lead in restored[:DELETED_ROWS]],
+        "more_restored": max(0, len(restored) - DELETED_ROWS),
+    }
+    if not manages:
+        out["deleted_leads"] = "Only the Admin and Managers can see Leads > Deleted Leads."
+        return out
+    waiting = between(_visible(db, me).where(DeletedLead.deleted_at >= now() - timedelta(days=KEEP_DAYS)),
+                      DeletedLead.deleted_at)
+    rows = db.scalars(waiting.order_by(DeletedLead.deleted_at.desc(), DeletedLead.id.desc())).all()
+    out.update({
+        "in_deleted_leads_count": len(rows),
+        "keep_days": KEEP_DAYS,
+        "in_deleted_leads": [{"lead": r.name, "company": r.company, "email": r.email, "stage": r.stage,
+                              "owner_when_deleted": r.owner_name or "Unassigned Pool",
+                              "deleted_by": person(r.deleted_by_id),
+                              "deleted_at": ist_text(server_to_ist(r.deleted_at)) if r.deleted_at else None,
+                              "days_left_to_restore": max(0, KEEP_DAYS - (now().date() - r.deleted_at.date()).days)
+                              if r.deleted_at else None}
+                             for r in rows[:DELETED_ROWS]],
+        "more_in_deleted_leads": max(0, len(rows) - DELETED_ROWS),
+        "how_to_restore": "Leads > Deleted Leads: tick the leads and select Restore (the Admin or a Manager). "
+                          "The Assistant can't restore leads.",
+    })
+    return out

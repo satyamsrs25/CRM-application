@@ -1,5 +1,6 @@
 // Small building blocks used by every screen: icons, object icons, ring charts, path bar, empty states.
-import { formatPhone, maskPhone, shortDate, time } from "./format";
+import { CURRENCIES, DEFAULT_CURRENCY, formatPhone, maskPhone, shortDate, sourceMaskedPhone, time } from "./format";
+import { pageSummary } from "./listHelpers";
 import React, { useEffect, useState } from "react";
 
 const paths = {
@@ -22,6 +23,8 @@ const paths = {
   kanban: "M3 3h5v18H3ZM10 3h5v12h-5ZM17 3h4v8h-4Z",
   refresh: "M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7",
   calendar: "M8 2v4m8-4v4M3 10h18M3 5h18v17H3Z",
+  building: "M5 21V5h9v16m0-10h5v10M8 8h3m-3 4h3m-3 4h3M3 21h18",
+  briefcase: "M3 8h18v12H3ZM8 8V5h8v3M3 13h18",
   clock: "M12 8v4l3 2M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0",
   warn: "M12 9v4m0 4h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z",
   star: "m12 3 2.8 5.7 6.2.9-4.5 4.4 1 6.2L12 17.3l-5.5 2.9 1-6.2L3 9.6l6.2-.9Z",
@@ -34,7 +37,10 @@ const paths = {
   clip: "m21 11-8.5 8.5a5 5 0 0 1-7-7l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7l-8.5 8.5a1.7 1.7 0 0 1-2.4-2.4L16 7",
   file: "M14 3H6v18h12V7ZM14 3v4h4M9 13h6m-6 4h6",
   image: "M3 5h18v14H3ZM3 16l5-5 4 4 3-3 6 6M15.5 9.5h.01",
+  download: "M12 4v11m-5-5 5 5 5-5M5 20h14",
+  share: "M4 13v6h16v-6M12 3v12M8 7l4-4 4 4",
   eye: "M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Zm10 3a3 3 0 1 0 0-6 3 3 0 0 0 0 6",
+  info: "M12 16v-5m0-3h.01M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0",
   eyeOff:
     "m3 3 18 18M10.6 5.1Q11.3 5 12 5c6.5 0 10 7 10 7a17 17 0 0 1-3.2 4.2M6.6 6.6C3.8 8.4 2 12 2 12s3.5 7 10 7c1.9 0 3.6-.6 5-1.5M9.9 9.9a3 3 0 0 0 4.2 4.2",
 };
@@ -171,11 +177,12 @@ export function Ring({ segments, size = 150, stroke = 9, children, label }) {
   );
 }
 
-// Salesforce-style path: chevrons, completed steps get a check
-export function PathBar({ stages, current, closed, onSelect, lostLabel, skipped = [], notReached = [], stepState = () => undefined }) {
+// Salesforce-style path: chevrons, completed steps get a check. currentNote: a short line under the current step's
+// name (the lead page: how long it has been there), the steps a little taller so they stay the same height
+export function PathBar({ stages, current, closed, onSelect, lostLabel, skipped = [], notReached = [], stepState = () => undefined, currentNote }) {
   const index = stages.indexOf(current);
   return (
-    <ol className="path">
+    <ol className={currentNote ? "path with-note" : "path"}>
       {stages.map((stage, i) => {
         const state =
           stepState(stage) ??
@@ -196,10 +203,17 @@ export function PathBar({ stages, current, closed, onSelect, lostLabel, skipped 
               type="button"
               disabled={closed || !onSelect}
               onClick={() => onSelect?.(stage)}
-              title={state === "skipped" ? `${stage} (skipped)` : stage}
+              title={state === "skipped" ? `${stage} (skipped)` : state === "current" && currentNote ? `${stage} (${currentNote})` : stage}
             >
               {state === "complete" && <Icon name="check" size={14} className="path-check" />}
-              <span className="path-label">{lostLabel && i === stages.length - 1 ? lostLabel : stage}</span>
+              {state === "current" && currentNote ? (
+                <span className="path-text">
+                  <span className="path-label">{stage}</span>
+                  <span className="path-note">{currentNote}</span>
+                </span>
+              ) : (
+                <span className="path-label">{lostLabel && i === stages.length - 1 ? lostLabel : stage}</span>
+              )}
             </button>
           </li>
         );
@@ -282,41 +296,60 @@ export function usePaged(rows, resetKey = "", initialSize = 15) {
   };
 }
 
-export function Pagination({ page, pages, size, total, start, setPage, setSize }) {
-  if (total <= PAGE_SIZES[0]) return null; // short lists fit on one page: no paging bar
+// noun (e.g. "lead"): the labelled footer the Leads list uses: "Showing 16–30 of 42 leads", Previous / Next with their
+// names on the buttons, shown on every page (even a single one) and saying so when the list is empty. Without it the
+// bar stays as the other lists have it.
+export function Pagination({ page, pages, size, total, start, setPage, setSize, noun, label = "Pages", busy = false, note = "" }) {
+  const labelled = !!noun;
+  if (!labelled && total <= PAGE_SIZES[0]) return null; // short lists fit on one page: no paging bar
   const go = (p) => setPage(Math.min(Math.max(1, p), pages));
   return (
-    <nav className="pagination" aria-label="Pages">
-      <span className="pagination-count">
-        {start + 1}–{Math.min(start + size, total)} of {total}
-      </span>
-      <label className="pagination-size">
-        Rows per page
-        <select value={size} onChange={(e) => setSize(Number(e.target.value))}>
-          {PAGE_SIZES.map((n) => (
-            <option key={n} value={n}>
-              {n}
-            </option>
-          ))}
-        </select>
-      </label>
-      <div className="pagination-buttons">
-        <button type="button" onClick={() => go(1)} disabled={page === 1} aria-label="First page">
-          «
-        </button>
-        <button type="button" onClick={() => go(page - 1)} disabled={page === 1} aria-label="Previous page">
-          <Icon name="left" size={14} />
-        </button>
-        <span>
-          Page {page} of {pages}
+    <nav className={`pagination ${labelled ? "pagination-labelled" : ""}`} aria-label={label} aria-busy={busy || undefined}>
+      {labelled ? (
+        <div className="pagination-info">
+          <span className="pagination-count" aria-live="polite">
+            {pageSummary({ start, size, total, noun })}
+          </span>
+          {note && <small className="pagination-note">{note}</small>}
+        </div>
+      ) : (
+        <span className="pagination-count">
+          {start + 1}–{Math.min(start + size, total)} of {total}
         </span>
-        <button type="button" onClick={() => go(page + 1)} disabled={page === pages} aria-label="Next page">
-          <Icon name="right" size={14} />
-        </button>
-        <button type="button" onClick={() => go(pages)} disabled={page === pages} aria-label="Last page">
-          »
-        </button>
-      </div>
+      )}
+      {(!labelled || total > 0) && (
+        <>
+          <label className="pagination-size">
+            Rows per page
+            <select value={size} onChange={(e) => setSize(Number(e.target.value))}>
+              {PAGE_SIZES.map((n) => (
+                <option key={n} value={n}>
+                  {n}
+                </option>
+              ))}
+            </select>
+          </label>
+          <div className="pagination-buttons">
+            <button type="button" onClick={() => go(1)} disabled={page === 1} aria-label="First page" title={labelled ? "First page" : undefined}>
+              «
+            </button>
+            <button type="button" className={labelled ? "page-step" : undefined} onClick={() => go(page - 1)} disabled={page === 1} aria-label="Previous page">
+              <Icon name="left" size={14} />
+              {labelled && <span>Previous</span>}
+            </button>
+            <span>
+              Page {labelled ? page.toLocaleString("en-US") : page} of {labelled ? pages.toLocaleString("en-US") : pages}
+            </span>
+            <button type="button" className={labelled ? "page-step" : undefined} onClick={() => go(page + 1)} disabled={page === pages} aria-label="Next page">
+              {labelled && <span>Next</span>}
+              <Icon name="right" size={14} />
+            </button>
+            <button type="button" onClick={() => go(pages)} disabled={page === pages} aria-label="Last page" title={labelled ? "Last page" : undefined}>
+              »
+            </button>
+          </div>
+        </>
+      )}
     </nav>
   );
 }
@@ -417,13 +450,22 @@ export function ActionMenu({ items, label = "Actions", badge }) {
 }
 
 // Date on the first line, time underneath (lists: Created, Last Modified)
-// A phone number shown masked (first digits only) with an eye button to show or hide the full number
+// A phone number shown masked (first digits only) with an eye button to show or hide the full number. Shown, the whole
+// stored number is displayed (never cut off with "…"). A number already partly hidden by its source says so: those
+// digits aren't in the CRM. The number itself is never put in a tooltip.
 export function PhoneReveal({ value }) {
   const [shown, setShown] = useState(false);
   if (!value) return null;
+  const masked = shown && sourceMaskedPhone(value);
   return (
-    <span className="phone-reveal">
+    <span className={`phone-reveal${shown ? " shown" : ""}`}>
       <span className="phone-text">{shown ? formatPhone(value) : maskPhone(value)}</span>
+      {masked && (
+        <span className="phone-source-masked" title="Partly hidden by its source: the CRM doesn't have these digits">
+          <Icon name="help" size={12} />
+          <span className="sr-only">Partly hidden by its source: the CRM doesn't have these digits</span>
+        </span>
+      )}
       <button
         type="button"
         className="eye-button"
@@ -449,5 +491,46 @@ export function DateCell({ value }) {
       {shortDate(value)}
       <small>{time(value)}</small>
     </span>
+  );
+}
+
+// An amount with its currency: the number and a currency dropdown side by side (sent as `name` and `currencyName`).
+// error: the form's message for the amount, shown under it (onInput: told when it changes, to check it again).
+export function AmountField({ label, name, value = "", currency, currencyName = "currency", required = false, error = "", onInput }) {
+  return (
+    <div className="field">
+      <label htmlFor={`amount-${name}`}>
+        <span>
+          {label}
+          {required && <i> *</i>}
+        </span>
+      </label>
+      <div className="amount-input">
+        <input
+          id={`amount-${name}`}
+          name={name}
+          type="number"
+          min={0}
+          step="any"
+          required={required}
+          defaultValue={value ?? ""}
+          aria-invalid={error ? true : undefined}
+          aria-describedby={error ? `${name}-field-error` : undefined}
+          onInput={onInput}
+        />
+        <select name={currencyName} defaultValue={currency || DEFAULT_CURRENCY} aria-label={`${label} currency`}>
+          {CURRENCIES.map((c) => (
+            <option key={c} value={c}>
+              {c}
+            </option>
+          ))}
+        </select>
+      </div>
+      {error && (
+        <small id={`${name}-field-error`} className="field-error">
+          {error}
+        </small>
+      )}
+    </div>
   );
 }

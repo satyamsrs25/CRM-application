@@ -1,7 +1,22 @@
-from conftest import login_as
+from conftest import finish_stage_tasks, login_as
 """Tests for the full CRM flow. Run from the backend folder:  pytest -v"""
 import itertools
 from datetime import datetime, timedelta
+
+from app.services import BUSINESS_TIMEZONE
+
+
+def in_server_time(value: str) -> str:
+    """A date and time in the server's own zone, written with its offset: a demo time without an offset is IST
+    (the business time zone), and these tests check reminders in server time."""
+    return datetime.fromisoformat(value).astimezone().isoformat()
+
+
+def tonight_ist() -> datetime:
+    """Later today in IST (Home > Today's Events lists the demos on today's IST date)."""
+    ist_now = datetime.now(BUSINESS_TIMEZONE).replace(second=0, microsecond=0)
+    return max(ist_now.replace(hour=23, minute=59), ist_now + timedelta(minutes=1))
+
 
 TASK = {"title": "Synthetic follow-up task", "due_date": "2030-01-15T10:00:00"}  # every stage change needs one
 
@@ -12,12 +27,13 @@ LEAD = {"salutation": "Mr.", "first_name": "Arjun", "last_name": "Mehta", "compa
 
 
 def new_lead(client, name=None, **extra):
-    """name="Neha Gupta" is split into first_name / last_name, like the Salesforce form."""
+    """name="Neha Gupta" is split into first_name / last_name, like the Salesforce form (a one-word name gets the first
+    name "Test": new leads need one)."""
     if name:
         first, _, last = name.rpartition(" ")
-        extra = {"first_name": first or None, "last_name": last, **extra}
+        extra = {"first_name": first or "Test", "last_name": last, **extra}
     extra.setdefault("email", f"lead{next(EMAILS)}@bf.in")  # one open lead per email (duplicate check)
-    res = client.post("/api/leads", json={**LEAD, **extra})
+    res = client.post("/api/leads", json={"first_name": "Test", "source": "Website", **LEAD, **extra})
     assert res.status_code == 201, res.text
     return res.json()
 
@@ -58,12 +74,13 @@ def test_create_lead_starts_at_new_with_first_task(client):
 
 
 def test_lead_validation(client):
-    assert client.post("/api/leads", json={"company": "x"}).status_code == 422  # last name required
-    assert client.post("/api/leads", json={"last_name": "x"}).status_code == 422  # company required
-    assert client.post("/api/leads", json={"last_name": "x", "company": "c", "source": "Fax"}).status_code == 422
-    assert client.post("/api/leads", json={"last_name": "x", "company": "c", "salutation": "Sir"}).status_code == 422
-    assert client.post("/api/leads", json={"last_name": "x", "company": "c", "owner_id": 99}).status_code == 400  # no such user
-    assert login_as(client, 1).post("/api/leads", json={"last_name": "x", "company": "c", "owner_id": 99}).status_code == 400
+    no_last = client.post("/api/leads", json={"first_name": "Test", "source": "Website", "company": "x"})
+    assert no_last.status_code == 201 and no_last.json()["last_name"] == ""  # Last Name is optional (Vinay)
+    assert client.post("/api/leads", json={"first_name": "Test", "source": "Website", "last_name": "x"}).status_code == 422  # company required
+    assert client.post("/api/leads", json={"first_name": "Test", "last_name": "x", "company": "c", "source": "Fax"}).status_code == 422
+    assert client.post("/api/leads", json={"first_name": "Test", "source": "Website", "last_name": "x", "company": "c", "salutation": "Sir"}).status_code == 422
+    assert client.post("/api/leads", json={"first_name": "Test", "source": "Website", "last_name": "x", "company": "c", "owner_id": 99}).status_code == 400  # no such user
+    assert login_as(client, 1).post("/api/leads", json={"first_name": "Test", "source": "Website", "last_name": "x", "company": "c", "owner_id": 99}).status_code == 400
     assert client.get("/api/leads/999").status_code == 404
 
 
@@ -81,15 +98,15 @@ def test_list_filter_search_and_edit(client):
 
 def test_stage_change_closes_old_task_and_creates_next(client):
     lead = new_lead(client)
-    demo_at = "2026-12-01T11:00:00"
+    demo_at = "2037-12-01T11:00:00"
     nurt = client.put(f"/api/leads/{lead['id']}/stage", json={"task": TASK, "stage": "Nurturing", "completed_stages": ["New"], "note": "call in 2 weeks"}).json()
     assert [t["title"] for t in open_tasks(nurt)] == [TASK["title"]]  # the user's new task, not a system follow-up
     assert any(t["status"] == "Auto-closed" for t in nurt["tasks"])
-    demo = client.put(f"/api/leads/{lead['id']}/stage", json={"task": TASK, "completed_stages": ["New", "Nurturing"], "stage": "Demo", "demo_date": demo_at, "note": "Synthetic test note"}).json()
+    demo = client.put(f"/api/leads/{lead['id']}/stage", json={"task": TASK, "completed_stages": ["New", "Nurturing"], "stage": "Demo", "demo_date": in_server_time(demo_at), "note": "Synthetic test note"}).json()
     assert demo["demo_date"] == demo_at
     # the demo reminder is due at the demo; a prep task is due at 9 AM the day before; and the user's new task
     assert sorted((t["title"], t["due_date"]) for t in open_tasks(demo)) == [
-        ("Conduct demo - Arjun Mehta", demo_at), ("Prepare for demo - Arjun Mehta", "2026-11-30T09:00:00"),
+        ("Conduct demo - Arjun Mehta", demo_at), ("Prepare for demo - Arjun Mehta", "2037-11-30T09:00:00"),
         (TASK["title"], TASK["due_date"])]
     assert [h["to_stage"] for h in demo["history"]] == ["New", "Nurturing", "Demo"]
     assert demo["history"][1]["note"] == "call in 2 weeks"
@@ -149,11 +166,13 @@ def test_convert_into_existing_account(client):
 
 def test_opportunity_proposal_won(client):
     oid = convert(client, new_lead(client)["id"], expected_value=180000)["opportunity"]["id"]
+    finish_stage_tasks(client, oid)  # each stage's task is done before the deal moves on
     prop = client.put(f"/api/opportunities/{oid}/stage", json={"task": TASK, "stage": "Proposal", "completed_stages": ["Discovery"], "note": "Synthetic test note"}).json()
     # the close-date reminder stays open across Opportunity -> Proposal
     assert sorted(t["title"] for t in open_tasks(prop)) == ["Close date coming up - Bright Future Coaching - Opportunity",
                                                             TASK["title"]]
     assert prop["probability"] == 75
+    finish_stage_tasks(client, oid)
     won = client.post(f"/api/opportunities/{oid}/won", json={"task": TASK, "completed_stages": ["Discovery", "Proposal"], "note": "Synthetic test note"}).json()
     assert won["stage"] == "Won" and won["final_value"] == 180000 and won["closed_at"] and won["probability"] == 100
     assert [t["title"] for t in open_tasks(won)] == [TASK["title"]]  # only the post-sale task stays open
@@ -163,6 +182,7 @@ def test_opportunity_proposal_won(client):
 
 def test_won_needs_a_value(client):
     oid = convert(client, new_lead(client)["id"])["opportunity"]["id"]
+    finish_stage_tasks(client, oid)
     assert client.post(f"/api/opportunities/{oid}/won", json={"task": TASK, "completed_stages": ["Discovery", "Proposal"], "note": "Synthetic test note"}).status_code == 400
     assert client.post(f"/api/opportunities/{oid}/won", json={"task": TASK, "completed_stages": ["Discovery", "Proposal"], "final_value": 5000, "note": "Synthetic test note"}).json()["final_value"] == 5000
 
@@ -209,7 +229,7 @@ def test_notes_and_notifications(client):
     new_lead(client, name="Given Away")  # Priya (Manager) creates it for Ravi
     login_as(client, 2)
     unread = [n for n in client.get("/api/notifications").json() if not n["is_read"]]
-    assert len(unread) == 1 and unread[0]["title"] == "Lead assigned to you" and "by Priya Sharma" in unread[0]["message"]
+    assert len(unread) == 1 and unread[0]["title"] == "Lead assigned to you" and "Created by: Priya Sharma" in unread[0]["message"]
     client.put(f"/api/notifications/{unread[0]['id']}/read")
     assert [n for n in client.get("/api/notifications").json() if not n["is_read"]] == []
 
@@ -221,13 +241,14 @@ def test_home_page(client):
     lost = new_lead(client, name="B")
     client.post(f"/api/leads/{lost['id']}/lost", json={"lost_reason": "Price", "lost_notes": "Synthetic test note"})
     won = convert(client, new_lead(client, name="C", company="Won Co")["id"], expected_value=100000)["opportunity"]["id"]
+    finish_stage_tasks(client, won)
     client.post(f"/api/opportunities/{won}/won", json={"task": TASK, "completed_stages": ["Discovery", "Proposal"], "final_value": 90000, "note": "Synthetic test note"})
     today = datetime.now().date().isoformat()
     convert(client, new_lead(client, name="D", company="Open Co")["id"], expected_value=40000, expected_close_date=today)
-    later = (datetime.now() + timedelta(days=200)).date().isoformat()  # next quarter or later: not in Close Deals
+    later = (datetime.now() + timedelta(days=200)).date().isoformat()  # created now: in the period, whatever its close date
     convert(client, new_lead(client, name="F", company="Later Co")["id"], expected_value=5000, expected_close_date=later)
     demo = new_lead(client, name="E", company="Demo Co")
-    client.put(f"/api/leads/{demo['id']}/stage", json={"task": TASK, "completed_stages": ["New", "Nurturing"], "stage": "Demo", "demo_date": f"{today}T23:30:00", "note": "Synthetic test note"})
+    client.put(f"/api/leads/{demo['id']}/stage", json={"task": TASK, "completed_stages": ["New", "Nurturing"], "stage": "Demo", "demo_date": tonight_ist().isoformat(), "note": "Synthetic test note"})
 
     home = client.get("/api/home").json()
     assert home["summary"]["total_leads"] == 6 and home["summary"]["won_deals"] == 1
@@ -237,12 +258,12 @@ def test_home_page(client):
     assert home["won_vs_lost"][0] == {"outcome": "Won", "deals": 1, "value": 90000}
     cards = home["seller_home"]
     deals = cards["close_deals"]
-    assert (deals["total_pipeline"], deals["open"], deals["won"], deals["lost"]) == (130000, 40000, 90000, 0)
-    assert [d["name"] for d in cards["key_deals"]] == ["Open Co - Opportunity", "Later Co - Opportunity"]
-    assert [(e["type"], e["name"]) for e in cards["todays_events"]] == [("Demo", "E")]
+    # Overall Value: opportunities created in the period (default: the past 7 days), by their stage now
+    assert (deals["total_pipeline"], deals["open"], deals["won"], deals["lost"]) == (135000, 45000, 90000, 0)
+    assert [(e["type"], e["name"]) for e in cards["todays_events"]] == [("Demo", "Test E")]
     assert cards["accounts"]["total"] == 3 and cards["contacts"]["total"] == 3
-    assert cards["build_pipeline"]["leads_last_30_days"] == 6
-    assert cards["recent_records"]
+    assert cards["build_pipeline"]["total"] == 6
+    assert cards["scorecard"]["won"] == 1 and cards["scorecard"]["lost"] == 0 and cards["scorecard"]["win_rate"] == 100
     assert login_as(client, 1).get("/api/home", params={"owner_id": 1}).json()["summary"]["total_leads"] == 0
 
 
@@ -258,20 +279,34 @@ def test_edit_lead_name_updates_full_name(client):
     lead = new_lead(client)
     edited = client.put(f"/api/leads/{lead['id']}", json={"first_name": "Arjun K.", "salutation": "Dr."}).json()
     assert edited["name"] == "Arjun K. Mehta" and edited["salutation"] == "Dr."
-    assert client.put(f"/api/leads/{lead['id']}", json={"last_name": ""}).status_code == 422
+    cleared = client.put(f"/api/leads/{lead['id']}", json={"last_name": ""})  # optional: the first name stays
+    assert cleared.status_code == 200 and cleared.json()["name"] == "Arjun K."
     assert client.put(f"/api/leads/{lead['id']}", json={"company": None}).status_code == 400
 
 
 def test_lead_without_first_name(client):
-    lead = new_lead(client, first_name=None, last_name="Gupta")
+    # new leads need a first name...
+    res = client.post("/api/leads", json={**LEAD, "first_name": None, "last_name": "Gupta", "email": "gupta@bf.in"})
+    assert res.status_code == 422 and "Enter the lead's first name." in res.text
+    # ...but an older lead without one is still shown by its last name, and other edits save
+    from app.database import get_db
+    from app.main import app
+    from app.models import Lead
+    db = next(app.dependency_overrides[get_db]())
+    old = Lead(first_name=None, last_name="Gupta", company="Older Co", source="Website", owner_id=2, stage="New")
+    db.add(old)
+    db.commit()
+    lead = client.get(f"/api/leads/{old.id}").json()
     assert lead["name"] == "Gupta"
+    assert client.put(f"/api/leads/{old.id}", json={"title": "Owner", "first_name": None}).json()["name"] == "Gupta"
+    db.close()
 
 
 def test_contacts_and_probability_edit(client):
     acc = client.post("/api/accounts", json={"name": "Sunrise Hospitals", "industry": "Healthcare", "phone": "+1 555 0111"}).json()
     c = client.post("/api/contacts", json={"salutation": "Dr.", "first_name": "Meera", "last_name": "Iyer",
                                            "job_title": "Director", "email": "meera@sunrise.test",
-                                           "phone": "+1 555 0112", "account_id": acc["id"]}).json()
+                                           "phone": "+1 212-555-0112", "account_id": acc["id"]}).json()
     assert c["full_name"] == "Meera Iyer" and c["account_name"] == "Sunrise Hospitals"
     assert client.post("/api/contacts", json={"first_name": "x", "email": "x@sunrise.test", "phone": "+1 555 0113",
                                               "account_id": acc["id"]}).status_code == 422  # no last name
@@ -286,15 +321,15 @@ def test_contacts_and_probability_edit(client):
 def test_demo_reminders_follow_the_demo_date(client):
     lead = new_lead(client)
     lid = lead["id"]
-    client.put(f"/api/leads/{lid}/stage", json={"task": TASK, "completed_stages": ["New", "Nurturing"], "stage": "Demo", "demo_date": "2026-12-01T11:00:00", "note": "Synthetic test note"})
+    client.put(f"/api/leads/{lid}/stage", json={"task": TASK, "completed_stages": ["New", "Nurturing"], "stage": "Demo", "demo_date": in_server_time("2037-12-01T11:00:00"), "note": "Synthetic test note"})
     # reschedule from the Edit form: both demo reminders move and are re-armed; the user's own task keeps its date
-    client.put(f"/api/leads/{lid}", json={"demo_date": "2026-12-10T15:30:00"})
+    client.put(f"/api/leads/{lid}", json={"demo_date": in_server_time("2037-12-10T15:30:00")})
     tasks = {t["title"].split(" - ")[0]: t for t in open_tasks(client.get(f"/api/leads/{lid}").json())}
     assert set(tasks) == {"Conduct demo", "Prepare for demo", TASK["title"]}
-    assert tasks["Conduct demo"]["due_date"] == "2026-12-10T15:30:00"
-    assert tasks["Conduct demo"]["reminder_at"] == "2026-12-10T14:30:00"  # 1 hour before
+    assert tasks["Conduct demo"]["due_date"] == "2037-12-10T15:30:00"
+    assert tasks["Conduct demo"]["reminder_at"] == "2037-12-10T14:30:00"  # 1 hour before
     assert tasks[TASK["title"]]["due_date"] == TASK["due_date"]
-    assert tasks["Prepare for demo"]["due_date"] == tasks["Prepare for demo"]["reminder_at"] == "2026-12-09T09:00:00"
+    assert tasks["Prepare for demo"]["due_date"] == tasks["Prepare for demo"]["reminder_at"] == "2037-12-09T09:00:00"
     bell = [n["title"] for n in client.get("/api/notifications", params={"user_id": 2}).json()]
     assert "Lead demo rescheduled" in bell
     # moving back to Nurturing closes both demo reminders
@@ -306,7 +341,7 @@ def test_demo_reminders_follow_the_demo_date(client):
 def test_no_prep_task_when_demo_is_too_soon(client):
     lead = new_lead(client)
     soon = (datetime.now() + timedelta(hours=3)).replace(microsecond=0, second=0)
-    demo = client.put(f"/api/leads/{lead['id']}/stage", json={"task": TASK, "completed_stages": ["New", "Nurturing"], "stage": "Demo", "demo_date": soon.isoformat(), "note": "Synthetic test note"}).json()
+    demo = client.put(f"/api/leads/{lead['id']}/stage", json={"task": TASK, "completed_stages": ["New", "Nurturing"], "stage": "Demo", "demo_date": in_server_time(soon.isoformat()), "note": "Synthetic test note"}).json()
     titles = [t["title"] for t in open_tasks(demo)]
     if soon.date() == datetime.now().date():  # prep time (9 AM yesterday) is already past
         assert sorted(titles) == ["Conduct demo - Arjun Mehta", TASK["title"]]
@@ -332,7 +367,7 @@ def test_close_date_reminder(client):
 
 def test_new_owner_gets_the_reminders(client):
     lead = new_lead(client)
-    client.put(f"/api/leads/{lead['id']}/stage", json={"task": TASK, "completed_stages": ["New", "Nurturing"], "stage": "Demo", "demo_date": "2026-12-01T11:00:00", "note": "Synthetic test note"})
+    client.put(f"/api/leads/{lead['id']}/stage", json={"task": TASK, "completed_stages": ["New", "Nurturing"], "stage": "Demo", "demo_date": "2037-12-01T11:00:00", "note": "Synthetic test note"})
     login_as(client, 3).put(f"/api/leads/{lead['id']}", json={"owner_id": 1})  # the Admin transfers it to Priya
     tasks = open_tasks(client.get(f"/api/leads/{lead['id']}").json())
     assert {t["owner_id"] for t in tasks if t["is_auto"]} == {1}  # system reminders follow the new owner

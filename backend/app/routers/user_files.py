@@ -2,7 +2,8 @@
 
 Same rules as adding one user: a company email (ALLOWED_EMAIL_DOMAINS), no email that already has an account, and a
 role of Salesperson, Manager or Admin (Salesperson when the column is empty). Each new user gets the usual welcome
-email with a temporary password (from the file, or generated when the file has none). Logged in the Activity Log.
+email with a one-time link to set their own password (app/password_links.py). A Password column, if the file has one,
+is still saved but never emailed. Logged in the Activity Log.
 """
 import secrets
 import string
@@ -11,9 +12,10 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app import password_links, passwords
 from app.database import get_db
 from app.models import User
-from app.routers.auth import EMAIL_RE, account_email, allowed_domains, hash_password
+from app.routers.auth import EMAIL_RE, allowed_domains, hash_password
 from app.routers.lead_files import issue_list, key, read_rows, text_of
 from app.security import require_admin
 from app.services import log_activity
@@ -85,9 +87,8 @@ async def import_users(file: UploadFile = File(...), dry_run: bool = Form(True),
             problem = f"{email} is not a company email (" + " or ".join("@" + d for d in domains) + ")"
         elif role is None:
             problem = f"Role '{raw.get('role')}' is not Salesperson, Manager or Admin"
-        elif password and (len(password) < 8 or not (any(c.isalpha() for c in password)
-                                                       and any(c.isdigit() for c in password))):
-            problem = "Password must have at least 8 characters, with letters and numbers"
+        elif password and passwords.problem(password):
+            problem = passwords.problem(password)
         if problem:
             errors.append({"row": number_in_file, "reason": problem})
         elif email in taken:
@@ -112,12 +113,12 @@ async def import_users(file: UploadFile = File(...), dry_run: bool = Form(True),
     if dry_run or not ready:
         return result
     for person in ready:
-        password = person["password"] or temporary_password()
+        password = person["password"]
         user = User(full_name=person["full_name"], email=person["email"], role=person["role"],
-                    password_hash=hash_password(password))
+                    password_hash=hash_password(password) if password else password_links.unusable_password_hash())
         db.add(user)
         db.flush()
-        account_email(db, user, password, new=True)  # the usual welcome email, sent after the save
+        password_links.send_setup_link(db, user)  # the usual welcome email (a set-password link), sent after the save
         result["created"] += 1
     counts = ", ".join(f"{n} {r}{'s' if n != 1 else ''}" for r, n in result["roles"].items() if n)
     log_activity(db, me.id, "Users uploaded", file.filename or "file",

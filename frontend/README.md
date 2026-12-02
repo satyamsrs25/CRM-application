@@ -30,14 +30,14 @@ Calls to `/api` are forwarded to `http://127.0.0.1:8001` (see `vite.config.js`).
 | --- | --- |
 | Login | Log in (`POST /api/auth/login`); the token is sent on every request |
 | Users (Admin) | Add users, change roles, reset passwords, deactivate, transfer records |
-| Home (Seller Home) | Close Deals, Plan My Accounts, Grow Relationships, Build Pipeline, Key Deals, Today's Events, Today's Tasks, Recent Records and Assistant, for the logged-in user |
-| Leads | List views (All Open Leads, My Open Leads, Converted, Lost), sort, search, New |
+| Home | One dashboard per role, with a period selector (Past 1 week or a custom range). Salesperson and a Manager's Me view: Action Needed, Scheduled Demos (each with Today and Upcoming), Overall Value, Follow-up Radar, My Scorecard, Recent Activity. Manager's My Team view: Action Needed, Scheduled Demos, Overall Value, Win/Loss Analysis, Team Performance. Admin (every record): Overall Value, Win/Loss Analysis, Lead Sources, Closing Soon, Follow-up Radar, Recent Activity. Each card is shown by its "Home dashboard" permission |
+| Leads | List views (All Open Leads, My Open Leads, Converted, Lost), sort, search, New. Columns include Owner and Transferred To (to whom and when). Transfer Requests: ask for someone else's lead (Request Transfer on the lead, or from the "email already in the CRM" message) and approve or reject requests for yours |
 | Lead page | Highlights, path (New → Nurturing → Demo → Converted), Convert, Mark as Lost, Details and Activity tabs, notes, stage history |
 | Opportunities | Table or Kanban (drag a deal to change its stage) |
 | Opportunity page | Path (Opportunity → Proposal → Won), Mark as Won / Lost, Activity, Details |
 | Accounts / Contacts | Lists and record pages with related contacts and opportunities |
 | Tasks | My Open Tasks, Today, Overdue, Completed, All; complete with the checkbox |
-| Send Email | From a lead, opportunity, contact or account: To, Cc, subject, message and attachments; sent emails show on the record |
+| Send Email | From a lead, opportunity or contact: To, Cc, subject, message and attachments; sent emails show on the record (accounts list their email history) |
 
 More screenshots in `docs/`: [lead page](docs/lead-page.png), [send email](docs/send-email.png), [opportunity Kanban](docs/opportunities-kanban.png), [App Launcher](docs/app-launcher.png), [login](docs/login.png).
 
@@ -65,6 +65,7 @@ Every notification, task, Assistant item and Home card opens the record it is ab
 | `src/api.js` | API calls and request/response mapping |
 | `src/useWorkspace.js` | Loads and refreshes data from the API |
 | `src/domain.js`, `src/format.js` | Dropdown values and display formatting |
+| `src/listHelpers.js` | List page wording and rules without React (paging text, filter chips, selection bar actions, empty states), tested in `domain.test.js` |
 | `src/ui.jsx` | Icons, ring charts, path bar and other small pieces |
 
 ## Tests

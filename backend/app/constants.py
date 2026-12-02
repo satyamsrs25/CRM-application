@@ -15,7 +15,9 @@ LEAD_START = "New"
 # Optional stages (Revisit: only when a lead asks to be contacted again later) may be passed over.
 LEAD_FLOW = ["New", "Nurturing", "Revisit", "Demo"]   # then Convert
 LEAD_OPTIONAL_STAGES = ["Revisit"]
-LEAD_SOURCES = ["Website", "Referral", "Phone", "Email", "Event", "Social Media", "Other", "Upload"]  # Upload: bulk upload
+LEAD_SOURCES = ["Website", "LinkedIn", "Referral", "Phone", "Email", "Event", "Social Media", "Other", "Upload"]  # Upload: bulk upload
+# "Other": the user says what the source is (leads.source_detail, at most this many characters)
+LEAD_SOURCE_DETAIL_MAX = 100
 
 # Opportunity path: Opportunity -> Discovery -> Proposal -> Won; Lost from any open stage
 OPPORTUNITY_STAGES = ["Opportunity", "Discovery", "Proposal", "Won", "Lost"]
@@ -32,6 +34,10 @@ TASK_STATUSES = ["Open", "Done", "Auto-closed"]
 TASK_PRIORITIES = ["Low", "Normal", "High"]
 
 USER_ROLES = ["Salesperson", "Manager", "Admin"]
+
+# Currency of a lead's turnover and an opportunity's amount (chosen per record; amounts are never converted)
+CURRENCIES = ["USD", "INR", "EUR", "CAD", "AUD", "AED"]
+DEFAULT_CURRENCY = "USD"
 SALUTATIONS = ["Mr.", "Ms.", "Mrs.", "Dr.", "Prof."]
 
 # Win probability (%) per opportunity stage, like Salesforce
@@ -44,7 +50,7 @@ AUTO_TASKS = {
     "Revisit": ("Revisit lead", 7, "Normal"),  # due on the chosen revisit date
     "Demo": ("Conduct demo", 3, "High"),
     "Opportunity": ("Schedule discovery call", 2, "Normal"),
-    "Discovery": ("Send proposal", 3, "Normal"),
+    "Discovery": ("Send proposal", 3, "High"),
     "Proposal": ("Follow up on proposal", 3, "High"),
 }
 

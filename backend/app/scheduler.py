@@ -3,7 +3,12 @@
 - Reminder: when a task's reminder time is reached, the owner gets a bell reminder and an email (once).
             This covers follow-ups, demo reminders ("Conduct demo", "Prepare for demo") and close-date reminders.
 - Overdue:  once a day, the owner of each open task that is past its due date gets an email and a bell reminder.
+- Demos:    "Conduct demo" and "Prepare for demo" are reminded before the demo only. Once the demo time has passed the
+            task shows as overdue in Tasks, but no more bell reminders or emails are sent (DEMO_TASKS).
+- Deleted Leads: a deleted lead's copy is deleted for good after 90 days (app/routers/deleted_leads.py).
 Reminders stay on the bell until the task is done (see GET /api/notifications).
+No reminder or email is sent because a lead or opportunity has stayed at its stage without updates: the
+"No Activity (3+ Days)" list views show those records (app/idle_reminders.py) and send nothing.
 """
 import asyncio
 import logging
@@ -13,10 +18,13 @@ from datetime import datetime
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.constants import AUTO_TASKS, DEMO_PREP_TASK
 from app.models import Notification, Task
+from app.routers.deleted_leads import purge_expired
 from app.services import notify, now, record_link, start_of_today
 
 log = logging.getLogger("crm.scheduler")
+DEMO_TASKS = (AUTO_TASKS["Demo"][0], DEMO_PREP_TASK)  # reminded before the demo, silent once it has passed
 
 
 def run_checks(db: Session) -> dict:
@@ -26,6 +34,9 @@ def run_checks(db: Session) -> dict:
                            Task.reminder_at <= current, Task.reminder_sent.is_(False))
     ).all()
     for task in reminders:
+        if task.title in DEMO_TASKS and task.due_date < current:
+            task.reminder_sent = True  # the demo is past (e.g. the server was off at reminder time): no reminder now
+            continue
         message = f"{task.title} is due {task.due_date:%d %b %Y %I:%M %p}."
         if task.description:
             message += f"\n{task.description}"
@@ -34,7 +45,8 @@ def run_checks(db: Session) -> dict:
         task.reminder_sent = True
 
     today = start_of_today()
-    overdue = db.scalars(select(Task).where(Task.status == "Open", Task.due_date < today)).all()
+    overdue = db.scalars(select(Task).where(Task.status == "Open", Task.due_date < today,
+                                            Task.title.not_in(DEMO_TASKS))).all()  # a past demo: overdue, no emails
     sent_today = set(db.scalars(
         select(Notification.task_id).where(Notification.title == "Task overdue", Notification.created_at >= today)
     ).all())
@@ -47,7 +59,10 @@ def run_checks(db: Session) -> dict:
                f"{task.title} was due {task.due_date:%d %b %Y} ({days} day{'s' if days != 1 else ''} ago).",
                task_id=task.id, link=record_link(lead_id=task.lead_id, opportunity_id=task.opportunity_id), kind="reminder")
         count += 1
+    expired = purge_expired(db)
     db.commit()
+    if expired:
+        log.info("Deleted Leads older than 90 days removed for good: %s", expired)
     return {"reminders": len(reminders), "overdue": count}
 
 

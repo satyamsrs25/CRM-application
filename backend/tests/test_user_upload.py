@@ -32,7 +32,7 @@ def upload(client, rows, dry_run=False, name="people.csv"):
 PEOPLE = [
     ["Full Name", "Email", "Role", "Password"],
     ["Tara Nair", "Tara.Nair@srs-example.com", "Sales Rep", ""],
-    ["Kiran Rao", "kiran@srs-example.com", "manager", "Start2026"],
+    ["Kiran Rao", "kiran@srs-example.com", "manager", "Start@2026"],
     ["Repeat", "kiran@srs-example.com", "", ""],                 # repeated in the file
     ["Old Account", "ravi@crm.test", "", ""],                     # not a company email
     ["Gmail User", "someone@gmail.com", "Salesperson", ""],       # personal email
@@ -58,12 +58,16 @@ def test_check_then_create_with_welcome_emails(client, outbox):
     users = {u["email"]: u for u in admin.get("/api/users").json()}
     assert (users["tara.nair@srs-example.com"]["role"], users["kiran@srs-example.com"]["role"]) == ("Salesperson", "Manager")
     welcome = {m["to"][0] if isinstance(m["to"], list) else m["to"]: m for m in outbox}
-    assert "Temporary password: Start2026" in welcome["kiran@srs-example.com"]["body"]
+    # each gets a set-password link; no password is emailed (Kiran's from the file still works)
+    assert "Start@2026" not in welcome["kiran@srs-example.com"]["body"]
+    assert client.post("/api/auth/login", json={"email": "kiran@srs-example.com", "password": "Start@2026"}).status_code == 200
     tara_mail = welcome["tara.nair@srs-example.com"]["body"]
-    temp = tara_mail.split("Temporary password: ")[1].split("\n")[0]
-    assert len(temp) == 10 and client.post("/api/auth/login", json={"email": "tara.nair@srs-example.com",
-                                                                     "password": temp}).status_code == 200
-    log = login_as(client, 3).get("/api/activity-log").json()[0]
+    assert "Temporary password" not in tara_mail
+    token = tara_mail.split("/#/set-password/")[1].split()[0]
+    assert client.post("/api/auth/set-password", json={"token": token, "password": "Tara@2026x"}).status_code == 200
+    assert client.post("/api/auth/login", json={"email": "tara.nair@srs-example.com",
+                                                "password": "Tara@2026x"}).status_code == 200
+    log = next(e for e in login_as(client, 3).get("/api/activity-log").json() if e["action"] == "Users uploaded")
     assert log["action"] == "Users uploaded" and "2 created (1 Salesperson, 1 Manager)" in log["details"]
     # the same file again: everyone already has an account
     again = upload(admin, PEOPLE[:3], dry_run=True).json()

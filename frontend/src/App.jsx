@@ -1,16 +1,25 @@
 import AssistantPage from "./AssistantPage";
-import CampaignsPage from "./CampaignsPage";
+import CampaignsPage, { CampaignProgressPopups } from "./CampaignsPage";
 import React, { useEffect, useState } from "react";
 import { api, setToken } from "./api";
+import { senderClosing } from "./domain";
 import { EmailComposer } from "./Email";
+import IdleSignOut from "./IdleSession";
+import { clearActivityClock, idleNotice, idleState, lastActivityTime, startActivityClock } from "./idleSession";
 import Header, { Sidebar } from "./Header";
 import ListView from "./ListView";
+import { linkDestination } from "./linkAccess";
 import Login from "./Login";
+import SetPassword from "./SetPassword";
+import { passwordLinkToken } from "./domain";
 import Modal from "./Modal";
-import RecordPage from "./RecordPage";
+import RecordPage, { RecordUnavailable } from "./RecordPage";
 import { AccountPage, ContactPage } from "./RelatedPages";
 import SellerHome from "./SellerHome";
+import { loadPeriod, savePeriod } from "./homePeriod";
 import TasksPage from "./TasksPage";
+import TransferRequestsPage from "./TransferRequests";
+import AnalyticsPage from "./Analytics";
 import ManageAccess, { ChangePassword, MyProfile } from "./UsersPage";
 import { can, canManageAccess } from "./permissions";
 import { Icon } from "./ui";
@@ -18,8 +27,27 @@ import { useWorkspace } from "./useWorkspace";
 
 const SESSION_KEY = "crm-session";
 const SCOPE_KEY = "crm-home-scope";
+const SIGNED_OUT_KEY = "crm-signed-out"; // why this browser last signed out, for the other tabs' sign-in page
 
-// The login (user + token) is remembered in this browser until Log Out or until the token expires.
+const storage = () => {
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+};
+const remember = (key, value) => {
+  try {
+    if (value) localStorage.setItem(key, value);
+    else localStorage.removeItem(key);
+  } catch {
+    /* storage unavailable */
+  }
+};
+
+// The login (user + token + the inactivity setting) is remembered in this browser until Log Out, the automatic
+// sign-out after inactivity (IdleSession.jsx), or until the server ends the session (expired, password changed...).
+// Every tab of the browser shares it: signing out in one signs out all.
 function loadSession() {
   try {
     localStorage.removeItem("crm-user"); // older versions saved the user without a token
@@ -45,22 +73,95 @@ function saveSession(session) {
 
 const readRoute = () => location.hash.slice(1) || "/";
 
+// SalesTrack's server didn't answer (no network, timed out, a gateway page instead of the API): a connection problem,
+// never reported as "no access". The alert above it says what happened and offers Reload data.
+function Unreachable() {
+  return (
+    <div className="page">
+      <section className="card pad">
+        <h2>Can&apos;t reach the server</h2>
+        <p>SalesTrack&apos;s server didn&apos;t answer. Check your connection, then select Reload data.</p>
+      </section>
+    </div>
+  );
+}
+
+// On opening the app: a saved login whose inactivity time ran out while the browser was closed or asleep is signed out
+// before anything loads (the server ends it too), and the sign-in page says why. The address is kept.
+function openingState() {
+  const session = loadSession();
+  if (session && idleState(Date.now(), lastActivityTime(storage()) ?? Date.now(), session.policy).phase === "expired") {
+    api.logout("idle").catch(() => {});
+    saveSession(null);
+    clearActivityClock(storage());
+    return { session: null, notice: idleNotice(session.policy) };
+  }
+  return { session, notice: false };
+}
+
 export default function App() {
-  const [session, setSession] = useState(loadSession);
-  const [sessionExpired, setSessionExpired] = useState(false);
+  const [opening] = useState(openingState);
+  const [session, setSession] = useState(opening.session);
+  const [sessionExpired, setSessionExpired] = useState(opening.notice);
+  // re-read the address when it changes, so a password link (#/set-password/...) opens and closes its page
+  const [, setAddress] = useState(readRoute);
+  useEffect(() => {
+    const onHash = () => setAddress(readRoute());
+    addEventListener("hashchange", onHash);
+    return () => removeEventListener("hashchange", onHash);
+  }, []);
   const update = (next) => {
     saveSession(next);
     setSession(next);
   };
   useEffect(() => {
-    // the backend said the login is no longer valid (expired, or the user was deactivated)
-    const onExpired = () => {
-      setSessionExpired(true);
+    // the backend said the login is no longer valid (expired, signed out after inactivity, password changed, signed out
+    // in another browser, the user was deactivated): its reason, or the usual words
+    const onExpired = (event) => {
+      const reason = event.detail && event.detail !== "Please log in again" ? event.detail : true;
+      setSessionExpired(reason);
+      clearActivityClock(storage());
       update(null);
     };
     addEventListener("crm-logout", onExpired);
     return () => removeEventListener("crm-logout", onExpired);
   }, []);
+  useEffect(() => {
+    // another tab of this browser signed in or out: this tab follows (one login per browser)
+    const onStorage = (event) => {
+      if (event.key !== SESSION_KEY && event.key !== null) return;
+      const next = loadSession(); // sets this tab's token when there is a login
+      if (!next) {
+        setToken("");
+        let why = null;
+        try {
+          why = localStorage.getItem(SIGNED_OUT_KEY);
+        } catch {
+          /* ignore */
+        }
+        setSessionExpired(why && why !== "logout" ? why : false); // the automatic sign-out's words, or none
+      }
+      setSession((current) => (next?.token === current?.token ? current : next));
+    };
+    addEventListener("storage", onStorage);
+    return () => removeEventListener("storage", onStorage);
+  }, []);
+  // Log Out, Sign out now and the automatic sign-out: the server ends the session first (its token stops working in
+  // every tab and anywhere it was copied), then this browser forgets it and the other tabs follow. After the automatic
+  // sign-out the address stays, so signing in continues where the person was; Log Out starts the next person at Home.
+  const signOut = (reason, { keepAddress = reason === "idle" } = {}) => {
+    api.logout(reason === "idle" ? "idle" : "logout").catch(() => {});
+    remember(SIGNED_OUT_KEY, reason === "idle" ? idleNotice(session?.policy) : "logout");
+    clearActivityClock(storage());
+    try {
+      sessionStorage.removeItem("crm-campaign-watch"); // the progress pop-ups of the person who signed out
+    } catch {
+      /* ignore */
+    }
+    setSessionExpired(reason === "idle" ? idleNotice(session?.policy) : false);
+    if (!keepAddress) window.location.hash = "/";
+    update(null);
+  };
   useEffect(() => {
     // pick up role / name changes the Admin made since this browser logged in
     if (!session) return;
@@ -73,28 +174,49 @@ export default function App() {
       })
       .catch(() => {});
   }, [session?.token]);
+  // Signing in continues to the page in the address bar: the record a link (an assignment email's "Open in
+  // SalesTrack") opened while signed out, or the page whose session expired. Log Out starts the next person at Home.
+  // a "Set your password" / reset link from an email opens its own page, signed in or not
+  const passwordToken = passwordLinkToken(readRoute());
+  if (passwordToken)
+    return (
+      <SetPassword
+        token={passwordToken}
+        onDone={() => {
+          window.location.hash = "/";
+          update(null); // sign in again with the new password
+        }}
+      />
+    );
   if (!session)
     return (
       <Login
         sessionExpired={sessionExpired}
-        onLogin={(user, token) => {
+        destination={linkDestination(readRoute())}
+        onLogin={(user, token, policy) => {
           setSessionExpired(false);
-          update({ user, token });
-          window.location.hash = "/";
+          remember(SIGNED_OUT_KEY, null);
+          startActivityClock(storage()); // the inactivity clock starts at sign-in
+          update({ user, token, policy });
         }}
       />
     );
   return (
-    <Workspace
-      key={session.user.id}
-      user={session.user}
-      onLogout={() => update(null)}
-      onUserChanged={(user) => update({ ...session, user })}
-    />
+    <>
+      <Workspace
+        key={session.user.id}
+        user={session.user}
+        onLogout={() => signOut("logout")}
+        onSwitchAccount={() => signOut("logout", { keepAddress: true })} // the same link opens after the next sign-in
+        onUserChanged={(user) => update({ ...session, user })}
+      />
+      {/* the warning after inactivity and the automatic sign-out (gone, with its listeners and timers, once signed out) */}
+      <IdleSignOut key={session.token} policy={session.policy} onSignOut={(reason) => signOut(reason)} />
+    </>
   );
 }
 
-function Workspace({ user, onLogout, onUserChanged }) {
+function Workspace({ user, onLogout, onSwitchAccount, onUserChanged }) {
   const [route, setRoute] = useState(readRoute);
   const [path, query = ""] = route.split("?");
   const section = path.split("/")[1] || "home";
@@ -118,7 +240,15 @@ function Workspace({ user, onLogout, onUserChanged }) {
       /* ignore */
     }
   };
-  const { data, run, error, loading, saving, reload, hasLoaded } = useWorkspace(section, id, user.id, homeScope);
+  // Home's period selector (remembered in this browser)
+  const [homePeriod, setHomePeriodState] = useState(loadPeriod);
+  const setHomePeriod = (value) => {
+    setHomePeriodState(value);
+    savePeriod(value);
+  };
+  const { data, run, error, offline, recordProblem, loading, saving, reload, hasLoaded } = useWorkspace(section, id, user.id, homeScope, homePeriod);
+  // the record of this route didn't load though the server answered (no access, not found, another error)
+  const unavailable = recordProblem && recordProblem.collection === section && String(recordProblem.id) === String(id) ? recordProblem : null;
   const [modal, setModal] = useState(null);
   const [toast, setToast] = useState("");
   const [composer, setComposer] = useState(null);
@@ -172,11 +302,12 @@ function Workspace({ user, onLogout, onUserChanged }) {
       notify(err.message);
     }
   };
-  // Email composer: target = { type, field, id, name, email, firstName }
+  // Email composer: target = { type, field, id, name, email, firstName, noEmail }. The closing is "Best regards," and
+  // the sender's name only (no role or email address), as the AI drafts end too.
   const openEmail = (target) =>
     setComposer({
       ...target,
-      greeting: `Hi ${target.firstName || ""},\n\n\n\nBest regards,\n${user.full_name}\n${user.email}`.replace("Hi ,", "Hello,"),
+      greeting: `Hi ${target.firstName || ""},\n\n\n\n${senderClosing(user.full_name)}`.replace("Hi ,", "Hello,"),
     });
   const convert = (leadId) => setModal({ type: "convert", record: data.leads.find((lead) => lead.id === leadId) });
 
@@ -189,31 +320,59 @@ function Workspace({ user, onLogout, onUserChanged }) {
         openTask={openTask}
         scope={homeScope}
         setScope={setHomeScope}
+        period={homePeriod}
+        setPeriod={setHomePeriod}
         teamDashboard={teamDashboard && !isAdmin}
       />
     );
   else if (["leads", "opportunities"].includes(section))
     page = id ? (
-      <RecordPage
-        key={section + id}
+      unavailable ? (
+        <RecordUnavailable
+          collection={section}
+          problem={unavailable}
+          user={user}
+          onSwitchAccount={onSwitchAccount}
+          onRetry={() => reload().catch(() => {})}
+        />
+      ) : offline && !data[section].some((x) => x.id === id) ? (
+        // a record that couldn't be fetched because the server didn't answer: not "doesn't exist or no access"
+        <Unreachable />
+      ) : (
+        <RecordPage
+          key={section + id}
+          collection={section}
+          item={data[section].find((x) => x.id === id)}
+          data={data}
+          user={user}
+          openLead={openLead}
+          openTask={openTask}
+          toggleTask={toggleTask}
+          convert={convert}
+          setModal={setModal}
+          openEmail={openEmail}
+          emailVersion={emailVersion}
+          reload={reload}
+        />
+      )
+    ) : (
+      <ListView
+        key={route}
         collection={section}
-        item={data[section].find((x) => x.id === id)}
         data={data}
         user={user}
-        openLead={openLead}
-        openTask={openTask}
-        toggleTask={toggleTask}
-        convert={convert}
+        openNew={openNew}
         setModal={setModal}
+        query={query}
+        notify={notify}
+        reload={reload}
+        openTask={openTask}
         openEmail={openEmail}
-        emailVersion={emailVersion}
       />
-    ) : (
-      <ListView key={route} collection={section} data={data} user={user} openNew={openNew} setModal={setModal} query={query} notify={notify} reload={reload} />
     );
   else if (section === "accounts")
     page = id ? (
-      <AccountPage id={id} data={data} user={user} openNew={openNew} openEmail={openEmail} emailVersion={emailVersion} />
+      <AccountPage id={id} data={data} user={user} openNew={openNew} emailVersion={emailVersion} />
     ) : (
       <ListView key={route} collection="accounts" data={data} user={user} openNew={openNew} setModal={setModal} query={query} />
     );
@@ -226,6 +385,8 @@ function Workspace({ user, onLogout, onUserChanged }) {
   else if (["users", "permissions", "activity", "team-activity"].includes(section) && canManageAccess(user))
     page = <ManageAccess tab={section === "users" ? "people" : section} user={user} data={data} reload={reload} notify={notify} onSelfChanged={onUserChanged} />;
   else if (section === "assistant") page = <AssistantPage user={user} reload={reload} />;
+  else if (section === "transfer-requests") page = <TransferRequestsPage key={query} user={user} reload={reload} query={query} />;
+  else if (section === "analytics") page = <AnalyticsPage user={user} query={query} />;
   else if (section === "campaigns") page = <CampaignsPage key={id || "list"} id={id} user={user} data={data} notify={notify} />;
   else if (section === "tasks")
     page = (
@@ -255,6 +416,7 @@ function Workspace({ user, onLogout, onUserChanged }) {
         openPassword={() => setPasswordOpen(true)}
         openProfile={() => setProfileOpen(true)}
         toggleSidebar={() => setNav(!collapsed)}
+        navCollapsed={collapsed}
       />
       <Sidebar section={section} data={data} user={user} collapsed={collapsed} />
       <main className="app-main">
@@ -273,12 +435,18 @@ function Workspace({ user, onLogout, onUserChanged }) {
             Loading…
           </div>
         ) : !hasLoaded ? (
-          <div className="page">
-            <section className="card pad">
-              <h2>Can't reach the server</h2>
-              <p>Start the backend, then select Reload data.</p>
-            </section>
-          </div>
+          // nothing loaded yet: "Can't reach the server" only when the server didn't answer; an answer that was an
+          // error (the alert above says which) is not a connection problem
+          offline ? (
+            <Unreachable />
+          ) : (
+            <div className="page">
+              <section className="card pad">
+                <h2>This page couldn&apos;t be loaded</h2>
+                <p>The server answered with an error (above). Select Reload data to try again.</p>
+              </section>
+            </div>
+          )
         ) : (
           page
         )}
@@ -319,6 +487,8 @@ function Workspace({ user, onLogout, onUserChanged }) {
           }}
         />
       )}
+      {/* bulk emails being sent: Sent / Queued / Failed, refreshed while you work */}
+      <CampaignProgressPopups />
       {toast && (
         <div className="toast" role="status">
           <Icon name="check" size={16} />

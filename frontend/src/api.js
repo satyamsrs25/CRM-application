@@ -1,15 +1,19 @@
+import { fromBusinessInput } from "./businessTime.js";
+import { transferRequestQuery } from "./transferRequestRules.js";
 // The React dev server proxies /api to the locally configured backend.
 const BASE = (import.meta.env?.VITE_API_BASE_URL || "/api").replace(/\/$/, "");
 
-// Login token from POST /auth/login, sent on every request. A 401 means the login expired
-// (or the user was deactivated): the app then goes back to the login page.
+// Login token from POST /auth/login, sent on every request. A 401 means the login ended (expired, signed out
+// elsewhere, signed out after inactivity, password changed, user deactivated): the app goes back to the login page,
+// with the API's reason when it gave one.
 let token = "";
 export const setToken = (value) => {
   token = value || "";
 };
 const authHeaders = () => (token ? { Authorization: `Bearer ${token}` } : {});
-function checkLogin(response) {
-  if (response.status === 401 && token) window.dispatchEvent(new Event("crm-logout"));
+function checkLogin(response, detail) {
+  if (response.status === 401 && token)
+    window.dispatchEvent(new CustomEvent("crm-logout", { detail: typeof detail === "string" ? detail : "" }));
 }
 
 export async function apiRequest(path, { method = "GET", body, signal } = {}) {
@@ -22,17 +26,26 @@ export async function apiRequest(path, { method = "GET", body, signal } = {}) {
       signal: signal || AbortSignal.timeout(15000),
     });
   } catch (error) {
-    throw new Error(
-      error.name === "TimeoutError"
-        ? "The backend took too long to respond. Try again."
-        : "Cannot reach the backend. Check that it is running and try again.",
+    // no answer at all (offline, refused, timed out): "unreachable", never mistaken for an access problem
+    throw Object.assign(
+      new Error(
+        error.name === "TimeoutError"
+          ? "The backend took too long to respond. Try again."
+          : "Cannot reach the backend. Check that it is running and try again.",
+      ),
+      { unreachable: true },
     );
   }
-  checkLogin(response);
   const result = await response.json().catch(() => null);
+  checkLogin(response, result?.detail);
   if (!response.ok) {
     const detail = result?.detail;
-    const message = Array.isArray(detail)
+    // a gateway in front of the API answered for it (502/503/504 without the API's own message): the API is
+    // unreachable. The API's own 502/503 (an AI or mail service it calls) keep their message and aren't "unreachable".
+    const gateway = [502, 503, 504].includes(response.status) && detail === undefined;
+    const message = gateway
+      ? `Cannot reach the backend (the server answered ${response.status}). Try again in a moment.`
+      : Array.isArray(detail)
       ? detail
           .map(
             (item) =>
@@ -42,10 +55,16 @@ export async function apiRequest(path, { method = "GET", body, signal } = {}) {
       : typeof detail === "string"
         ? detail
         : "The backend could not complete this request.";
-    throw new Error(message);
+    // the API's field errors stay with the error, so a form can show each under its field (domain.leadServerProblems)
+    throw Object.assign(new Error(message), {
+      status: response.status,
+      details: Array.isArray(detail) ? detail : null,
+      unreachable: gateway,
+    });
   }
+  // an answer that isn't the API's (e.g. a web page served instead of it): the API wasn't reached
   if (result === null)
-    throw new Error("The backend returned an unexpected response.");
+    throw Object.assign(new Error("The backend returned an unexpected response."), { unreachable: true });
   return result;
 }
 
@@ -57,7 +76,7 @@ export function leadPayload(values, editing = false) {
   const payload = {
     salutation: optional(values.salutation),
     first_name: optional(values.first_name?.trim()),
-    last_name: values.last_name.trim(),
+    last_name: (values.last_name || "").trim(), // optional: "" = no last name
     company: values.company.trim(),
     title: optional(values.title),
     industry: optional(values.industry),
@@ -67,13 +86,21 @@ export function leadPayload(values, editing = false) {
     company_website: optional(values.company_website?.trim()),
     company_linkedin_url: optional(values.company_linkedin_url?.trim()),
     annual_revenue: numeric(values.annual_revenue),
+    currency: values.currency || "USD",
     employees: numeric(values.employees),
     location: optional(values.location?.trim()),
     source: values.source || "Other",
+    // what an Other source is; any other source keeps no description
+    source_detail: (values.source || "Other") === "Other" ? optional(values.source_detail?.trim()) : null,
     owner_id: numeric(values.owner_id),
   };
-  if (editing) payload.demo_date = optional(values.demo_date);
+  if (editing) payload.demo_date = fromBusinessInput(optional(values.demo_date)); // typed in IST, sent with its offset
+  // Region (PhoneField's hidden input): the country chosen beside the phone, saved with the lead; the number is checked
+  // for it. Sent only once chosen (or a number was entered for it): an untouched default never becomes a Region, and an
+  // edit that leaves it alone keeps the saved one.
+  if (values.region) payload.phone_country = values.region;
   if (values.confirm_email_domain === "1") payload.confirm_email_domain = true; // checked: email domain differs from website
+  if (values.confirm_shared_phone === "1") payload.confirm_shared_phone = true; // the phone is shared with other records
   return payload;
 }
 export function taskPayload(values, editing = false) {
@@ -97,6 +124,7 @@ export function opportunityPayload(values) {
   return {
     name: values.name.trim(),
     expected_value: numeric(values.expected_value),
+    currency: values.currency || undefined,
     expected_close_date: optional(values.expected_close_date),
     primary_contact_id: numeric(values.primary_contact_id),
     owner_id: numeric(values.owner_id),
@@ -141,8 +169,8 @@ async function upload(
         : "Cannot reach the backend. Check that it is running and try again.",
     );
   }
-  checkLogin(response);
   const result = await response.json().catch(() => null);
+  checkLogin(response, result?.detail);
   if (!response.ok) {
     const detail = result?.detail;
     throw new Error(
@@ -182,15 +210,15 @@ async function fileRequest(path) {
   return response.blob();
 }
 
-// LinkedIn autofill (New Lead): the backend asks Apollo. The error keeps the HTTP status, so the form knows
-// whether trying again can help (503 = not set up on this server).
-async function lookupProfile(linkedinUrl) {
+// LinkedIn autofill (New Lead, and the contact forms): the backend asks Apollo. The error keeps the HTTP status, so the
+// form knows whether trying again can help (503 = not set up on this server).
+async function lookupProfile(linkedinUrl, path = "/leads/enrichment", extra = {}) {
   let response;
   try {
-    response = await fetch(`${BASE}/leads/enrichment`, {
+    response = await fetch(`${BASE}${path}`, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...authHeaders() },
-      body: JSON.stringify({ linkedin_url: linkedinUrl }),
+      body: JSON.stringify({ linkedin_url: linkedinUrl, ...extra }),
       signal: AbortSignal.timeout(30000),
     });
   } catch (error) {
@@ -203,8 +231,8 @@ async function lookupProfile(linkedinUrl) {
       { status: 0 },
     );
   }
-  checkLogin(response);
   const result = await response.json().catch(() => null);
+  checkLogin(response, result?.detail);
   if (!response.ok) {
     const detail = result?.detail;
     throw Object.assign(new Error(typeof detail === "string" ? detail : "The profile could not be looked up."), {
@@ -249,7 +277,7 @@ export const api = {
   // Tasks page: Mark as Done / Reassign the ticked tasks
   bulkTasks: (body) => apiRequest("/tasks/bulk", { method: "POST", body }),
   // Home > Whole team graphs
-  teamCharts: () => apiRequest("/home/team-charts"),
+  teamCharts: (query = "") => apiRequest(`/home/team-charts${query ? `?${query}` : ""}`),
   unqualifyLead: (id, values) => apiRequest(`/leads/${id}/unqualified`, { method: "POST", body: values }),
   reopenLead: (id, values) => apiRequest(`/leads/${id}/reopen`, { method: "POST", body: values }),
   stage: (collection, id, values) =>
@@ -266,6 +294,49 @@ export const api = {
     apiRequest(`/leads/${id}/convert`, { method: "POST", body: values }),
   transferLead: (id, values) =>
     apiRequest(`/leads/${id}/transfer`, { method: "POST", body: values }),
+  // the Unassigned Pool: give one pooled lead to a Salesperson (the Admin, or a Manager: their own team)
+  assignLead: (id, values) => apiRequest(`/leads/${id}/assign`, { method: "POST", body: values }),
+  // Assign for the ticked pooled leads (the Admin, or a Manager with Reassign owner): only these ids, each on its own
+  bulkAssignLeads: (lead_ids, to_user_id, note) =>
+    apiRequest("/leads/bulk-assign", { method: "POST", body: { lead_ids, to_user_id, note: note || null } }),
+  // ask for someone else's lead (the owner, their Manager or the Admin approves)
+  requestLeadTransfer: (id, reason) => apiRequest(`/leads/${id}/transfer-requests`, { method: "POST", body: { reason } }),
+  leadTransferRequests: (id) => apiRequest(`/leads/${id}/transfer-requests`),
+  // the Unassigned Pool: ask for the ticked leads at once (one request each; nothing is assigned)
+  requestPoolLeads: (lead_ids, reason) => apiRequest("/transfer-requests/bulk", { method: "POST", body: { lead_ids, reason } }),
+  transferRequests: (box = "all") => apiRequest(`/transfer-requests?box=${box}`),
+  // the Transfer Requests page: one page of a box, filtered by Requested By on the server before paging
+  transferRequestsPage: (params) => apiRequest(`/transfer-requests/page?${transferRequestQuery(params)}`),
+  // Approve / Reject Selected (To Approve, the Admin or a Manager): only these ids, each decided on its own
+  decideTransferRequests: (decision, requestIds, note) =>
+    apiRequest("/transfer-requests/bulk-decision", { method: "POST", body: { decision, request_ids: requestIds, note: note || null } }),
+  // Home > Analytics: each user's own charts, seen by their Manager and the Admin, and the reports sent up the line
+  analyticsOptions: () => apiRequest("/analytics/options"),
+  analyticsPeople: () => apiRequest("/analytics/people"),
+  analyticsBoard: (userId, filters = "") => apiRequest(`/analytics/boards/${userId}${filters ? `?${filters}` : ""}`),
+  previewAnalyticsChart: (chart) => apiRequest("/analytics/charts/preview", { method: "POST", body: chart }),
+  saveAnalyticsChart: (chart, id) =>
+    apiRequest(id ? `/analytics/charts/${id}` : "/analytics/charts", { method: id ? "PUT" : "POST", body: chart }),
+  removeAnalyticsChart: (id) => apiRequest(`/analytics/charts/${id}`, { method: "DELETE" }),
+  orderAnalyticsCharts: (ids) => apiRequest("/analytics/charts-order", { method: "PUT", body: { ids } }),
+  addSuggestedAnalyticsCharts: () => apiRequest("/analytics/charts/suggested", { method: "POST" }),
+  analyticsRecipients: () => apiRequest("/analytics/recipients"),
+  sendAnalyticsReport: (body) => apiRequest("/analytics/reports", { method: "POST", body }),
+  // Excel: the board (one sheet per chart), one chart of it, or a sent report
+  analyticsBoardExcel: (userId, filters = "", chartId = null) =>
+    api.downloadFile(`/analytics/boards/${userId}/excel?${[filters, chartId ? `chart_id=${chartId}` : ""].filter(Boolean).join("&")}`, "analytics.xlsx"),
+  analyticsReportExcel: (id) => api.downloadFile(`/analytics/reports/${id}/excel`, "analytics-report.xlsx"),
+  analyticsReports: (box = "received") => apiRequest(`/analytics/reports?box=${box}`),
+  analyticsReport: (id) => apiRequest(`/analytics/reports/${id}`),
+  reviewAnalyticsReport: (id, comment) => apiRequest(`/analytics/reports/${id}/review`, { method: "POST", body: { comment } }),
+  decideTransferRequest: (id, decision, note) =>
+    apiRequest(`/transfer-requests/${id}/${decision}`, { method: "POST", body: { note: note || null } }),
+  cancelTransferRequest: (id) => apiRequest(`/transfer-requests/${id}/cancel`, { method: "POST" }),
+  // duplicates while typing a new account or contact
+  accountDuplicates: (name, website) =>
+    apiRequest(`/accounts/duplicates?${new URLSearchParams({ ...(name ? { name } : {}), ...(website ? { website } : {}) })}`),
+  contactDuplicates: (params) =>
+    apiRequest(`/contacts/duplicates?${new URLSearchParams(Object.entries(params).filter(([, v]) => v))}`),
   cancelDemo: (id, values) =>
     apiRequest(`/leads/${id}/cancel-demo`, { method: "POST", body: values }),
   note: (collection, id, body) =>
@@ -286,10 +357,12 @@ export const api = {
       body: {
         name: v.name.trim(),
         industry: optional(v.industry),
-        phone: optional(v.phone),
-        website: optional(v.website),
+        website: optional(v.website?.trim()), // optional; New Account has no Phone
+        linkedin_url: optional(v.linkedin_url?.trim()), // the company's LinkedIn page, optional
         address: optional(v.address),
         owner_id: numeric(v.owner_id),
+        // a similar account exists (TCS / Tata Consultancy Services) and the user said this is a different company
+        ...(v.confirm_new_company === "1" ? { confirm_new_company: true } : {}),
       },
     }),
   saveContact: (v) =>
@@ -298,10 +371,12 @@ export const api = {
       body: {
         salutation: optional(v.salutation),
         first_name: optional(v.first_name?.trim()),
-        last_name: v.last_name.trim(),
+        last_name: (v.last_name || "").trim(), // optional
         job_title: optional(v.job_title),
         email: optional(v.email),
-        phone: optional(v.phone),
+        phone: optional(v.phone?.trim()), // optional; checked for its country, saved in international format
+        phone_country: v.region || null, // the Region chosen beside the phone (none: the number is checked for India)
+        linkedin_url: optional(v.linkedin_url?.trim()), // the person's LinkedIn profile, optional
         account_id: Number(v.account_id),
         owner_id: numeric(v.owner_id),
       },
@@ -311,21 +386,30 @@ export const api = {
       method: "POST",
       body: { email: email.trim(), password },
     }),
+  // Log Out and the automatic sign-out end the session on the server (backend/app/sessions.py); "idle" or "logout"
+  logout: (reason = "logout") => apiRequest("/auth/logout", { method: "POST", body: { reason } }),
+  // the person's own activity (never background refreshes), at most once a minute (idleSession.js)
+  reportActivity: () => apiRequest("/auth/activity", { method: "POST", body: {} }),
+  // Forgot password and the password-link page (no login needed)
+  forgotPassword: (email) => apiRequest("/auth/forgot-password", { method: "POST", body: { email: email.trim() } }),
+  checkPasswordLink: (token) => apiRequest(`/auth/password-link/${encodeURIComponent(token)}`),
+  setPassword: (token, password) => apiRequest("/auth/set-password", { method: "POST", body: { token, password } }),
   search: (q) => apiRequest(`/search?q=${encodeURIComponent(q)}`),
-  // AI Assistant (a reply can take several steps, so it may wait up to 2 minutes)
+  // AI Assistant (a reply can take several steps; a local Ollama model can take minutes, so it waits up to 5 minutes,
+  // like the web server in front of the API: frontend/nginx.conf)
   assistantStatus: () => apiRequest("/assistant/status"),
   // a saved chat: the server keeps its history (conversation_id null = start a new chat)
   assistantChat: (conversationId, message, fileIds = []) =>
     apiRequest("/assistant/chat", {
       method: "POST",
       body: { conversation_id: conversationId, message, file_ids: fileIds },
-      signal: AbortSignal.timeout(120000),
+      signal: AbortSignal.timeout(300000),
     }),
   assistantConfirm: (conversationId, confirmed) =>
     apiRequest("/assistant/confirm", {
       method: "POST",
       body: { conversation_id: conversationId, confirmed },
-      signal: AbortSignal.timeout(120000),
+      signal: AbortSignal.timeout(300000),
     }),
   assistantConversations: () => apiRequest("/assistant/conversations"),
   assistantConversation: (id) => apiRequest(`/assistant/conversations/${id}`),
@@ -350,19 +434,21 @@ export const api = {
     apiRequest("/auth/password", { method: "PUT", body: { current_password, new_password } }),
   // Admin: users
   allUsers: () => apiRequest("/users?include_inactive=true"),
+  // Manage Access > People: each user's Open Leads (owned, open status), counted on the server
+  openLeadCounts: () => apiRequest("/leads/open-counts"),
   createUser: (v) =>
     apiRequest("/users", {
       method: "POST",
       body: {
         full_name: v.full_name.trim(),
-        email: v.email.trim(),
-        password: v.password,
+        email: v.email.trim(), // no password: the user gets an email with a link to set their own
         role: v.role || "Salesperson",
         ...(v.reports_to_id ? { reports_to_id: Number(v.reports_to_id) } : {}),
       },
     }),
   updateUser: (id, changes) => apiRequest(`/users/${id}`, { method: "PUT", body: changes }),
-  resetPassword: (id, password) => apiRequest(`/users/${id}/password`, { method: "PUT", body: { password } }),
+  // Reset password / Resend setup link: emails the user a one-time link (Admin, or their Manager)
+  resetPassword: (id) => apiRequest(`/users/${id}/password-link`, { method: "POST" }),
   transferRecords: (id, toUserId, deactivate) =>
     apiRequest(`/users/${id}/transfer`, { method: "POST", body: { to_user_id: Number(toUserId), deactivate } }),
   emailSettings: () => apiRequest("/emails/settings"),
@@ -383,13 +469,21 @@ export const api = {
     apiRequest(`/users/${userId}/team-access`, { method: "PUT", body: { team_access } }),
   // duplicate email check before creating a lead
   leadDuplicates: (email) => apiRequest(`/leads/duplicates?email=${encodeURIComponent(email)}`),
+  // the same phone number on other leads or contacts (blocked: the same person; otherwise asked about once)
+  leadPhoneMatches: (params) =>
+    apiRequest(`/leads/phone-matches?${new URLSearchParams(Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== ""))}`),
   sendEmail: (formData) => upload("/emails", formData),
   deleteLead: (id) => apiRequest(`/leads/${id}`, { method: "DELETE" }),
   // Bulk actions on the leads selected in the Leads list
   bulkTransferLeads: (lead_ids, to_user_id, note) =>
     apiRequest("/leads/bulk-transfer", { method: "POST", body: { lead_ids, to_user_id, note: note || null } }),
   bulkDeleteLeads: (lead_ids) => apiRequest("/leads/bulk-delete", { method: "POST", body: { lead_ids } }),
+  // Leads > Deleted Leads (Admin and Managers): restore ticked leads to the Unassigned Pool
+  deletedLeads: (params) => apiRequest(`/deleted-leads?${new URLSearchParams(params)}`),
+  restoreLeads: (ids) => apiRequest("/deleted-leads/restore", { method: "POST", body: { ids } }),
   // email campaigns (see backend/app/campaigns.py)
+  // the account page's Leads: converted into the account, or the same company name / website
+  accountLeads: (id) => apiRequest(`/accounts/${id}/leads`),
   campaignSettings: () => apiRequest("/campaigns/settings"),
   campaigns: () => apiRequest("/campaigns"),
   campaignSummary: () => apiRequest("/campaigns/summary"),
@@ -398,12 +492,23 @@ export const api = {
       `/campaigns/recipients?status=${encodeURIComponent(status)}&offset=${offset}&limit=${limit}${q ? `&q=${encodeURIComponent(q)}` : ""}`,
     ),
   // Draft with AI in New Campaign
-  draftCampaign: (body) => apiRequest("/campaigns/draft", { method: "POST", body }),
-  campaign: (id, params = {}) =>
-    apiRequest(`/campaigns/${id}?${new URLSearchParams(Object.entries(params).filter(([, v]) => v !== "" && v != null))}`),
+  draftCampaign: (body, signal) => apiRequest("/campaigns/draft", { method: "POST", body, signal }),
+  campaign: (id, params = {}, { signal } = {}) =>
+    apiRequest(`/campaigns/${id}?${new URLSearchParams(Object.entries(params).filter(([, v]) => v !== "" && v != null))}`, { signal }),
   campaignPreview: (audience) => apiRequest("/campaigns/preview", { method: "POST", body: audience }),
   createCampaign: (values) => apiRequest("/campaigns", { method: "POST", body: values }),
   campaignAction: (id, action) => apiRequest(`/campaigns/${id}/${action}`, { method: "POST", body: {} }),
+  // open and click tracking: the Admin's setting (everyone reads it for New Campaign; only the Admin changes it)
+  trackingSettings: ({ signal } = {}) => apiRequest("/campaigns/tracking", { signal }),
+  setTracking: (enabled) => apiRequest("/campaigns/tracking", { method: "PUT", body: { enabled } }),
+  // each user's own saved views (Opportunities and Leads)
+  savedViews: (collection) => apiRequest(`/saved-views?collection=${encodeURIComponent(collection)}`),
+  createSavedView: (view) => apiRequest("/saved-views", { method: "POST", body: view }),
+  // collection: the list the change comes from (the server refuses another list's view)
+  renameSavedView: (id, name, collection) => apiRequest(`/saved-views/${id}`, { method: "PATCH", body: { name, collection } }),
+  updateSavedView: (id, view) => apiRequest(`/saved-views/${id}`, { method: "PATCH", body: view }),
+  deleteSavedView: (id, collection) =>
+    apiRequest(`/saved-views/${id}${collection ? `?collection=${encodeURIComponent(collection)}` : ""}`, { method: "DELETE" }),
   setLeadEmailStatus: (id, status, reason) =>
     apiRequest(`/leads/${id}/email-status`, { method: "POST", body: { status, reason: reason || null } }),
   bulkTransferOpportunities: (opportunity_ids, to_user_id, note) =>
@@ -414,8 +519,8 @@ export const api = {
     apiRequest(`/leads/company-matches?${new URLSearchParams({ company, ...(excludeId ? { exclude_id: excludeId } : {}) })}`),
   // Bulk upload: dryRun=true only checks the file and returns what would happen
   importLeads: (file, options) => api.importData("leads", file, options),
-  // assign (leads): "one" (all to ownerId), "column" (the file's Lead Owner column, ownerId for the rest) or
-  // "even" (shared round-robin between ownerIds)
+  // ownerId: opportunities' owner. Uploaded leads always go to the Unassigned Pool (no owner is sent for them; the
+  // server ignores one if it is)
   importData: (object, file, { ownerId, dryRun, assign, ownerIds, counts }) => {
     const form = new FormData();
     form.append("file", file);
@@ -435,10 +540,12 @@ export const api = {
   },
   // Download leads to Excel / CSV; the reason is recorded in the Activity Log
   exportLeads: (params) => api.exportData("leads", params),
-  exportData: async (object, params) => {
+  exportData: (object, params) => api.downloadFile(`/${object}/export?${new URLSearchParams(params)}`, `SalesTrack-${object}.xlsx`),
+  // A file from the API saved by the browser (its name from Content-Disposition); returns the file's name
+  downloadFile: async (path, fallbackName) => {
     let response;
     try {
-      response = await fetch(`${BASE}/${object}/export?${new URLSearchParams(params)}`, {
+      response = await fetch(`${BASE}${path}`, {
         headers: authHeaders(),
         signal: AbortSignal.timeout(5 * 60 * 1000),
       });
@@ -451,7 +558,7 @@ export const api = {
       const detail = result?.detail;
       throw new Error(typeof detail === "string" ? detail : Array.isArray(detail) ? detail[0]?.msg : "The download failed.");
     }
-    const name = /filename="([^"]+)"/.exec(response.headers.get("Content-Disposition") || "")?.[1] || `SalesTrack-${object}.xlsx`;
+    const name = /filename="([^"]+)"/.exec(response.headers.get("Content-Disposition") || "")?.[1] || fallbackName;
     const url = URL.createObjectURL(await response.blob());
     const link = Object.assign(document.createElement("a"), { href: url, download: name });
     document.body.append(link);
@@ -483,6 +590,8 @@ export const api = {
   // LinkedIn autofill on New Lead (Apollo, through the backend only)
   leadEnrichmentStatus: () => apiRequest("/leads/enrichment"),
   enrichLead: (linkedinUrl) => lookupProfile(linkedinUrl),
+  // a contact's details only; company: the chosen account, compared with Apollo's employer (never changed)
+  enrichContact: (linkedinUrl, company) => lookupProfile(linkedinUrl, "/contacts/enrichment", { company: company || null }),
   // Change Stage popup with files: the stage change and the files are saved together, or nothing is saved
   stageWithFiles: (opportunityId, values, files) =>
     saveWithFiles(`/opportunities/${opportunityId}/stage-with-files`, [["stage", values.stage], ["note", values.note],
@@ -542,7 +651,8 @@ function normalizeRecord(record, collection, contacts) {
     value: record.stage === "Won" ? record.final_value : record.expected_value,
     closeDate: record.expected_close_date || "",
     created: day(record.created_at),
-    owner: record.owner_name || "",
+    // a lead in the Unassigned Pool has no owner yet
+    owner: record.owner_name || (collection === "leads" && record.owner_id === null ? "Unassigned" : ""),
     lossReason: record.lost_reason || "",
     source: record.source || "",
     color: "sage",

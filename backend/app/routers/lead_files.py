@@ -13,16 +13,24 @@ from decimal import Decimal, InvalidOperation
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import Response
-from sqlalchemy import func, insert, or_, select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy import and_, case, false, func, insert, or_, select
+from sqlalchemy.orm import Session, aliased, selectinload
 
 from app import schemas
-from app.constants import LEAD_OPEN_STAGES, LEAD_SOURCES, LEAD_STAGES, LEAD_START
+from app.constants import (CURRENCIES, DEFAULT_CURRENCY, LEAD_OPEN_STAGES, LEAD_SOURCE_DETAIL_MAX, LEAD_SOURCES,
+                           LEAD_STAGES, LEAD_START)
 from app.database import get_db
-from app.models import Account, ActivityLog, Contact, Lead, StageHistory, User
-from app.security import acting_user, can_view, require, team_ids, visible
+from app.idle_reminders import cutoff_now, idle_condition
+from app.models import Account, ActivityLog, Contact, Lead, LeadTransfer, StageHistory, User
+from app.security import acting_user, can_view, require, sees_pool_contacts, team_ids, visible
+from app.regions import country_name, region_from_text, supported
 from app.serializers import lead_out
-from app.services import email_matches_website, is_personal_email, log_activity, notify, notify_data_owners, website_host
+from app.stage_clock import CATEGORIES, Clock, clock_rows, order_by_clock, stage_clocks
+from pydantic_core import PydanticCustomError
+
+from app.text_rules import has_letter, person_name_problem, text_problem
+from app.services import (activity_condition, email_matches_website, is_personal_email, log_activity, notify,
+                          notify_data_owners, now, website_host)
 
 router = APIRouter(prefix="/api/leads", tags=["Leads: upload and download"])
 
@@ -47,19 +55,36 @@ COLUMNS = {
                      "profileurl"),
     "company_website": ("website", "companywebsite", "companyurl", "url", "domain"),
     "company_linkedin_url": ("companylinkedinurl", "companylinkedin"),
-    "annual_revenue": ("annualrevenue", "revenue", "turnover"),
+    "annual_revenue": ("annualrevenue", "revenue", "turnover", "turnoverusd"),
+    "currency": ("currency", "currencycode"),
     "employees": ("employees", "noemployees", "employeecount", "noofemployees", "numberofemployees", "headcount", "companysize"),
     "location": ("location",),
     "city": ("city",),
-    "state": ("state", "region"),
+    "state": ("state", "region"),  # a state, province or territory: part of the Location (a "Region" column too)
     "country": ("country",),
+    # Region (Country): the country chosen beside the phone (app/regions.py). Its own heading, so it never takes over
+    # an older file's "Region" or "State" column (often a state, even a two-letter one like CA or IN): those stay part of
+    # the Location exactly as before. Downloads use this heading, so a downloaded file reads back the same.
+    "region_country": ("regioncountry", "phonecountry"),
     "source": ("leadsource", "source"),
+    "source_detail": ("leadsourcedetails", "leadsourcedetail", "sourcedetails", "sourcedetail", "specifyleadsource"),
 }
 LOOKUP = {alias: field for field, aliases in COLUMNS.items() for alias in aliases}
 LIMITS = {"first_name": 50, "last_name": 50, "company": 200, "title": 100, "industry": 100, "email": 255, "phone": 30}
-EMAIL_RE = re.compile(r"^[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+$")
-SOURCE_ALIASES = {s.lower(): s for s in LEAD_SOURCES} | {"web": "Website", "linkedin": "Social Media",
-                                                         "social": "Social Media", "apollo": "Other"}
+# Upload rules (confirmed with QA, Phase 2 issue 3). A row with an invalid name, phone or email is skipped and listed
+# with its row number and reason; spaces are tidied automatically and listed as Changed.
+#   Name   First Name required, 2+ letters, letters only (spaces, hyphens, apostrophes and dots are fine), as on the
+#          New Lead form. Last Name is optional; a given one follows the same rule.
+#   Phone  optional; a given one is checked like the New Lead form's: valid for the row's Region (Country), India when
+#          the row has none (a number starting with + is checked for its own country code). Saved in international format.
+#   Email  optional; a given one must be name@domain.tld: no commas or spaces, no ".." and no dot at either end of a part,
+#          and a top-level domain of 2+ letters (so "a@b,com", "a@b..com" and "a@b.c" are refused).
+#   Spaces leading, trailing and repeated spaces in every cell are removed.
+EMAIL_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*"
+                      r"@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,24}$")
+NAME_MIN_LETTERS = 2
+# A file's Lead Source (any case); "LinkedIn" is its own source now (it used to become Social Media)
+SOURCE_ALIASES = {s.lower(): s for s in LEAD_SOURCES} | {"web": "Website", "social": "Social Media", "apollo": "Other"}
 
 
 def key(heading: str) -> str:
@@ -150,45 +175,116 @@ def number(value: str) -> Decimal | None:
     return amount
 
 
+NAME_MISSING = "First Name is missing"
+
+
+def name_problem(value: str, label: str) -> str:
+    """Upload rule for a First / Last Name: letters only (as the New Lead form) and at least NAME_MIN_LETTERS letters."""
+    problem = person_name_problem(value, label)
+    if problem:
+        return f"{label[0].upper()}{label[1:]} '{value[:40]}' is not valid: use letters only (spaces, hyphens, apostrophes and dots are fine)."
+    if sum(ch.isalpha() for ch in value) < NAME_MIN_LETTERS:
+        return f"{label[0].upper()}{label[1:]} '{value[:40]}' is too short: use at least {NAME_MIN_LETTERS} letters."
+    return ""
+
+
+def email_problem(email: str) -> str:
+    if len(email) > 255 or not EMAIL_RE.match(email):
+        return f"Email '{email[:60]}' is not a valid email address (like name@company.com)."
+    return ""
+
+
+def upload_phone(value: str, region: str | None) -> tuple[str | None, str]:
+    """(the phone in international format, "") or (None, the reason). Checked like the New Lead form's phone."""
+    try:
+        return schemas.phone_for_region(value, region), ""
+    except PydanticCustomError as error:
+        return None, f"Phone '{value[:30]}': {error.message()}"
+
+
+def tidied(value) -> bool:
+    """True when the cell had spaces to remove (leading, trailing, repeated, tabs or line breaks)."""
+    return isinstance(value, str) and value != text_of(value) and value.strip() != ""
+
+
 def parse(header: list[str], rows: list[list]):
     """Turns the sheet into lead dicts. Returns (leads, errors, warnings, mapped headings, ignored headings).
-    Only Last Name and Company are required: a wrong email, link or number doesn't skip the row (like HubSpot and
-    Salesforce imports); that one value is left blank and listed as a warning so the salesperson can fill it in."""
+    Required: First Name and Company. A row with an invalid first / last name, company, email or phone is skipped and
+    listed with every reason (see the upload rules at EMAIL_RE). Other wrong values (a link, a number, a title with
+    markup) don't skip the row: that one value is left blank and listed as a warning. Spaces are tidied (a warning too).
+    Email and Phone are optional."""
     fields = [LOOKUP.get(key(h)) for h in header]
     mapped = sorted({h for h, f in zip(header, fields) if f})
     ignored = [h for h, f in zip(header, fields) if not f and h]
-    if "last_name" not in fields and "full_name" not in fields:
-        raise HTTPException(status_code=400, detail="The file needs a 'Last Name' (or 'Name') column.")
+    if not {"first_name", "last_name", "full_name"} & set(fields):
+        raise HTTPException(status_code=400, detail="The file needs a 'First Name', 'Last Name' or 'Name' column.")
     if "company" not in fields:
         raise HTTPException(status_code=400, detail="The file needs a 'Company' column.")
     leads, errors, warnings = [], [], []
     for number_in_file, row in enumerate(rows, start=2):  # row 1 is the heading
-        raw = {}
-        for field, value in zip(fields, row):
+        raw, spaced = {}, []
+        for field, value, heading in zip(fields, row, header):
             if field and field not in raw:
                 raw[field] = text_of(value)
-        if not raw.get("last_name") and raw.get("full_name"):
-            parts = raw["full_name"].split(" ")
-            raw["last_name"] = parts[-1]
-            raw.setdefault("first_name", " ".join(parts[:-1]))
-        if not raw.get("last_name"):
-            errors.append({"row": number_in_file, "reason": "Last name is missing"})
+                if tidied(value):
+                    spaced.append(heading)
+        if not raw.get("first_name") and not raw.get("last_name") and raw.get("full_name"):
+            parts = raw["full_name"].split(" ")  # "Ravi Kumar" -> Ravi / Kumar; a single word is the First Name
+            raw["first_name"], raw["last_name"] = (parts[0], "") if len(parts) == 1 else (" ".join(parts[:-1]), parts[-1])
+        first, last = raw.get("first_name") or "", raw.get("last_name") or ""
+        if not first:
+            errors.append({"row": number_in_file, "reason": NAME_MISSING})
             continue
         if not raw.get("company"):
             errors.append({"row": number_in_file, "reason": "Company is missing"})
             continue
-        lead = {f: raw[f][:limit] or None for f, limit in LIMITS.items() if raw.get(f)}
-        blank = []  # values left out of this row because they aren't valid
+        # every problem with the row's name, company, email and phone is listed together, so one fix pass is enough
+        problems = [p for p in (name_problem(first, "first name"), last and name_problem(last, "last name"),
+                                schemas.company_name_problem(raw["company"])) if p]
         email = (raw.get("email") or "").lower()
-        if email and not EMAIL_RE.match(email):
-            blank.append(f"email '{email}' is not valid")
-            email = ""
+        if email and email_problem(email):
+            problems.append(email_problem(email))
+        region_text = raw.get("region_country") or ""
+        region, ambiguous = region_from_text(region_text)
+        phone = None
+        if raw.get("phone"):
+            phone, phone_issue = upload_phone(raw["phone"], region)
+            if phone_issue:
+                problems.append(phone_issue)
+        if problems:
+            errors.append({"row": number_in_file, "reason": " ".join(problems)})
+            continue
+        lead = {f: raw[f][:limit] or None for f, limit in LIMITS.items() if raw.get(f)}
+        lead["first_name"] = lead.get("first_name") or None
+        lead["last_name"] = lead.get("last_name") or ""  # every row has the column ("" = no last name)
+        blank = []  # values left out of this row because they aren't valid
+        for field, label in (("title", "title"), ("industry", "industry")):
+            if lead.get(field) and text_problem(lead[field], label):
+                blank.append(f"{label} '{lead[field][:60]}' has characters that aren't allowed")
+                lead[field] = None
         lead["email"] = email or None
+        lead["phone"] = phone
         salutation = raw.get("salutation", "").title().rstrip(".") + "." if raw.get("salutation") else None
         lead["salutation"] = salutation if salutation in ("Mr.", "Ms.", "Mrs.", "Dr.", "Prof.") else None
+        currency = (raw.get("currency") or "").strip().upper()
+        if currency and currency not in CURRENCIES:
+            blank.append(f"currency '{raw.get('currency')[:20]}' is not one of {', '.join(CURRENCIES)} (USD used)")
+        lead["currency"] = currency if currency in CURRENCIES else DEFAULT_CURRENCY
         lead["source"] = SOURCE_ALIASES.get((raw.get("source") or "").lower(), "Upload")  # source from the file, or Upload
+        # what an "Other" source is, when the file says (kept as given; nothing is made up when it doesn't)
+        detail = " ".join((raw.get("source_detail") or "").split())
+        lead["source_detail"] = (detail[:LEAD_SOURCE_DETAIL_MAX] or None) if lead["source"] == "Other" else None
+        # Region (Country) column: a cell naming one country (IN, India or +91) is saved as the Region; a code several
+        # countries share (+1), or a value that isn't a country, is left blank with a note (nothing is guessed). It is
+        # separate from the Location, which is built from Location / City, State (or Region) and Country as before.
+        lead["phone_country"] = region
+        if region_text and not region:
+            blank.append(f"Region (Country) '{region_text[:30]}': {ambiguous or 'not a country'}")
         location = raw.get("location") or ", ".join(x for x in (raw.get("city"), raw.get("state"), raw.get("country")) if x)
         lead["location"] = location[:200] or None
+        if lead["location"] and text_problem(lead["location"], "location", letter=False):
+            blank.append(f"location '{lead['location'][:60]}' has characters that aren't allowed")
+            lead["location"] = None
         for field, label, linkedin, limit in (("linkedin_url", "LinkedIn URL", True, 300),
                                               ("company_website", "company website", False, 255),
                                               ("company_linkedin_url", "company LinkedIn URL", True, 300)):
@@ -214,6 +310,12 @@ def parse(header: list[str], rows: list[list]):
             lead["email"] = None  # personal mailboxes (gmail.com...) aren't lead emails
         if blank:
             warnings.append({"row": number_in_file, "reason": "Left blank: " + "; ".join(blank)})
+        if spaced:
+            warnings.append({"row": number_in_file, "reason": "Extra spaces removed: " + ", ".join(spaced)})
+        if lead["source"] == "LinkedIn" and not lead.get("linkedin_url"):
+            # uploaded as given (rows aren't skipped for a missing value); the profile can be added on the lead later
+            warnings.append({"row": number_in_file, "reason": "Check: Lead Source is LinkedIn but the row has no valid "
+                                                               "LinkedIn profile URL"})
         if lead["email"] and not email_matches_website(lead["email"], lead.get("company_website")):
             # kept: some companies email from another domain than their website (e.g. srsconsultinginc.com / -us.com)
             warnings.append({"row": number_in_file, "reason": f"Check: email '{lead['email']}' is on another domain "
@@ -257,62 +359,31 @@ def drop_duplicates(db: Session, leads: list[dict], errors: list[dict]) -> list[
     return keep
 
 
-ASSIGN_MODES = ("one", "column", "even", "counts")
-
-
-def assignable(db: Session, user_id: int | None) -> User:
-    """Leads go to active Managers and Salespeople (the Admin doesn't own leads)."""
-    user = db.get(User, user_id) if user_id is not None else None
-    if user is None or not user.is_active or user.role == "Admin":
-        raise HTTPException(status_code=400, detail="Leads can only be assigned to active Managers and Salespeople.")
-    return user
+# Every uploaded lead starts in the Unassigned Pool (no owner), whoever uploads it: the uploader is its Created By.
+POOL_NAME = "Unassigned Pool"
+POOL_NOTE = ("Uploaded leads go to the Unassigned Pool. The Admin or a Manager assigns each lead to a Salesperson; "
+             "Salespeople can request a lead from Leads > Unassigned Leads.")
 
 
 @router.post("/import")
 async def import_leads(
     file: UploadFile = File(...),
-    owner_id: int | None = Form(None, description="assign=one: the owner. assign=column: owner of rows without one"),
-    assign: str = Form("one", description="one: all to owner_id; column: the file's Lead Owner column (email or name); "
-                                          "even: shared round-robin among owner_ids"),
-    owner_ids: list[int] = Form([], description="assign=even: the people to share the leads between"),
-    counts: list[str] = Form([], description='assign=counts: "user_id:how_many" per person, in file order; '
-                                             'the rest go to owner_id (or you)'),
+    # older screens sent who should own the leads: uploads always go to the Unassigned Pool now, so these are not used
+    owner_id: int | None = Form(None, description="Not used: uploaded leads go to the Unassigned Pool"),
+    assign: str | None = Form(None, description="Not used: uploaded leads go to the Unassigned Pool"),
+    owner_ids: list[int] = Form([], description="Not used: uploaded leads go to the Unassigned Pool"),
+    counts: list[str] = Form([], description="Not used: uploaded leads go to the Unassigned Pool"),
     dry_run: bool = Form(True),
     db: Session = Depends(get_db),
 ):
     """Upload leads from Excel / CSV. dry_run=true (default) only checks the file and shows what would happen.
 
-    Who owns the leads, as in Salesforce's Data Import Wizard: everyone to one person, the file's Lead Owner column,
-    or shared evenly (round-robin) between chosen people, or a set number per person ("counts": e.g. 10 to one
-    teammate, 5 to another, the rest to you). Anyone who can upload can assign to active Managers and Salespeople;
-    the Admin always chooses an owner. Each person gets one "Leads assigned to you" notification saying who and how many."""
+    Every uploaded lead starts in the Unassigned Pool (no owner), whoever uploads it (Admin, Manager or Salesperson).
+    The uploader is saved as Created By, not as the owner. An owner sent with the upload, or a Lead Owner column in
+    the file, is not used (the result says so). The Admin or a Manager then assigns each lead, one at a time
+    (routers/leads.py assign); Salespeople can request one (routers/transfer_requests.py). Nobody is told that leads
+    were assigned to them, because none were."""
     me = require("import_leads")
-    if assign not in ASSIGN_MODES:
-        raise HTTPException(status_code=400, detail="assign must be one, column, even or counts")
-    people: list[User] = []
-    quota: list[tuple[User, int]] = []
-    if assign == "even":
-        ids = list(dict.fromkeys(owner_ids))
-        if not ids:
-            raise HTTPException(status_code=400, detail="Choose the people to share the leads between.")
-        people = [assignable(db, i) for i in ids]
-        default = people[0]
-    else:
-        if me.is_admin and (owner_id is None or owner_id == me.id):
-            raise HTTPException(status_code=400, detail="Choose who will own the uploaded leads.")
-        default = assignable(db, owner_id if owner_id is not None else me.id)
-        if assign == "counts":
-            seen = set()
-            for item in counts:
-                user_text, _, how_many = item.partition(":")
-                if not (user_text.strip().isdigit() and how_many.strip().isdigit()) or int(how_many) < 1:
-                    raise HTTPException(status_code=400, detail="Give each person a number of leads (1 or more).")
-                if int(user_text) in seen:
-                    raise HTTPException(status_code=400, detail="Each person can be listed once.")
-                seen.add(int(user_text))
-                quota.append((assignable(db, int(user_text)), int(how_many)))
-            if not quota:
-                raise HTTPException(status_code=400, detail="Choose who gets how many leads.")
     content = await file.read(MAX_FILE_BYTES + 1)
     if len(content) > MAX_FILE_BYTES:
         raise HTTPException(status_code=413, detail="The file is larger than 50 MB. Split it into smaller files.")
@@ -322,67 +393,40 @@ async def import_leads(
     if len(rows) > MAX_ROWS:
         raise HTTPException(status_code=400, detail=f"Upload up to {MAX_ROWS:,} rows per file. Split the file and upload each part.")
     leads, errors, warnings, mapped, ignored = parse(header, rows)
-    if assign == "column" and "owner" not in {LOOKUP.get(key(h)) for h in header}:
-        raise HTTPException(status_code=400, detail="The file has no Lead Owner column (the owner's email or name). "
-                                                    "Add one, or choose another way to assign the leads.")
+    # a Lead Owner column is read (so it isn't mistaken for another field) but never used
+    owner_columns = [h for h in header if h and LOOKUP.get(key(h)) == "owner"]
+    mapped = [h for h in mapped if h not in owner_columns]
+    ignored = [*ignored, *owner_columns]
     leads = drop_duplicates(db, leads, errors)
-
-    # ----- who owns each lead -----
-    if assign == "even":
-        for i, lead in enumerate(leads):
-            lead["_owner_user"] = people[i % len(people)]
-    elif assign == "counts":  # in file order: the first N to the first person, the next M to the second...
-        queue = [user for user, how_many in quota for _ in range(how_many)]
-        for i, lead in enumerate(leads):
-            lead["_owner_user"] = queue[i] if i < len(queue) else default  # the rest: the default owner
-    elif assign == "column":
-        users = db.scalars(select(User).where(User.is_active.is_(True), User.role != "Admin")).all()
-        lookup = {u.email.lower(): u for u in users} | {u.full_name.lower(): u for u in users}
-        for lead in leads:
-            named = lead["_owner"]
-            lead["_owner_user"] = lookup.get(named.lower(), default)
-            if named and named.lower() not in lookup:
-                warnings.append({"row": lead["_row"], "reason": f"Owner '{named[:60]}' isn't an active Manager or "
-                                                                f"Salesperson; assigned to {default.full_name}"})
-    else:
-        for lead in leads:
-            lead["_owner_user"] = default
-    assign_note = None
-    if assign == "counts":
-        asked = sum(n for _, n in quota)
-        if asked > len(leads):
-            assign_note = (f"You asked for {asked:,} leads but {len(leads):,} are ready to upload, "
-                           "so the last people get fewer.")
-        elif asked < len(leads):
-            assign_note = f"The other {len(leads) - asked:,} go to {default.full_name}."
-    per_owner: dict[int, list] = {}
-    for lead in leads:
-        user = lead["_owner_user"]
-        per_owner.setdefault(user.id, [user, 0])[1] += 1
-    owners = sorted(({"id": u.id, "name": u.full_name, "count": n} for u, n in per_owner.values()),
-                    key=lambda o: (-o["count"], o["name"]))
+    notes = [POOL_NOTE]
+    if owner_columns:
+        notes.append(f"The file's \"{owner_columns[0]}\" column was not used: uploaded leads have no owner until "
+                     "they are assigned.")
+    if owner_id is not None or owner_ids or counts or (assign or "pool") != "pool":
+        notes.append("The owner chosen for this upload was not used.")
 
     kept = {l["_row"] for l in leads}
     warnings = sorted((w for w in warnings if w["row"] in kept), key=lambda w: w["row"])
     errors.sort(key=lambda e: e["row"])
     skipped = sum(1 for e in errors if e.get("duplicate"))
-    owner_text = ", ".join(f"{o['name']} ({o['count']:,})" for o in owners) or default.full_name
     result = {
         "file": file.filename,
         "rows": len(rows),
         "ready": len(leads),
         "duplicates": skipped,
         "invalid": len(errors) - skipped,
-        "owner": owner_text,
-        "owners": owners,
-        "assign_note": assign_note,
+        "owner": POOL_NAME,
+        "owners": [],
+        "pool": True,
+        "assign_note": " ".join(notes),
+        "owner_ignored": " ".join(notes[1:]) or None,  # only what wasn't used (the screen already explains the pool)
         "columns_used": mapped,
         "columns_ignored": ignored,
         "errors": issue_list(errors, header, rows, LOOKUP),
-        "with_blanks": len({w["row"] for w in warnings}),  # uploaded, with a note (a wrong value left blank, owner...)
+        "with_blanks": len({w["row"] for w in warnings}),  # uploaded, with a note (a wrong value left blank...)
         "warnings": issue_list(warnings, header, rows, LOOKUP, "Changed"),
         "preview": [{k: (float(v) if isinstance(v, Decimal) else v) for k, v in l.items() if not k.startswith("_")}
-                    | {"owner_name": l["_owner_user"].full_name} for l in leads[:5]],
+                    | {"owner_name": POOL_NAME} for l in leads[:5]],
         "created": 0,
     }
     if dry_run or not leads:
@@ -390,7 +434,7 @@ async def import_leads(
     note = f"Uploaded from {file.filename}"
     for i in range(0, len(leads), CHUNK):
         batch = [{k: v for k, v in l.items() if not k.startswith("_")}
-                 | {"owner_id": l["_owner_user"].id, "stage": LEAD_START, "untouched": True,
+                 | {"owner_id": None, "created_by_id": me.id, "stage": LEAD_START, "untouched": True,
                     "uploaded_from": (file.filename or "file")[:255]}
                  for l in leads[i:i + CHUNK]]
         ids = db.scalars(insert(Lead).returning(Lead.id), batch).all()
@@ -399,13 +443,7 @@ async def import_leads(
         result["created"] += len(ids)
     log_activity(db, me.id, "Leads uploaded", file.filename or "file",
                  f"{result['created']:,} created ({len(warnings):,} with notes) • {skipped:,} duplicates skipped"
-                 f" • {result['invalid']:,} invalid rows • Owners: {owner_text}")
-    for owner in owners:
-        if owner["id"] != me.id:
-            notify(db, owner["id"], "Leads assigned to you",
-                   f"{me.full_name} uploaded {owner['count']:,} lead{'s' if owner['count'] != 1 else ''} "
-                   f"and assigned {'them' if owner['count'] != 1 else 'it'} to you ({file.filename}).",
-                   link="/leads", category="assignment")
+                 f" • {result['invalid']:,} invalid rows • Owner: {POOL_NAME}")
     db.commit()
     return result
 
@@ -416,6 +454,7 @@ LIST_VIEWS = {
     "all_open": lambda q, me: q.where(Lead.stage.in_(LEAD_OPEN_STAGES)),
     "my_open": lambda q, me: q.where(Lead.stage.in_(LEAD_OPEN_STAGES), Lead.owner_id == me.id),
     "all": lambda q, me: q,
+    "my": lambda q, me: q.where(Lead.owner_id == me.id),
     "converted": lambda q, me: q.where(Lead.stage == "Converted"),
     "lost": lambda q, me: q.where(Lead.stage == "Lost"),
     "unqualified": lambda q, me: q.where(Lead.stage == "Unqualified"),
@@ -430,10 +469,25 @@ LIST_VIEWS = {
     "email_ok": lambda q, me: q.where(Lead.email.is_not(None), Lead.email_invalid_at.is_(None),
                                       Lead.unsubscribed_at.is_(None)),  # can be emailed
     "no_email": lambda q, me: q.where(Lead.email.is_(None)),
+    # the Unassigned Pool: leads nobody owns yet (every user can list it; see pool_query)
+    "unassigned": lambda q, me: q.where(Lead.owner_id.is_(None)),
+    # open leads with no update or activity for 3+ days (the daily No Activity summary links here)
+    "idle": lambda q, me: q.where(idle_condition(Lead, cutoff_now())),
 }
+# The Unassigned Pool is open to every user (contact details hidden from those who can only request a lead). Someone
+# who sees only their own leads gets the pool too in these lists (All Open Leads, All Leads, Uploaded Leads and
+# Unassigned Leads), never in "My ..." lists or the email-status lists (they would tell a pooled lead's email apart).
+# Each list keeps its own filter: Uploaded Leads is still only leads that came from a file (uploaded_from), so a pooled
+# lead that wasn't uploaded is never in it; All Open Leads is still only open stages.
+POOL_VIEWS = {"all_open", "all", "uploaded", "unassigned"}
+CreatedBy = aliased(User)  # the Created By column (a second join to users)
 SORTS = {"name": Lead.name, "title": Lead.title, "company": Lead.company, "phone": Lead.phone, "email": Lead.email,
-         "stage": Lead.stage, "source": Lead.source, "owner": User.full_name, "created": Lead.created_at,
-         "modified": Lead.updated_at}
+         "stage": Lead.stage, "source": Lead.source, "owner": User.full_name, "created_by": CreatedBy.full_name,
+         # Transferred To: by when the lead was last transferred
+         "transferred": select(func.max(LeadTransfer.transferred_at)).where(LeadTransfer.lead_id == Lead.id)
+         .correlate(Lead).scalar_subquery(),
+         "created": Lead.created_at, "modified": Lead.updated_at}
+CLOCK_SORT = "in_stage"  # In stage: time at the current Lead Status (app/stage_clock.py), worked out per request
 
 
 def as_local(value: datetime) -> datetime:
@@ -442,21 +496,86 @@ def as_local(value: datetime) -> datetime:
     return value.astimezone().replace(tzinfo=None) if value.tzinfo else value
 
 
+@router.get("/open-counts")
+def open_lead_counts(db: Session = Depends(get_db)):
+    """Manage Access > People: each user's Open Leads, counted the way their own My Open Leads view counts them: the
+    leads they own (owner, not everything they can see) at an open status (LEAD_OPEN_STAGES), uploads nobody has worked
+    on yet included. Only owners whose leads the caller may see are counted (the same rule as the lists: with team
+    access, everyone; otherwise only the caller's own)."""
+    query = (visible(select(Lead.owner_id, func.count()), Lead)
+             .where(Lead.stage.in_(LEAD_OPEN_STAGES), Lead.owner_id.is_not(None))  # pooled leads count for nobody
+             .group_by(Lead.owner_id))
+    return {"counts": {str(owner_id): n for owner_id, n in db.execute(query).all()}}
+
+
+POOL_OWNER = "unassigned"  # the Owner filter's Unassigned (the Unassigned Pool)
+
+
+def owner_choices(owner: str | None) -> list[str]:
+    """The Owner filter: one or several of user ids, 'me' and 'unassigned', comma-separated (any of them)."""
+    choices = [o.strip() for o in (owner or "").split(",") if o.strip()]
+    if len(choices) > 50 or any(not (o.isdigit() or o in ("me", POOL_OWNER)) for o in choices):
+        raise HTTPException(status_code=400, detail="Unknown owner")
+    return choices
+
+
+def list_query(me, view: str, owner: str | None):
+    """The leads a list view shows this user, before its other filters (the List page and every Kanban column use the
+    same rules)."""
+    pool_only = view == "unassigned" or owner_choices(owner) == [POOL_OWNER]
+    pool_here = me.sees_team or view in POOL_VIEWS  # does this list include the Unassigned Pool for this user?
+    if pool_only:  # the Unassigned Pool: every user can list it; contact details only for those who may assign it
+        start = select(Lead).where(Lead.owner_id.is_(None))
+        return LIST_VIEWS[view](start if pool_here else start.where(false()), me)
+    if me.sees_team:
+        return LIST_VIEWS[view](visible(select(Lead), Lead), me)
+    # their own leads, and in the lists above the Unassigned Pool too (List and Kanban alike)
+    mine = Lead.owner_id == me.id
+    return LIST_VIEWS[view](select(Lead).where(or_(mine, Lead.owner_id.is_(None)) if pool_here else mine), me)
+
+
+REGION_NONE = "none"  # the Region filter's "Not specified": leads without a Region (older ones, or none chosen)
+
+
+def region_condition(region: str):
+    """The Region filter (the country beside the phone, leads.phone_country; separate from the Location and its
+    state): one country from the phone's country list, or Not specified (no Region saved: nothing is guessed for older
+    leads). A Region is visible on every lead a user may list, pooled ones included (only a pooled lead's email, phone
+    and LinkedIn stay hidden: serializers.POOL_CONTACT_FIELDS), so it filters them all alike."""
+    if region.strip().lower() == REGION_NONE:
+        return Lead.phone_country.is_(None)
+    code = region.strip().upper()
+    if not supported(code):
+        raise HTTPException(status_code=400, detail="Unknown Region")
+    return Lead.phone_country == code
+
+
 @router.get("/page")
 def leads_page(
     view: str = Query("all_open", description=", ".join(LIST_VIEWS)),
     stage: str | None = Query(None, description="Only this Lead Status (e.g. Demo)"),
     source: str | None = Query(None, description="Only this Lead Source (e.g. Upload)"),
-    owner: str | None = Query(None, description="Owner user id, or 'me'"),
+    owner: str | None = Query(None, description="Owner: user ids, 'me' and/or 'unassigned' (the Unassigned Pool), "
+                                                 "comma-separated: any of them"),
+    assigned: bool = Query(False, description="Only leads that have an owner (Kanban stage columns: pooled leads "
+                                              "are in the Unassigned column only)"),
     created_from: datetime | None = Query(None, description="Created on or after (ISO date/time)"),
     created_to: datetime | None = Query(None, description="Created before (ISO date/time)"),
     modified_from: datetime | None = Query(None, description="Last modified on or after (ISO date/time)"),
     modified_to: datetime | None = Query(None, description="Last modified before (ISO date/time)"),
     search: str | None = Query(None, description="Name, company, title, email, phone or location"),
-    sort: str = Query("created", description=", ".join(SORTS)),
+    region: str | None = Query(None, max_length=4, description="Region (the country beside the phone): a two-letter "
+                                                              "code, or 'none' for leads without one"),
+    activity: str | None = Query(None, description="Home's pills: upcoming, past or none (services.activity_condition)"),
+    created_days: int | None = Query(None, ge=1, le=3650, description="Created in the last N days (Home: 30)"),
+    in_stage: str | None = Query(None, description="In stage: " + ", ".join(CATEGORIES) + " (leads timed at an open "
+                                                   "status; Not started, Not recorded and closed leads are in none)"),
+    sort: str = Query("created", description=", ".join([*SORTS, CLOCK_SORT])),
     direction: str = Query("desc", pattern="^(asc|desc)$"),
     offset: int = Query(0, ge=0),
     limit: int = Query(100, ge=1, le=500),
+    with_stalled: bool = Query(False, description="Also count the Stalled leads among all the other filters "
+                                                  "(In stage left out): the Stalled toggle's number"),
     db: Session = Depends(get_db),
 ):
     """The Leads list views, loaded page by page from the database (there can be 100,000s of leads),
@@ -464,20 +583,34 @@ def leads_page(
     me = acting_user()
     if view not in LIST_VIEWS:
         raise HTTPException(status_code=400, detail="Unknown list view")
-    if sort not in SORTS:
+    if sort not in SORTS and sort != CLOCK_SORT:
         raise HTTPException(status_code=400, detail="Unknown sort column")
-    query = LIST_VIEWS[view](visible(select(Lead), Lead), me)
+    if in_stage and in_stage not in CATEGORIES:
+        raise HTTPException(status_code=400, detail="Unknown In stage filter")
+    # one reference time for this response (the fixed limits): the filter, the sort, the counts and every lead's In stage
+    clock = Clock()
+    # pooled leads in this list hide their contact details (and aren't searched or sorted on them) for this user
+    limited = not sees_pool_contacts(me)
+    query = list_query(me, view, owner)
+    if region:  # before paging, so the total and every page are of the whole filtered list (List and Kanban alike)
+        query = query.where(region_condition(region))
+    if assigned:
+        query = query.where(Lead.owner_id.is_not(None))
     if stage:
         query = query.where(Lead.stage == stage)
     if source:
         query = query.where(Lead.source == source)
-    if owner:
-        if owner == "me":
-            query = query.where(Lead.owner_id == me.id)
-        elif owner.isdigit():
-            query = query.where(Lead.owner_id == int(owner))
-        else:
-            raise HTTPException(status_code=400, detail="Unknown owner")
+    owners = owner_choices(owner)
+    if owners and owners != [POOL_OWNER]:  # only the pool: already the pool (above)
+        # any of the chosen owners; the list view's own rule (above) still decides whose leads, and whether the pool,
+        # this user may see, so choosing someone never widens it
+        ids = [me.id if o == "me" else int(o) for o in owners if o != POOL_OWNER]
+        query = query.where(or_(Lead.owner_id.in_(ids), Lead.owner_id.is_(None)) if POOL_OWNER in owners
+                            else Lead.owner_id.in_(ids))
+    if activity:
+        query = query.where(activity_condition(Lead, activity))
+    if created_days:
+        query = query.where(Lead.created_at >= now() - timedelta(days=created_days))
     for column, start, end in ((Lead.created_at, created_from, created_to), (Lead.updated_at, modified_from, modified_to)):
         if start:
             query = query.where(column >= as_local(start))
@@ -485,19 +618,62 @@ def leads_page(
             query = query.where(column < as_local(end))
     if search and search.strip():
         like = f"%{search.strip()}%"
-        query = query.where(or_(Lead.name.ilike(like), Lead.company.ilike(like), Lead.email.ilike(like),
-                                Lead.title.ilike(like), Lead.phone.ilike(like), Lead.location.ilike(like)))
+        # contact details someone can't see aren't searched or sorted on either (a pooled lead's, for this user)
+        contact = or_(Lead.email.ilike(like), Lead.phone.ilike(like))
+        query = query.where(or_(Lead.name.ilike(like), Lead.company.ilike(like), Lead.title.ilike(like),
+                                Lead.location.ilike(like), and_(Lead.owner_id.is_not(None), contact) if limited else contact))
+    # the Unassigned Pool alone (its Kanban column, Unassigned Leads, Owner: Unassigned): a pooled lead's waiting time
+    # is never rated, so no In stage choice matches any of them and none is stalled. Answered without working out every
+    # lead's clock (that join over the whole pool took minutes with ~50,000 leads).
+    pool_only = view == "unassigned" or owners == [POOL_OWNER]
+    stalled = None
+    if with_stalled:  # every other filter, In stage left out: what the Stalled toggle would show
+        if pool_only:
+            stalled = 0
+        else:
+            rated = clock_rows(clock)
+            stalled = db.scalar(select(func.count()).select_from(
+                query.join(rated, rated.c.id == Lead.id).where(rated.c.category == "stalled").subquery()))
+    clocks = None
+    if in_stage and pool_only:
+        query = query.where(false())
+    elif in_stage or sort == CLOCK_SORT:  # In stage is worked out in the database too, so it filters and sorts before paging
+        clocks = clock_rows(clock)
+        query = query.join(clocks, clocks.c.id == Lead.id)
+        if in_stage:
+            query = query.where(clocks.c.category == in_stage)
     total = db.scalar(select(func.count()).select_from(query.subquery()))
+    if sort == CLOCK_SORT and clocks is not None:
+        order = order_by_clock(clocks, direction)
+    elif sort == CLOCK_SORT:  # nothing to sort (an In stage choice on the pool alone): any order
+        order = [Lead.created_at.desc()]
+    else:
+        order = [order_column(sort, direction, limited)]
+    if sort == "owner":  # pooled leads (no owner) are kept, at the end
+        query = query.outerjoin(User, User.id == Lead.owner_id)
+    elif sort == "created_by":
+        query = query.outerjoin(CreatedBy, CreatedBy.id == Lead.created_by_id)
+    rows = db.scalars(query.options(selectinload(Lead.owner), selectinload(Lead.opportunity), selectinload(Lead.created_by),
+                                    selectinload(Lead.transfers).selectinload(LeadTransfer.to_user))
+                      .order_by(*order, Lead.id.desc()).offset(offset).limit(limit)).all()
+    in_stages = {lead_id: schemas.StageClockOut(**value)
+                 for lead_id, value in stage_clocks(db, clock, [lead.id for lead in rows]).items()}
+    return {"total": total, "offset": offset, "limit": limit, **({"stalled": stalled} if with_stalled else {}),
+            "items": [lead_out(l).model_copy(update={"in_stage": in_stages.get(l.id)}) for l in rows]}
+
+
+def order_column(sort: str, direction: str, limited: bool):
     column = SORTS[sort]
-    if sort == "owner":
-        query = query.join(User, User.id == Lead.owner_id)
-    order = column.desc().nulls_last() if direction == "desc" else column.asc().nulls_last()
-    rows = db.scalars(query.options(selectinload(Lead.owner), selectinload(Lead.opportunity))
-                      .order_by(order, Lead.id.desc()).offset(offset).limit(limit)).all()
-    return {"total": total, "offset": offset, "limit": limit, "items": [lead_out(l) for l in rows]}
+    if limited and sort in ("email", "phone"):  # pooled leads sort as if they had none (at the end)
+        column = case((Lead.owner_id.is_(None), None), else_=column)
+    return column.desc().nulls_last() if direction == "desc" else column.asc().nulls_last()
 
 
 # ---------- same company already in the CRM (shown while typing the company on a lead) ----------
+
+def owner_label(lead: Lead) -> str | None:
+    return lead.owner.full_name if lead.owner else (POOL_NAME if lead.owner_id is None else None)
+
 
 COMPANY_SUFFIXES = {"inc", "incorporated", "llc", "ltd", "limited", "pvt", "private", "corp", "corporation", "co",
                     "company", "gmbh", "plc", "llp", "lp", "sa", "ag", "bv", "pte", "the"}
@@ -529,10 +705,10 @@ def company_matches(
         if lead.id == exclude_id or company_key(lead.company) != wanted:
             continue
         open_lead = lead.stage in LEAD_OPEN_STAGES
-        visible_to_me = can_view(lead.owner_id)
+        visible_to_me = can_view(lead.owner_id) or lead.owner_id is None  # the Unassigned Pool is listed for everyone
         matches.append({
             "type": "Lead", "id": lead.id if visible_to_me else None, "name": lead.name if visible_to_me else None,
-            "company": lead.company, "stage": lead.stage, "open": open_lead, "owner": lead.owner.full_name if lead.owner else None,
+            "company": lead.company, "stage": lead.stage, "open": open_lead, "owner": owner_label(lead),
             "owner_id": lead.owner_id, "mine": lead.owner_id == acting_user().id, "can_open": visible_to_me,
         })
     accounts = db.scalars(select(Account).options(selectinload(Account.owner)).where(Account.name.ilike(like)).limit(200)).all()
@@ -546,7 +722,32 @@ def company_matches(
             "owner": account.owner.full_name if account.owner else None, "owner_id": account.owner_id,
             "mine": account.owner_id == acting_user().id, "can_open": visible_to_me,
         })
-    matches.sort(key=lambda m: (m["type"] != "Account", not m["open"], not m["mine"]))
+    # possibly the same company under another name (TCS / Tata Consultancy Services): shown, marked "similar"
+    from app.opportunity_matches import acronym_of, initials_of, similar_names
+    short = acronym_of(company) or initials_of(company)
+    if short:
+        starts = or_(Lead.company.ilike(f"{short[0]}%"), Lead.company.ilike(f"the {short[0]}%"))
+        for lead in db.scalars(select(Lead).options(selectinload(Lead.owner)).where(starts)
+                               .order_by(Lead.updated_at.desc()).limit(5000)).all():
+            if lead.id == exclude_id or company_key(lead.company) == wanted or not similar_names(company, lead.company):
+                continue
+            visible_to_me = can_view(lead.owner_id) or lead.owner_id is None
+            matches.append({
+                "type": "Lead", "id": lead.id if visible_to_me else None, "name": lead.name if visible_to_me else None,
+                "company": lead.company, "stage": lead.stage, "open": lead.stage in LEAD_OPEN_STAGES,
+                "owner": owner_label(lead), "owner_id": lead.owner_id,
+                "mine": lead.owner_id == acting_user().id, "can_open": visible_to_me, "similar": True,
+            })
+        from app.opportunity_matches import similar_accounts
+        for account in similar_accounts(db, company):
+            visible_to_me = can_view(account.owner_id)
+            matches.append({
+                "type": "Account", "id": account.id if visible_to_me else None, "name": account.name,
+                "company": account.name, "stage": "Customer account", "open": True,
+                "owner": account.owner.full_name if account.owner else None, "owner_id": account.owner_id,
+                "mine": account.owner_id == acting_user().id, "can_open": visible_to_me, "similar": True,
+            })
+    matches.sort(key=lambda m: (m.get("similar", False), m["type"] != "Account", not m["open"], not m["mine"]))
     owners: dict[str, int] = {}
     for m in matches:
         name = "You" if m["mine"] else (m["owner"] or "Unknown")
@@ -589,10 +790,14 @@ def transfer_history(
 
 EXPORT_COLUMNS = (
     ("Salutation", "salutation"), ("First Name", "first_name"), ("Last Name", "last_name"), ("Title", "title"),
-    ("Company", "company"), ("Email", "email"), ("Phone", "phone"), ("LinkedIn URL", "linkedin_url"),
+    # Region (Country): the lead's Region by name; its own heading, so an upload reads it back as the Region, never as
+    # a state ("Region" alone is a state in uploads, as before)
+    ("Company", "company"), ("Email", "email"), ("Phone", "phone"), ("Region (Country)", "region"),
+    ("LinkedIn URL", "linkedin_url"),
     ("Company Website", "company_website"), ("Company LinkedIn URL", "company_linkedin_url"),
-    ("Turnover (USD)", "annual_revenue"), ("Headcount", "employees"), ("Location", "location"),
-    ("Industry", "industry"), ("Lead Source", "source"), ("Status", "stage"), ("Owner", "owner"),
+    ("Turnover", "annual_revenue"), ("Currency", "currency"), ("Headcount", "employees"), ("Location", "location"),
+    ("Industry", "industry"), ("Lead Source", "source"), ("Lead Source Details", "source_detail"),
+    ("Status", "stage"), ("Owner", "owner"),
     ("Lost Reason", "lost_reason"), ("Created", "created_at"), ("Converted", "converted_at"),
 )
 STAGE_FILTERS = {"all": None, "open": LEAD_OPEN_STAGES, **{s.lower(): (s,) for s in LEAD_STAGES}}
@@ -626,7 +831,12 @@ def export_leads(
     def values(lead: Lead) -> list:
         out = []
         for _, attr in EXPORT_COLUMNS:
-            value = owners.get(lead.owner_id) if attr == "owner" else getattr(lead, attr)
+            if attr == "owner":  # a pooled lead has no owner yet
+                value = owners.get(lead.owner_id) if lead.owner_id is not None else "Unassigned"
+            elif attr == "region":  # the country by name (an upload reads it back); blank when none was chosen
+                value = country_name(lead.phone_country)
+            else:
+                value = getattr(lead, attr)
             if isinstance(value, Decimal):
                 value = float(value)
             if isinstance(value, datetime):
