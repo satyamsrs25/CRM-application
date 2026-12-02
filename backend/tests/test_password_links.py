@@ -47,11 +47,11 @@ def test_new_user_without_a_password_gets_a_link_and_sets_it(client, outbox):
     assert info["purpose"] == "setup" and info["email"] == "neha@company.com"
     # the usual password rule
     assert client.post("/api/auth/set-password", json={"token": token, "password": "short"}).status_code == 422
-    res = client.post("/api/auth/set-password", json={"token": token, "password": "Neha2026go"})
+    res = client.post("/api/auth/set-password", json={"token": token, "password": "Neha2026go!"})
     assert res.status_code == 200, res.text
-    assert client.post("/api/auth/login", json={"email": "neha@company.com", "password": "Neha2026go"}).status_code == 200
+    assert client.post("/api/auth/login", json={"email": "neha@company.com", "password": "Neha2026go!"}).status_code == 200
     # one use only
-    again = client.post("/api/auth/set-password", json={"token": token, "password": "Other2026x"})
+    again = client.post("/api/auth/set-password", json={"token": token, "password": "Other@2026x"})
     assert again.status_code == 410 and "already used" in again.json()["detail"]
     assert client.get(f"/api/auth/password-link/{token}").status_code == 410
     log = login_as(client, 3).get("/api/activity-log").json()
@@ -72,9 +72,9 @@ def test_expired_and_unknown_links(client, outbox):
     row = session.query(PasswordToken).one()
     row.expires_at = password_links.now_utc() - timedelta(minutes=1)
     session.commit()
-    res = client.post("/api/auth/set-password", json={"token": token, "password": "Neha2026go"})
+    res = client.post("/api/auth/set-password", json={"token": token, "password": "Neha2026go!"})
     assert res.status_code == 410 and "expired" in res.json()["detail"]
-    assert client.post("/api/auth/set-password", json={"token": "made-up", "password": "Neha2026go"}).status_code == 404
+    assert client.post("/api/auth/set-password", json={"token": "made-up", "password": "Neha2026go!"}).status_code == 404
 
 
 def test_a_new_link_cancels_the_earlier_one(client, outbox):
@@ -103,9 +103,9 @@ def test_forgot_password_emails_a_reset_link(client, outbox):
     assert "expires in 1 hour" in mail["body"] and "Password@123" not in mail["body"]
     token = token_in(mail)
     assert client.get(f"/api/auth/password-link/{token}").json()["purpose"] == "reset"
-    assert client.post("/api/auth/set-password", json={"token": token, "password": "NewPass2026"}).status_code == 200
+    assert client.post("/api/auth/set-password", json={"token": token, "password": "NewPass@2026"}).status_code == 200
     assert client.post("/api/auth/login", json={"email": "ravi@crm.test", "password": "Password@123"}).status_code == 401
-    assert client.post("/api/auth/login", json={"email": "ravi@crm.test", "password": "NewPass2026"}).status_code == 200
+    assert client.post("/api/auth/login", json={"email": "ravi@crm.test", "password": "NewPass@2026"}).status_code == 200
 
 
 def test_forgot_password_says_the_same_for_unknown_emails(client, outbox):
@@ -128,7 +128,7 @@ def test_deactivated_users_get_no_link_and_cant_use_one(client, outbox):
     login_as(client, 3)
     assert client.put("/api/users/2", json={"is_active": False}).status_code == 200
     client.headers.pop("Authorization")
-    res = client.post("/api/auth/set-password", json={"token": token, "password": "NewPass2026"})
+    res = client.post("/api/auth/set-password", json={"token": token, "password": "NewPass@2026"})
     assert res.status_code == 410 and "deactivated" in res.json()["detail"]
     count = len(outbox)
     db_session = db()
@@ -140,10 +140,10 @@ def test_deactivated_users_get_no_link_and_cant_use_one(client, outbox):
 
 def test_a_password_sent_by_an_older_screen_still_works_but_is_never_emailed(client, outbox):
     login_as(client, 3)
-    client.post("/api/users", json={"full_name": "Kiran Rao", "email": "kiran@company.com", "password": "Start2026"})
-    assert "Start2026" not in outbox[-1]["body"] and "/#/set-password/" in outbox[-1]["body"]
+    client.post("/api/users", json={"full_name": "Kiran Rao", "email": "kiran@company.com", "password": "Start@2026"})
+    assert "Start@2026" not in outbox[-1]["body"] and "/#/set-password/" in outbox[-1]["body"]
     client.headers.pop("Authorization")
-    assert client.post("/api/auth/login", json={"email": "kiran@company.com", "password": "Start2026"}).status_code == 200
+    assert client.post("/api/auth/login", json={"email": "kiran@company.com", "password": "Start@2026"}).status_code == 200
 
 
 def test_the_admins_reset_password_emails_a_reset_link(client, outbox):
@@ -160,7 +160,7 @@ def test_the_admins_reset_password_emails_a_reset_link(client, outbox):
     client.headers.pop("Authorization")
     # the current password works until the new one is set from the link
     assert client.post("/api/auth/login", json={"email": "ravi@crm.test", "password": "Password@123"}).status_code == 200
-    assert client.post("/api/auth/set-password", json={"token": token, "password": "Fresh2026go"}).status_code == 200
+    assert client.post("/api/auth/set-password", json={"token": token, "password": "Fresh@2026go"}).status_code == 200
     assert client.post("/api/auth/login", json={"email": "ravi@crm.test", "password": "Password@123"}).status_code == 401
 
 
@@ -173,7 +173,7 @@ def test_a_user_who_never_set_a_password_gets_a_new_setup_link(client, outbox):
     assert res.json()["message"].startswith("A new link to set their password was emailed to neha@company.com.")
     assert outbox[-1]["subject"] == "[SalesTrack] Your Account Is Ready"
     client.headers.pop("Authorization")
-    client.post("/api/auth/set-password", json={"token": token_in(outbox[-1]), "password": "Neha2026go"})
+    client.post("/api/auth/set-password", json={"token": token_in(outbox[-1]), "password": "Neha2026go!"})
     listed = next(u for u in login_as(client, 3).get("/api/users").json() if u["id"] == user["id"])
     assert listed["password_set"] is True
 

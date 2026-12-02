@@ -219,6 +219,16 @@ def upgrade_database() -> None:
             token_hash VARCHAR(64) NOT NULL UNIQUE, purpose VARCHAR(10) NOT NULL CHECK (purpose IN ('setup','reset')),
             expires_at TIMESTAMP NOT NULL, used_at TIMESTAMP, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"""))
         conn.execute(text("CREATE INDEX IF NOT EXISTS idx_password_tokens_user ON password_tokens (user_id)"))
+        # Login sessions and failed sign-in protection (app/sessions.py, app/login_lockout.py): new tables only, no
+        # existing row changes. Login tokens made before have no session, so everyone signs in again once.
+        conn.execute(text("""CREATE TABLE IF NOT EXISTS user_sessions (
+            id SERIAL PRIMARY KEY, user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            token_hash VARCHAR(64) NOT NULL UNIQUE, created_at TIMESTAMP NOT NULL, last_active_at TIMESTAMP NOT NULL,
+            expires_at TIMESTAMP NOT NULL, ended_at TIMESTAMP, end_reason VARCHAR(20))"""))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions (user_id)"))
+        conn.execute(text("""CREATE TABLE IF NOT EXISTS failed_logins (
+            email_hash VARCHAR(64) PRIMARY KEY, failures INT NOT NULL DEFAULT 0, last_failed_at TIMESTAMP NOT NULL,
+            locked_until TIMESTAMP)"""))
         # Unqualified is now a closed outcome (not eligible, with a reason); Revisit has a date; Discovery its details
         for table, column, kind in (
             ("leads", "unqualified_reason", "VARCHAR(20)"), ("leads", "unqualified_notes", "TEXT"),

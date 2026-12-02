@@ -59,10 +59,10 @@ def test_deactivated_user_is_logged_out(client):
 
 
 def test_change_own_password(client):
-    assert client.put("/api/auth/password", json={"current_password": "wrong", "new_password": "Better2026"}).status_code == 400
+    assert client.put("/api/auth/password", json={"current_password": "wrong", "new_password": "Better@2026"}).status_code == 400
     assert client.put("/api/auth/password", json={"current_password": "Password@123", "new_password": "weakpass"}).status_code == 422
-    assert client.put("/api/auth/password", json={"current_password": "Password@123", "new_password": "Better2026"}).status_code == 200
-    assert client.post("/api/auth/login", json={"email": "ravi@crm.test", "password": "Better2026"}).status_code == 200
+    assert client.put("/api/auth/password", json={"current_password": "Password@123", "new_password": "Better@2026"}).status_code == 200
+    assert client.post("/api/auth/login", json={"email": "ravi@crm.test", "password": "Better@2026"}).status_code == 200
 
 
 def test_default_admin_is_created_once(client, monkeypatch):
@@ -71,12 +71,12 @@ def test_default_admin_is_created_once(client, monkeypatch):
     db.get(User, 3).is_active = False
     db.commit()
     monkeypatch.setenv("ADMIN_EMAIL", "Boss@Company.com")
-    monkeypatch.setenv("ADMIN_PASSWORD", "Start2026")
+    monkeypatch.setenv("ADMIN_PASSWORD", "Start@2026")
     admin = ensure_default_admin(db)
     assert (admin.email, admin.role) == ("boss@company.com", "Admin")
     assert ensure_default_admin(db) is None
     db.close()
-    assert client.post("/api/auth/login", json={"email": "boss@company.com", "password": "Start2026"}).status_code == 200
+    assert client.post("/api/auth/login", json={"email": "boss@company.com", "password": "Start@2026"}).status_code == 200
 
 
 # ---------- roles ----------
@@ -325,12 +325,12 @@ def test_edit_profiles(client):
 
 def test_new_user_and_password_reset_are_emailed(client, outbox):
     login_as(client, 3)
-    client.post("/api/users", json={"full_name": "Samhit E", "email": "samhit@company.com", "password": "Start2026"})
+    client.post("/api/users", json={"full_name": "Samhit E", "email": "samhit@company.com", "password": "Start@2026"})
     mail = outbox[-1]
     assert mail["to"] == ["samhit@company.com"] and mail["subject"] == "[SalesTrack] Your Account Is Ready"
     # a one-time link to set the password; the password itself is never emailed
     assert "Username: samhit@company.com" in mail["body"] and "/#/set-password/" in mail["body"]
-    assert "Start2026" not in mail["body"] and "Temporary password" not in mail["body"]
+    assert "Start@2026" not in mail["body"] and "Temporary password" not in mail["body"]
     assert "as Salesperson" in mail["body"]
     client.put("/api/users/2/password")  # the Admin's Reset password: a reset link, never a password
     reset = outbox[-1]
@@ -338,7 +338,7 @@ def test_new_user_and_password_reset_are_emailed(client, outbox):
     assert "/#/set-password/" in reset["body"] and "Temporary password" not in reset["body"]
     # nothing is sent when the user can't be created
     count = len(outbox)
-    assert client.post("/api/users", json={"full_name": "X Y", "email": "samhit@company.com", "password": "Start2026"}).status_code == 409
+    assert client.post("/api/users", json={"full_name": "X Y", "email": "samhit@company.com", "password": "Start@2026"}).status_code == 409
     assert len(outbox) == count
 
 
@@ -504,7 +504,7 @@ def test_bell_is_personal_managers_are_not_told_about_team_activity(client, outb
 
 def test_activity_log_records_admin_changes(client, outbox):
     login_as(client, 3)
-    client.post("/api/users", json={"full_name": "New Seller", "email": "new@crm.test", "password": "Sales2026",
+    client.post("/api/users", json={"full_name": "New Seller", "email": "new@crm.test", "password": "Sales@2026",
                                     "role": "Salesperson"})
     client.put("/api/users/2/team-access", json={"team_access": True})
     client.put("/api/permissions", json={"role": "Salesperson", "permission": "send_emails", "allowed": False})

@@ -3,6 +3,8 @@ import "./notificationText.test.js"; // the bell: short text and the right "time
 import "./currencyConvert.test.js"; // Home > Dashboard: one currency for every amount
 import "./idleView.test.js"; // Leads and Opportunities > No Activity (3+ Days)
 import "./passwordLinks.test.js"; // Set your password and Forgot password
+import "./idleSession.test.js"; // automatic sign-out after inactivity
+import "./campaignRefresh.test.js"; // a campaign page that refreshes itself
 import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
@@ -3086,8 +3088,9 @@ test("Email links: the sign-in page names the record a link opened, so a signed-
   const login = app.slice(app.indexOf("<Login"), app.indexOf("<Workspace"));
   assert.match(login, /destination=\{linkDestination\(readRoute\(\)\)\}/);
   assert.doesNotMatch(login, /location\.hash/);
-  assert.match(app, /onLogout=\{\(\) => \{\s*window\.location\.hash = "\/";\s*update\(null\);\s*\}\}/);
-  assert.match(app, /onSwitchAccount=\{\(\) => update\(null\)\}/); // signs out here only: the link opens after sign-in
+  assert.match(app, /onLogout=\{\(\) => signOut\("logout"\)\}/); // Log Out: back to Home (signOut below)
+  assert.match(app, /const signOut = \(reason, \{ keepAddress = reason === "idle" \} = \{\}\) => \{[\s\S]*?if \(!keepAddress\) window\.location\.hash = "\/";\s*update\(null\);/);
+  assert.match(app, /onSwitchAccount=\{\(\) => signOut\("logout", \{ keepAddress: true \}\)\}/); // the link opens after sign-in
   assert.match(source("./Login.jsx"), /\{destination && <p className="signin-destination" role="status">Sign in to open the \{destination\} from your link\./);
 });
 
@@ -3133,7 +3136,39 @@ test("Campaign tracking: signals, not proof; no open is 'No open detected' (neve
   assert.match(TRACKING_FACTS.join(" "), /never change a lead .* never count as delivery/);
   // localhost / private addresses only work locally: the Admin is told production needs public https
   assert.match(reachNote({ public_https: false, tracking_base: "http://localhost:5173" }), /http:\/\/localhost:5173.*public https address \(PUBLIC_URL\)/);
-  assert.equal(reachNote({ public_https: true, tracking_base: "https://crm.example.com" }), "");
+  // a public-looking https address isn't proof that people outside can reach it: the Admin is told to check
+  assert.match(reachNote({ public_https: true, tracking_base: "https://crm.example.com" }), /https:\/\/crm\.example\.com\. It looks public, but SalesTrack can't test from here/);
+  assert.equal(reachNote(null), "");
+});
+
+test("Campaign page: refreshes itself while something can change, also after Completed; one request at a time", async () => {
+  const { campaignRefreshMs, MAX_REFRESH_MS, SENDING_REFRESH_MS, SIGNALS_REFRESH_MS } = await import("./campaignTracking.js");
+  const tracked = { allowed_now: true, track_opens: true, track_clicks: false, sent_with_open_tracking: 4, sent_with_click_tracking: 0 };
+  assert.equal(campaignRefreshMs({ status: "Sending", tracking: null }), SENDING_REFRESH_MS);
+  assert.equal(campaignRefreshMs({ status: "Scheduled", tracking: null }), SENDING_REFRESH_MS);
+  assert.equal(campaignRefreshMs({ status: "Completed", tracking: tracked }), SIGNALS_REFRESH_MS); // new signals after Completed
+  assert.equal(campaignRefreshMs({ status: "Paused", tracking: tracked }), SIGNALS_REFRESH_MS);
+  assert.equal(campaignRefreshMs({ status: "Completed", tracking: null }), null); // not tracked: nothing changes
+  assert.equal(campaignRefreshMs({ status: "Completed", tracking: { ...tracked, allowed_now: false } }), null); // tracking off
+  assert.equal(campaignRefreshMs({ status: "Cancelled", tracking: { ...tracked, sent_with_open_tracking: 0 } }), null); // none sent
+  assert.equal(campaignRefreshMs(null), null);
+  assert.equal(campaignRefreshMs({ status: "Completed", tracking: tracked }, 1), 2 * SIGNALS_REFRESH_MS); // after a failure
+  assert.equal(campaignRefreshMs({ status: "Completed", tracking: tracked }, 9), MAX_REFRESH_MS);
+  const page = source("./CampaignsPage.jsx");
+  const detail = page.slice(page.indexOf("function CampaignDetail"), page.indexOf("if (error && !campaign)"));
+  assert.match(detail, /const refresher = createCampaignRefresher\(\{/); // one request at a time: campaignRefresh.test.js
+  assert.match(detail, /loadCampaign: \(signal\) => api\.campaign\(id, \{ status, engagement: group, offset: page \* 100, limit: 100 \}, \{ signal \}\)/);
+  assert.match(detail, /loadSetting: \(signal\) => api\.trackingSettings\(\{ signal \}\)/);
+  assert.match(detail, /isHidden: \(\) => document\.hidden/);
+  assert.match(detail, /document\.addEventListener\("visibilitychange", onVisibility\)/);
+  assert.match(detail, /refresher\.stop\(\);\s+document\.removeEventListener\("visibilitychange", onVisibility\);/);
+  assert.match(detail, /\}, \[id, status, group, page, tick\]\);/); // the filter and page chosen stay in every refresh
+  assert.doesNotMatch(detail, /setInterval/);
+  assert.match(page, /if \(page > last\) setPage\(last\);/); // the page stays while it exists
+  // who a signal belongs to: the campaign recipient (name and address as sent); signals aren't proof of reading
+  assert.match(page, /Opens and clicks are signals from the email sent to each person listed \(their name and address as sent\)/);
+  assert.match(page, /<td title=\{r\.name\}>/);
+  assert.match(page, /<td title=\{r\.email\}>/);
 });
 
 test("Campaign tracking: off by default, the Admin's switch, separate Track opens / Track clicks, engagement apart from sending", () => {
@@ -3149,7 +3184,7 @@ test("Campaign tracking: off by default, the Admin's switch, separate Track open
   assert.match(page, /const saved = await api\.setTracking\(on\);/);
   assert.match(page, /add a privacy\s+notice or ask for consent where the law requires it/);
   // the report: recipients (once each) per engagement card, with what they count, beside (not inside) sending
-  assert.match(page, /\{c\.tracking && <Engagement tracking=\{c\.tracking\} group=\{group\} onGroup=\{\(g\) => \(setGroup\(g\), setPage\(0\)\)\} \/>\}/);
+  assert.match(page, /\{c\.tracking && \(\s*<Engagement\s+tracking=\{c\.tracking\}\s+group=\{group\}\s+onGroup=\{\(g\) => \(setGroup\(g\), setPage\(0\)\)\}/);
   assert.match(page, /Each card counts people, once however many signals they have, among the emails sent with that tracking/);
   assert.match(page, /a signal never means delivered/);
   assert.match(page, /\{c\.tracking && <th>Opens<\/th>\}/);
@@ -3329,7 +3364,7 @@ test("Campaign engagement: Unique Opens, Unique Clicks and No Open Detected coun
   assert.match(page, />\s*All Recipients\s*<\/button>/);
   assert.match(page, /Opens not tracked \(\{n\(groups\.opens_not_tracked\)\}\)/);
   // filtered on the server with the Status filter, from the first page
-  assert.match(page, /\.campaign\(id, \{ status, engagement: group, offset: page \* 100, limit: 100 \}\)/);
+  assert.match(page, /\.campaign\(id, \{ status, engagement: group, offset: page \* 100, limit: 100 \}, \{ signal \}\)/);
   assert.match(page, /onGroup=\{\(g\) => \(setGroup\(g\), setPage\(0\)\)\}/);
   assert.match(page, /Detected activity doesn&apos;t prove\s*anyone read the email\./);
   assert.match(page, /possibly automated:/); // kept, out of the three cards

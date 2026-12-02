@@ -20,7 +20,7 @@ def upload(client, rows, dry_run=False, **form):
 
 
 def add_salesperson(client, name, email):
-    res = login_as(client, 3).post("/api/users", json={"full_name": name, "email": email, "password": "Start2026",
+    res = login_as(client, 3).post("/api/users", json={"full_name": name, "email": email, "password": "Start@2026",
                                                        "role": "Salesperson"})
     assert res.status_code in (200, 201), res.text
     return res.json()["id"]

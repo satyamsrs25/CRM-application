@@ -7,6 +7,8 @@
 -- =====================================================
 
 -- Drop in reverse order so the script can be re-run (CASCADE also drops the home page views)
+DROP TABLE IF EXISTS failed_logins CASCADE;
+DROP TABLE IF EXISTS user_sessions CASCADE;
 DROP TABLE IF EXISTS password_tokens CASCADE;
 DROP TABLE IF EXISTS saved_views CASCADE;
 DROP TABLE IF EXISTS assistant_files CASCADE;
@@ -573,6 +575,25 @@ CREATE TABLE password_tokens (
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX idx_password_tokens_user ON password_tokens (user_id);
+-- Login sessions (app/sessions.py): only the SHA-256 of each session's random id is kept. Times are UTC.
+CREATE TABLE user_sessions (
+  id             SERIAL PRIMARY KEY,
+  user_id        INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  token_hash     VARCHAR(64) NOT NULL UNIQUE,
+  created_at     TIMESTAMP NOT NULL,
+  last_active_at TIMESTAMP NOT NULL,
+  expires_at     TIMESTAMP NOT NULL,
+  ended_at       TIMESTAMP,
+  end_reason     VARCHAR(20)
+);
+CREATE INDEX idx_user_sessions_user ON user_sessions (user_id);
+-- Failed sign-in protection (app/login_lockout.py): incorrect passwords in a row per email address (its SHA-256 only)
+CREATE TABLE failed_logins (
+  email_hash     VARCHAR(64) PRIMARY KEY,
+  failures       INT NOT NULL DEFAULT 0,
+  last_failed_at TIMESTAMP NOT NULL,
+  locked_until   TIMESTAMP
+);
 -- Saved list views (Opportunities > Save as View): each user's own; filters are stored as choices ("This month")
 CREATE TABLE saved_views (
   id         SERIAL PRIMARY KEY,

@@ -18,6 +18,7 @@ export function BrandMark({ size = 40 }) {
 // Log in. There is no sign up: the Admin creates every account (Users page) and the new user gets an email with a link
 // to set their own password (SetPassword.jsx). Forgot password? emails a reset link. The backend checks the password (bcrypt) and returns a login token.
 // destination: the record a link opened while signed out ("lead"): after signing in, SalesTrack goes straight to it.
+// sessionExpired: true (the usual words) or why the last session ended (signed out after inactivity, password changed).
 export default function Login({ onLogin, sessionExpired = false, destination = null }) {
   const [values, setValues] = useState({ email: "", password: "" });
   const [error, setError] = useState("");
@@ -41,12 +42,15 @@ export default function Login({ onLogin, sessionExpired = false, destination = n
     }
     setBusy(true);
     try {
-      const { user, token } = await api.login(values.email, values.password);
-      onLogin(user, token);
+      const { user, token, session } = await api.login(values.email, values.password);
+      onLogin(user, token, session);
     } catch (err) {
+      // a wrong password: the friendly words, and the API's warning before the 3rd attempt pauses signing in. A pause
+      // (429) says when to try again, as the API wrote it.
+      const wrong = /^wrong email or password\.?\s*/i;
       setError(
-        /wrong email or password/i.test(err.message)
-          ? "Please check your username and password. If you still can't log in, contact your administrator."
+        wrong.test(err.message)
+          ? `Please check your username and password. ${err.message.replace(wrong, "") || "If you still can't log in, contact your administrator."}`
           : err.message,
       );
     } finally {
@@ -63,7 +67,7 @@ export default function Login({ onLogin, sessionExpired = false, destination = n
             <p className="signin-intro">Enter your credentials to access the portal</p>
             {destination && <p className="signin-destination" role="status">Sign in to open the {destination} from your link. You&apos;ll go straight to it.</p>}
             <form className="signin-form" onSubmit={submit} aria-busy={busy} noValidate>
-              {(error || sessionExpired) && <div id="signin-error" className="signin-error" role="alert">{error || "Your session expired. Please sign in again."}</div>}
+              {(error || sessionExpired) && <div id="signin-error" className="signin-error" role="alert">{error || (typeof sessionExpired === "string" ? sessionExpired : "Your session expired. Please sign in again.")}</div>}
               <div className="signin-control">
                 <label htmlFor="signin-email">Email address</label>
                 <div className={`signin-field${problems.email ? " invalid" : ""}`}><LoginIcon name="mail"/><input id="signin-email" name="email" type="email" placeholder="you@company.com" autoComplete="username" value={values.email} onChange={set("email")} required disabled={busy} aria-invalid={problems.email ? true : undefined} aria-describedby={[problems.email && "signin-email-problem", error && "signin-error"].filter(Boolean).join(" ") || undefined}/></div>

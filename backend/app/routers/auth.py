@@ -2,10 +2,13 @@
 
 There is no public sign up: a default Admin is created on the first start (see app/security.py),
 and the Admin adds Managers and Salespeople from the Users page.
-Passwords are stored as bcrypt hashes. Login returns a token the app sends on every request.
+Passwords are stored as bcrypt hashes and must meet the password rule when set (app/passwords.py). Login starts a
+server-side session (app/sessions.py) and returns a token the app sends on every request; after 3 incorrect passwords
+in a row, signing in with that address is paused for 5 minutes (app/login_lockout.py).
 """
 import os
 import re
+import secrets
 from datetime import datetime
 
 import bcrypt
@@ -13,12 +16,12 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, selectinload
 
-from app import mailer, password_links, schemas
+from app import login_lockout, mailer, password_links, passwords, schemas, sessions
 from app.constants import LEAD_OPEN_STAGES, OPPORTUNITY_OPEN_STAGES
 from app.database import get_db
 from app.models import Account, Contact, Lead, LeadTransfer, Opportunity, Task, User
-from app.models import ActivityLog, PasswordToken, RolePermission
-from app.security import (PERMISSION_GROUPS, PERMISSIONS, ROLES, acting_user, default_permissions, authenticate, make_token, require, require_admin, team_ids,
+from app.models import ActivityLog, RolePermission
+from app.security import (PERMISSION_GROUPS, PERMISSIONS, ROLES, acting_user, default_permissions, authenticate, bearer, read_claims, require, require_admin, team_ids,
                           role_permissions, user_permissions)
 from app.services import get_or_404, log_activity, notify
 
@@ -58,9 +61,16 @@ def check_password(password: str, stored: str | None) -> bool:
 
 
 def strong_enough(password: str) -> str:
-    if len(password) < 8 or not (re.search(r"[A-Za-z]", password) and re.search(r"\d", password)):
-        raise HTTPException(status_code=422, detail="Password must have at least 8 characters, with letters and numbers")
+    """The password rule (app/passwords.py): checked wherever a password is set, never at sign-in."""
+    problem = passwords.problem(password)
+    if problem:
+        raise HTTPException(status_code=422, detail=problem)
     return password
+
+
+# compared with when the email has no account, so that answer takes as long as a wrong password (no faster reply
+# that shows which addresses have an account)
+NO_ACCOUNT_HASH = hash_password(secrets.token_urlsafe(16))
 
 
 # ---------- password links (no login needed): new user's "set your password", and Forgot password ----------
@@ -93,29 +103,92 @@ def check_password_link(token: str, db: Session = Depends(get_db)):
 
 @router.post("/auth/set-password")
 def set_password(data: schemas.SetPassword, db: Session = Depends(get_db)):
-    """Sets the password from a setup or reset link. The link then stops working, and so do the user's other links."""
+    """Sets the password from a setup or reset link. The link works once, also when the form is sent twice at the same
+    moment (only one is accepted); the user's other links stop working, and so does every session they had."""
     row, problem = password_links.find(db, data.token)
     if problem:
         raise HTTPException(status_code=410 if row is not None else 404, detail=problem)
+    strong_enough(data.password)  # a password that doesn't meet the rule leaves the link usable
+    if not password_links.consume(db, row):  # another submission got it first, or it expired a moment ago
+        db.rollback()
+        _, problem = password_links.find(db, data.token)
+        raise HTTPException(status_code=410, detail=problem or password_links.LINK_USED)
     user = db.get(User, row.user_id)
-    user.password_hash = hash_password(strong_enough(data.password))
-    row.used_at = password_links.now_utc()
-    db.execute(update(PasswordToken).where(PasswordToken.user_id == user.id, PasswordToken.used_at.is_(None))
-               .values(used_at=row.used_at))
+    user.password_hash = hash_password(data.password)
+    password_links.cancel_unused(db, user.id)
+    signed_out = sessions.end_all(db, user.id, sessions.ENDED_PASSWORD)
     log_activity(db, user.id, "Password set" if row.purpose == password_links.SETUP else "Password reset by user",
-                 user.full_name, "from the emailed link")
+                 user.full_name, "from the emailed link" + (f"; {signed_out} signed-in session(s) ended" if signed_out else ""))
     db.commit()
     return {"message": "Your password was set. Sign in with your email and new password.", "email": user.email}
 
 
+def _paused(until) -> HTTPException:
+    return HTTPException(status_code=429, headers={"Retry-After": str(login_lockout.retry_after(until))},
+                         detail="Too many incorrect attempts. For your security, signing in to this account is paused. "
+                                f"Try again in {login_lockout.wait_text(until)}.")
+
+
 @router.post("/auth/login", response_model=schemas.LoginResponse)
 def login(data: schemas.LoginRequest, db: Session = Depends(get_db)):
-    user = db.scalar(select(User).where(User.email == data.email.strip().lower()))
-    if user is None or not check_password(data.password, user.password_hash):
-        raise HTTPException(status_code=401, detail="Wrong email or password")
+    """Checks the password and starts a server-side session (app/sessions.py). After 3 incorrect passwords in a row,
+    signing in with that address is paused for 5 minutes (app/login_lockout.py): during the pause the password isn't
+    checked, so the correct one doesn't get in either. The answers never show whether an address has an account."""
+    email = data.email.strip().lower()
+    key = login_lockout.key(email)
+    until = login_lockout.paused_until(db, key)
+    if until:
+        raise _paused(until)
+    user = db.scalar(select(User).where(func.lower(User.email) == email).order_by(User.id).limit(1))
+    correct = check_password(data.password, user.password_hash if user else NO_ACCOUNT_HASH) and user is not None
+    if not correct:
+        failures, until = login_lockout.record_failure(db, key)
+        db.commit()
+        if until:
+            raise _paused(until)
+        pause = int(login_lockout.PAUSE.total_seconds() // 60)
+        last = (f" One more incorrect attempt will pause signing in to this account for {pause} minutes."
+                if failures == login_lockout.MAX_FAILURES - 1 else "")
+        raise HTTPException(status_code=401, detail="Wrong email or password." + last)
+    until = login_lockout.paused_until(db, key, lock=True)  # paused by a parallel attempt while this was checked
+    if until:
+        db.rollback()
+        raise _paused(until)
+    login_lockout.clear(db, key)
     if not user.is_active:
+        db.commit()
         raise HTTPException(status_code=403, detail="This account is deactivated. Contact your Admin.")
-    return {"message": "Login successful", "user": with_permissions(db, user), "token": make_token(user.id)}
+    token = sessions.start(db, user.id)
+    db.commit()
+    return {"message": "Login successful", "user": with_permissions(db, user), "token": token,
+            "session": sessions.policy()}
+
+
+@router.post("/auth/logout")
+def logout(data: schemas.Logout | None = None, credentials=Depends(bearer), db: Session = Depends(get_db)):
+    """Log Out, and the app's automatic sign-out after inactivity: ends this login's session on the server, so its
+    token stops working everywhere at once (other tabs, a copied token). Always the same answer, also for a session
+    that has already ended."""
+    claims = read_claims(credentials.credentials) if credentials else None
+    if claims and claims[1]:
+        row = sessions.find(db, claims[0], claims[1])
+        if row is not None:
+            sessions.end(row, sessions.ENDED_IDLE if data and data.reason == "idle" else sessions.ENDED_LOGOUT)
+            db.commit()
+    return {"message": "Signed out"}
+
+
+@protected.post("/auth/activity")
+def report_activity(db: Session = Depends(get_db)):
+    """The person used the app (typed, clicked, touched, the wheel, moved the mouse): their session's idle time starts
+    again. The app sends this at most every 15 seconds and at once on Continue Session, never for background refreshes.
+    An ended or run-out session is refused (401) and stays ended. Returns the inactivity settings."""
+    me = acting_user()
+    if me.session_id is None or not sessions.touch(db, me.session_id):
+        db.rollback()
+        raise HTTPException(status_code=401, detail="Please log in again", headers={"WWW-Authenticate": "Bearer"})
+    db.commit()
+    return sessions.policy()
 
 
 def with_permissions(db: Session, user: User) -> schemas.UserOut:
@@ -145,12 +218,17 @@ def update_my_profile(data: schemas.ProfileUpdate, db: Session = Depends(get_db)
 
 @protected.put("/auth/password")
 def change_my_password(data: schemas.PasswordChange, db: Session = Depends(get_db)):
-    user = db.get(User, acting_user().id)
+    """Change Password: the new one must meet the password rule. The user's other sessions (other browsers and
+    devices) are signed out and unused password links stop working; this session stays signed in."""
+    me = acting_user()
+    user = db.get(User, me.id)
     if not check_password(data.current_password, user.password_hash):
         raise HTTPException(status_code=400, detail="Current password is wrong")
     user.password_hash = hash_password(strong_enough(data.new_password))
+    password_links.cancel_unused(db, user.id)
+    signed_out = sessions.end_all(db, user.id, sessions.ENDED_PASSWORD, keep=me.session_id)
     db.commit()
-    return {"message": "Password changed"}
+    return {"message": "Password changed", "other_sessions_signed_out": signed_out}
 
 
 @protected.get("/users", response_model=list[schemas.UserOut])
@@ -273,6 +351,8 @@ def update_user(user_id: int, data: schemas.UserUpdate, db: Session = Depends(ge
         log_activity(db, me.id, "User activated" if changes["is_active"] else "User deactivated", user.full_name,
                      None if me.can("manage_users") else "By their Manager")
         user.access_changed_at = stamp
+        if not changes["is_active"]:
+            sessions.end_all(db, user.id, sessions.ENDED_DEACTIVATED)  # signed out everywhere, also if reactivated
     if "role" in changes:
         log_activity(db, me.id, "Role changed", user.full_name, f"{user.role} → {changes['role']}")
         notify(db, user.id, "Your role was changed", f"{me.full_name} changed your role from {user.role} to {changes['role']}.",
@@ -348,6 +428,7 @@ def transfer_records(user_id: int, data: schemas.TransferRecords, db: Session = 
         if source.role == "Admin" and source.is_active and active_admins(db) <= 1:
             raise HTTPException(status_code=400, detail="There must be at least one active Admin")
         source.is_active = False
+        sessions.end_all(db, source.id, sessions.ENDED_DEACTIVATED)
     total = sum(moved.values())
     log_activity(db, me.id, "Records transferred", f"{source.full_name} → {target.full_name}",
                  (", ".join(f"{n} {label}" for label, n in moved.items() if n) or "No open records")

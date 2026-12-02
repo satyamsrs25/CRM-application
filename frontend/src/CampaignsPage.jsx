@@ -12,7 +12,7 @@ import { Th } from "./Filters";
 import { CampaignDraftAssistant } from "./EmailDraftAssistant";
 import { Icon, ObjectIcon } from "./ui";
 import { useDismiss } from "./Header";
-import { reachNote, rateText, signalText, TRACKING_FACTS } from "./campaignTracking";
+import { campaignRefreshMs, createCampaignRefresher, reachNote, rateText, signalText, TRACKING_FACTS } from "./campaignTracking";
 
 const n = (x) => Number(x || 0).toLocaleString();
 const when = (value) =>
@@ -603,7 +603,7 @@ export function TrackingSettings({ onClose, notify }) {
           )}
         </ul>
         {note && (
-          <p className="field-hint field-error-text" role="status">
+          <p className={`field-hint ${settings?.public_https ? "" : "field-error-text"}`} role="status">
             {note}
           </p>
         )}
@@ -637,7 +637,7 @@ export const ENGAGEMENT_GROUP_TEXT = {
 };
 
 // One campaign's engagement: who opened, who clicked, who has no open detected; signal totals and links below them
-function Engagement({ tracking: e, group, onGroup }) {
+function Engagement({ tracking: e, group, onGroup, refreshed, live, refreshProblem }) {
   const groups = e.groups || {};
   const sub = {
     opened: `of ${n(e.sent_with_open_tracking)} sent with open tracking · ${rateText(e.open_signal_rate_pct)}`,
@@ -649,7 +649,16 @@ function Engagement({ tracking: e, group, onGroup }) {
       <header className="card-header">
         <h2 id="engagement-title">Engagement</h2>
         <span className="muted">recipients with detected activity</span>
-        {!e.allowed_now && <span className="muted engagement-off">Tracking is off now</span>}
+        {!e.allowed_now && (
+          <span className="muted engagement-off" title="No new signals are recorded. This page picks tracking up again if it's turned back on.">
+            Tracking is off now
+          </span>
+        )}
+        {live && refreshed && (
+          <small className="muted engagement-updated" title="New signals appear while this page is open">
+            {refreshProblem ? `Couldn't refresh (${refreshProblem}). Trying again.` : `Updated ${refreshed.toLocaleTimeString()}`}
+          </small>
+        )}
         <EngagementHelp e={e} />
       </header>
       <div className="engagement-tiles" role="group" aria-label="Show recipients by engagement">
@@ -807,22 +816,43 @@ function CampaignDetail({ id, user, notify }) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState("");
   const [tick, setTick] = useState(0);
+  const [refreshed, setRefreshed] = useState(null); // when it last loaded
+  const [refreshProblem, setRefreshProblem] = useState("");
+  // Loads the campaign, then refreshes it while something on it can change (campaignTracking.js campaignRefreshPlan):
+  // its progress while sending; new open / click signals once tracked emails are out (also after it's Completed, also
+  // with none yet); with tracking turned off, only a check of the setting, so it picks tracking up again by itself.
+  // One request at a time, only while this tab is visible (it catches up on coming back), always with the Status
+  // filter, engagement group and page chosen. Leaving the page, or choosing another filter or page, stops it and
+  // cancels the request in flight. Never counted as the person's activity.
   useEffect(() => {
-    let stale = false;
-    api
-      .campaign(id, { status, engagement: group, offset: page * 100, limit: 100 })
-      .then((c) => !stale && (setCampaign(c), setError("")))
-      .catch((err) => !stale && setError(err.message));
+    const refresher = createCampaignRefresher({
+      loadCampaign: (signal) => api.campaign(id, { status, engagement: group, offset: page * 100, limit: 100 }, { signal }),
+      loadSetting: (signal) => api.trackingSettings({ signal }),
+      onCampaign: (c) => {
+        setCampaign(c);
+        setError("");
+        setRefreshProblem("");
+        setRefreshed(new Date());
+      },
+      onError: (err, latest) => (latest ? setRefreshProblem(err.message) : setError(err.message)),
+      isHidden: () => document.hidden,
+    });
+    const onVisibility = () => refresher.visibility();
+    refresher.start();
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
-      stale = true;
+      refresher.stop();
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [id, status, group, page, tick]);
-  // refresh while it's sending
+  // a refresh can leave fewer people in the chosen group (e.g. an open moves someone out of No open detected): stay on
+  // the same page while it exists, else the last one
+  const total = campaign?.recipients?.total;
   useEffect(() => {
-    if (!["Sending", "Scheduled"].includes(campaign?.status)) return;
-    const timer = setInterval(() => setTick((t) => t + 1), 10000);
-    return () => clearInterval(timer);
-  }, [campaign?.status]);
+    if (total == null || page === 0) return;
+    const last = Math.max(0, Math.ceil(total / 100) - 1);
+    if (page > last) setPage(last);
+  }, [total, page]);
   if (error && !campaign)
     return (
       <div className="page">
@@ -928,7 +958,16 @@ function CampaignDetail({ id, user, notify }) {
         )}
       </section>
 
-      {c.tracking && <Engagement tracking={c.tracking} group={group} onGroup={(g) => (setGroup(g), setPage(0))} />}
+      {c.tracking && (
+        <Engagement
+          tracking={c.tracking}
+          group={group}
+          onGroup={(g) => (setGroup(g), setPage(0))}
+          refreshed={refreshed}
+          live={campaignRefreshMs(c) != null}
+          refreshProblem={refreshProblem}
+        />
+      )}
 
       <section className="card campaign-recipients-card">
         <header className="card-header">
@@ -946,6 +985,12 @@ function CampaignDetail({ id, user, notify }) {
             <button type="button" className="link" onClick={() => (setGroup(""), setPage(0))}>
               All Recipients
             </button>
+          )}
+          {c.tracking && (
+            <small className="muted recipients-signal-note">
+              Opens and clicks are signals from the email sent to each person listed (their name and address as sent). They
+              don&apos;t prove anyone read it, and a forwarded email&apos;s signals count for the original recipient.
+            </small>
           )}
         </header>
         <div className="table-scroll">

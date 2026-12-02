@@ -110,7 +110,7 @@ def test_cancel_demo(client):
 def test_only_company_emails_for_users(client, monkeypatch):
     monkeypatch.setenv("ALLOWED_EMAIL_DOMAINS", "srsconsultinginc.com")
     login_as(client, 3)
-    new = {"full_name": "New Person", "password": "Sales2026", "role": "Salesperson"}
+    new = {"full_name": "New Person", "password": "Sales@2026", "role": "Salesperson"}
     bad = client.post("/api/users", json={**new, "email": "someone@gmail.com"})
     assert bad.status_code == 422 and "@srsconsultinginc.com" in bad.json()["detail"]
     assert client.post("/api/users", json={**new, "email": "New.Person@SRSConsultingInc.com"}).status_code == 201

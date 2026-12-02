@@ -33,23 +33,23 @@ def db_session():
 # ---------- no public sign up: the Admin adds users ----------
 
 def test_sign_up_is_gone(client):
-    assert client.post("/api/auth/signup", json={"full_name": "X Y", "email": "x@y.co", "password": "Sales2026"}).status_code in (404, 405)
+    assert client.post("/api/auth/signup", json={"full_name": "X Y", "email": "x@y.co", "password": "Sales@2026"}).status_code in (404, 405)
 
 
 def test_admin_adds_user_who_can_log_in(client):
-    new = {"full_name": "  Naga   Mani ", "email": "Naga@Example.com", "password": "Sales2026", "role": "Manager"}
+    new = {"full_name": "  Naga   Mani ", "email": "Naga@Example.com", "password": "Sales@2026", "role": "Manager"}
     assert client.post("/api/users", json=new).status_code == 403  # Ravi is a Salesperson
     assert login_as(client, 1).post("/api/users", json=new).status_code == 403  # Priya is a Manager
     res = login_as(client, 3).post("/api/users", json=new)
     assert res.status_code == 201, res.text
     assert (res.json()["full_name"], res.json()["email"], res.json()["role"]) == ("Naga Mani", "naga@example.com", "Manager")
-    login = client.post("/api/auth/login", json={"email": "naga@example.com", "password": "Sales2026"}).json()
+    login = client.post("/api/auth/login", json={"email": "naga@example.com", "password": "Sales@2026"}).json()
     assert login["user"]["role"] == "Manager" and login["token"]
 
 
 def test_add_user_validation(client):
     login_as(client, 3)
-    ok = {"full_name": "A Person", "email": "a@b.co", "password": "Sales2026"}
+    ok = {"full_name": "A Person", "email": "a@b.co", "password": "Sales@2026"}
     assert client.post("/api/users", json={**ok, "email": "not-an-email"}).status_code == 422
     assert client.post("/api/users", json={**ok, "password": "short1"}).status_code == 422
     assert client.post("/api/users", json={**ok, "password": "lettersonly"}).status_code == 422

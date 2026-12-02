@@ -351,3 +351,35 @@ def test_the_engagement_cards_count_recipients_and_filter_the_whole_list(client,
     # the same access as before: someone who can't see the campaign doesn't get its people either
     leo = add_user("Leo Das", "leo@crm.test", "Salesperson")
     assert login_as(client, leo).get(f"/api/campaigns/{campaign_id}", params={"engagement": "opened"}).status_code == 404
+
+
+def test_signals_after_a_campaign_completed_show_on_the_next_refresh_with_the_same_filter_and_page(client, sent):
+    """The campaign page refreshes a completed, tracked campaign while it's open (frontend campaignRefreshMs): each
+    refresh is this request again, with the filter and page the person chose. A signal is shown against the campaign
+    recipient whose token it carried (their name and address as sent), never anyone else."""
+    allow(client)
+    campaign_id, ids = tracked_campaign(client, n=3)
+    run_round()
+    url = f"/api/campaigns/{campaign_id}"
+    chosen = {"engagement": "no_open", "limit": 1, "offset": 1}  # page 2 of No open detected
+    before = client.get(url, params=chosen).json()
+    assert before["status"] == "Completed" and before["recipients"]["total"] == 3
+    token = rows(campaign_id)[ids[0]][0]
+    for _ in range(2):  # the same email loaded twice: two signals, one recipient
+        assert client.get(f"/api/public/t/o/{token}.gif").status_code == 200
+    after = client.get(url, params=chosen).json()
+    assert after["status"] == "Completed" and after["recipients"]["total"] == 2  # the open moved out of this group
+    assert len(after["recipients"]["items"]) == 1  # page 2 is still there
+    t = after["tracking"]
+    assert (t["groups"]["opened"], t["recipients_with_open_signal"], t["open_signals"]) == (1, 1, 2)
+    db = db_session()
+    try:
+        stored = db.query(CampaignRecipient).filter_by(campaign_id=campaign_id, lead_id=ids[0]).one()
+        who = (stored.name, stored.email)
+    finally:
+        db.close()
+    [opened] = client.get(url, params={"engagement": "opened"}).json()["recipients"]["items"]
+    assert (opened["lead_id"], opened["name"], opened["email"]) == (ids[0], *who)
+    assert opened["engagement"]["open_signals"] == 2
+    others = [r for r in client.get(url).json()["recipients"]["items"] if r["lead_id"] != ids[0]]
+    assert [r["engagement"]["open_signals"] for r in others] == [0, 0]

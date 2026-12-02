@@ -105,13 +105,32 @@ export function signInProblems({ email = "", password = "" }) {
   if (!password) problems.password = "Enter your password.";
   return problems;
 }
-// Set your password (a new user's link) and Reset your password (Forgot password): the same rule as the API's
-// strong_enough (8+ characters, with letters and numbers), and both boxes must match.
+// The password rule, checked by the API wherever a password is set (backend/app/passwords.py, the same words); never
+// at sign-in, so existing passwords keep working until they're changed.
+export const PASSWORD_RULE = "At least 8 characters, with an uppercase letter, a number and a special character (such as ! @ # ?).";
+// what a password still needs, in the rule's order ([] = it meets the rule)
+export function passwordMissing(password = "") {
+  const needs = [];
+  if ([...password].length < 8) needs.push("at least 8 characters");
+  if (!/\p{Lu}/u.test(password)) needs.push("an uppercase letter");
+  if (!/\p{Nd}/u.test(password)) needs.push("a number");
+  if (!/[^\p{L}\p{N}\s]/u.test(password)) needs.push("a special character");
+  return needs;
+}
+const listed = (parts) => (parts.length === 1 ? parts[0] : `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}`);
+// "Your password needs an uppercase letter and a number." ("" when it meets the rule); at most 72 bytes (bcrypt)
+export function passwordProblem(password = "") {
+  const needs = passwordMissing(password);
+  if (needs.length) return `Your password needs ${listed(needs)}.`;
+  if (new TextEncoder().encode(password).length > 72) return "Use a shorter password (at most 72 characters).";
+  return "";
+}
+// Set your password (a new user's link), Reset your password (Forgot password) and Change Password: the password rule,
+// and both boxes must match.
 export function newPasswordProblems({ password = "", confirm = "" }) {
   const problems = {};
   if (!password) problems.password = "Enter a new password.";
-  else if (password.length < 8 || !/[A-Za-z]/.test(password) || !/\d/.test(password))
-    problems.password = "Use at least 8 characters, with letters and numbers.";
+  else if (passwordProblem(password)) problems.password = passwordProblem(password);
   if (!confirm) problems.confirm = "Enter the new password again.";
   else if (password && confirm !== password) problems.confirm = "The passwords don't match.";
   return problems;
