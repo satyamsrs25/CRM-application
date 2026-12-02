@@ -38,7 +38,7 @@ def test_each_column_counts_only_its_status_within_the_list_view_and_search(clie
     assert client.post(f"/api/leads/{not_fit['id']}/unqualified", json={"reason": "Not a fit", "notes": "x"}).status_code == 200
     assert client.put(f"/api/leads/{nurturing['id']}/stage", json={"task": TASK, "stage": "Nurturing", "completed_stages": ["New"], **note}).status_code == 200
     assert client.put(f"/api/leads/{demo['id']}/stage", json={"task": TASK, "stage": "Demo", "completed_stages": ["New", "Nurturing"],
-                                                              "demo_date": "2026-12-01T11:00:00", **note}).status_code == 200
+                                                              "demo_date": "2037-12-01T11:00:00", **note}).status_code == 200
     assert client.post(f"/api/leads/{converted['id']}/convert", json={"task": TASK, "completed_stages": ["New", "Nurturing", "Demo"],
                                                                       **note}).status_code == 200
     assert client.post(f"/api/leads/{lost['id']}/lost", json={"lost_reason": "Price", "lost_notes": "x",

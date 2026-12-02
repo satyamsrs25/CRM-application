@@ -21,13 +21,13 @@ const STATUS_TONE = { Scheduled: "info", Sending: "live", Paused: "warn", Comple
 // one email's status, in the words email tools use (Invalid = the address doesn't work: a bounce)
 const EMAIL_STATUS = { Queued: "Queued", Sent: "Sent", Invalid: "Bounced", Failed: "Failed", Skipped: "Not sent", Cancelled: "Cancelled" };
 const FIELDS = [
+  ["full_name", "Full name"],
   ["first_name", "First name"],
   ["company", "Company"],
-  ["full_name", "Full name"],
   ["sender_name", "Your name"],
 ];
 const SAMPLE_BODY =
-  "Hi {first_name},\n\nI wanted to share a quick update that may be useful for {company}.\n\n" +
+  "Hi {full_name},\n\nI wanted to share a quick update that may be useful for {company}.\n\n" +
   "Would you be open to a short call next week?\n\nBest regards,\n{sender_name}";
 
 function duration(minutes, days) {
@@ -471,7 +471,7 @@ export function NewCampaign({ user, users = [], leadIds = null, onClose, onCreat
           </div>
           {/* no rendered preview: the subject and message stay templates; the backend fills the fields for each recipient */}
           <p className="field-hint">
-            Fields such as {"{first_name}"} are filled in for each recipient when the email is sent. An Unsubscribe link is added automatically.
+            Fields such as {"{full_name}"} and {"{company}"} are filled in for each recipient when the email is sent. An Unsubscribe link is added automatically.
           </p>
         </fieldset>
 

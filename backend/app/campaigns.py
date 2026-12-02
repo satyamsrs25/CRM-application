@@ -253,15 +253,30 @@ class Person:
         return cls(email, first or None, last or None, name or None, (company or "").strip() or None)
 
 
+# values that mean "no value" in imported data: a recipient's email never says "useful for ..." or "Hi N/A"
+EMPTY_VALUES = {"na", "n/a", "none", "null", "nil", "unknown", "not available", "tbd", "-", "--"}
+
+
+def usable(value: str | None) -> str:
+    """The value, or "" when it is blank or a stand-in for nothing ("...", "-", "N/A", "none")."""
+    text = " ".join((value or "").split())
+    if not text or not any(ch.isalnum() for ch in text) or text.lower() in EMPTY_VALUES:
+        return ""
+    return text
+
+
 def fill(text: str, lead, sender: User) -> str:
-    """The {fields} in the subject and message, filled for this person. Missing ones fill themselves: the company from
-    the email's domain, the first name as 'there'."""
+    """The {fields} in the subject and message, filled for this person. Missing ones (blank, or a stand-in like "..."
+    or "N/A") fill themselves: the company from the email's domain (else "your team"), the full name from the first
+    and last name (else the first name, else "there")."""
+    first, last = usable(lead.first_name), usable(lead.last_name)
+    full = usable(lead.name) or " ".join(part for part in (first, last) if part)
     values = {
-        "first_name": lead.first_name or lead.last_name or "there",
-        "last_name": lead.last_name or "",
-        "full_name": lead.name or lead.last_name or "",
-        "company": lead.company or company_from_email(lead.email) or "your team",
-        "sender_name": sender.full_name,
+        "first_name": first or last or "there",
+        "last_name": last,
+        "full_name": full or "there",
+        "company": usable(lead.company) or company_from_email(lead.email) or "your team",
+        "sender_name": usable(sender.full_name) or sender.email,
     }
     return re.sub(r"\{(\w+)\}", lambda m: values.get(m.group(1), m.group(0)), text)
 

@@ -1,13 +1,32 @@
-"""Local models through Ollama (Qwen 3.5 9B by default): settings shared by the AI Assistant and email drafting, the
-fixes Qwen 3.5 needs, and a configuration check with clear messages.
+"""Open-source models for the AI Assistant and email drafting: settings, a configuration check with clear messages,
+and fixes for the ways open models answer differently from OpenAI's.
 
-Settings (.env)
+Two ways to run an open-source model (any model, not only Qwen):
+1. Ollama (ASSISTANT_PROVIDER=ollama, EMAIL_DRAFT_MODE=ollama)
   OLLAMA_BASE_URL     default http://host.docker.internal:11434 (the API container reaching Ollama on your computer)
-  OLLAMA_MODEL        the AI Assistant's model, e.g. qwen3.5:9b (it must support tools)
+  OLLAMA_MODEL        the AI Assistant's model, e.g. qwen3.5:9b, llama3.1:8b, mistral-nemo (it must support tools)
   OLLAMA_EMAIL_MODEL  email drafting's model; when not set, OLLAMA_MODEL, then qwen3.5:9b
   OLLAMA_KEEP_ALIVE   default 30m
+2. Any OpenAI-compatible server: vLLM, LM Studio, llama.cpp server, LocalAI, TGI, or a hosted open-model API
+   (ASSISTANT_PROVIDER=openai_compatible, EMAIL_DRAFT_MODE=openai_compatible)
+  LLM_BASE_URL        the server's /v1 address, e.g. http://host.docker.internal:1234/v1 (LM Studio),
+                      http://host.docker.internal:8000/v1 (vLLM), http://host.docker.internal:8080/v1 (llama.cpp)
+  LLM_MODEL           the model name the server lists at /v1/models (the assistant needs one with tool calling)
+  LLM_EMAIL_MODEL     email drafting's model; when not set, LLM_MODEL
+  LLM_API_KEY         only if the server needs one (local servers usually don't)
+  LLM_TIMEOUT_SECONDS default 300 (open models on modest hardware can take minutes)
 
-Qwen 3.5 on Ollama (seen with qwen3.5:9b; Ollama issues #14493, #14645, #14745):
+Open models answer in different ways, and these are handled for all of them:
+- reasoning left in the reply (<think>, <thinking>, <reasoning>, or text ending in a lone closing tag): removed.
+- a tool call written as text instead of a real tool call, in the formats the main model families use: Hermes /
+  Qwen <tool_call>, Qwen XML <function=...>, Llama 3.1 <|python_tag|> and <function=name>{...}</function>, Mistral
+  [TOOL_CALLS], and a bare JSON {"name": ..., "arguments"/"parameters": ...}: read and run (bare JSON only when it
+  names one of the CRM's tools, so ordinary text is never mistaken for an action).
+- JSON drafts wrapped in fences or a preamble, or plain text when the server ignores the JSON format: the JSON is
+  pulled out, and the model is asked once more when there is none.
+- a model or server without a thinking switch, or without JSON-schema support: the request is sent again without it.
+
+Seen first with Qwen 3.5 on Ollama (Ollama issues #14493, #14645, #14745):
 - with "think": false, Ollama may ignore "format" (the JSON schema), so a reply can be plain text, JSON in a ```json
   fence, or JSON after a short preamble. json_text() pulls the JSON object out; the prompt also asks for JSON only.
 - a reply can still carry its reasoning: "<think>...</think>", an unclosed "<think>", or text ending in a lone
@@ -28,11 +47,13 @@ DEFAULT_MODEL = "qwen3.5:9b"
 JSON_ONLY = ("Reply with one JSON object only, exactly matching the schema you were given: no other text, no markdown "
              "fences, and no reasoning before or after it.")
 
-_THINK_BLOCK = re.compile(r"<think>.*?(?:</think>|$)", flags=re.DOTALL | re.IGNORECASE)
+_THINK_BLOCK = re.compile(r"<(think|thinking|reasoning)>.*?(?:</\1>|$)", flags=re.DOTALL | re.IGNORECASE)
+_LONE_CLOSE = re.compile(r"</(?:think|thinking|reasoning)>", flags=re.IGNORECASE)
 _TOOL_CALL = re.compile(r"<tool_call>\s*(.*?)\s*(?:</tool_call>|$)", flags=re.DOTALL | re.IGNORECASE)
 _XML_FUNCTION = re.compile(r"<function=([\w.-]+)>(.*?)(?:</function>|$)", flags=re.DOTALL)
 _XML_PARAMETER = re.compile(r"<parameter=([\w.-]+)>\s*(.*?)\s*</parameter>", flags=re.DOTALL)
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", flags=re.IGNORECASE)
+_FENCE_ANY = re.compile(r"```(?:json)?\s*```|```(?:json)?\s*$", flags=re.IGNORECASE)
 
 
 def base_url() -> str:
@@ -44,14 +65,46 @@ def assistant_model() -> str:
     return os.getenv("OLLAMA_MODEL", "").strip()
 
 
+def num_ctx() -> int:
+    """One context size for every Ollama request (OLLAMA_NUM_CTX, default 16384): a request with a different size
+    makes Ollama reload the model, so the assistant and email drafting (often the same model) share it."""
+    try:
+        return int(os.getenv("OLLAMA_NUM_CTX", "16384") or 16384)
+    except ValueError:
+        return 16384
+
+
 def email_model() -> str:
     return os.getenv("OLLAMA_EMAIL_MODEL", "").strip() or assistant_model() or DEFAULT_MODEL
 
 
+def llm_base_url() -> str:
+    return os.getenv("LLM_BASE_URL", "").strip().rstrip("/")
+
+
+def llm_model() -> str:
+    return os.getenv("LLM_MODEL", "").strip()
+
+
+def llm_email_model() -> str:
+    return os.getenv("LLM_EMAIL_MODEL", "").strip() or llm_model()
+
+
+def llm_api_key() -> str:
+    return os.getenv("LLM_API_KEY", "").strip()
+
+
+def llm_timeout() -> float:
+    return float(os.getenv("LLM_TIMEOUT_SECONDS", "300") or 300)
+
+
 def without_thinking(text: str | None) -> str:
     text = text or ""
-    if "</think>" in text.lower() and "<think>" not in text.lower():
-        text = re.split(r"</think>", text, maxsplit=1, flags=re.IGNORECASE)[1]  # reasoning without its opening tag
+    lower = text.lower()
+    for tag in ("think", "thinking", "reasoning"):
+        if f"</{tag}>" in lower and f"<{tag}>" not in lower:  # reasoning without its opening tag
+            text = _LONE_CLOSE.split(text, maxsplit=1)[1]
+            break
     return _THINK_BLOCK.sub("", text).strip()
 
 
@@ -83,31 +136,97 @@ def _xml_value(raw: str):
         return raw
 
 
-def text_tool_calls(content: str | None) -> tuple[list[dict], str]:
-    """Tool calls written into the reply text, as (calls [{"name", "arguments"}], the text without them)."""
-    content = content or ""
+_LLAMA_FUNCTION = re.compile(r"<function=([\w.-]+)>\s*(\{.*?\})\s*</function>", flags=re.DOTALL)
+_MISTRAL = re.compile(r"\[TOOL_CALLS\]\s*", flags=re.IGNORECASE)
+_PYTHON_TAG = re.compile(r"<\|python_tag\|>\s*", flags=re.IGNORECASE)
+
+
+def _call_from_data(data, tool_names) -> list[dict]:
+    """Tool calls from parsed JSON: {"name", "arguments"/"parameters"}, {"function": {...}}, or a list of them."""
+    items = data if isinstance(data, list) else [data]
     calls = []
+    for item in items:
+        if not isinstance(item, dict):
+            return []
+        if isinstance(item.get("function"), dict):
+            item = item["function"]
+        name = item.get("name") or item.get("tool") or item.get("tool_name")
+        args = item.get("arguments", item.get("parameters", item.get("tool_input", item.get("args", {}))))
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                args = {}
+        if not isinstance(name, str) or not name or (tool_names is not None and name not in tool_names):
+            return []
+        calls.append({"name": name, "arguments": args if isinstance(args, dict) else {}})
+    return calls
+
+
+def _json_values(text: str):
+    """Every JSON object or array in the text, with where it starts and ends."""
+    decoder = json.JSONDecoder()
+    i = 0
+    while i < len(text):
+        if text[i] in "{[":
+            try:
+                value, end = decoder.raw_decode(text, i)
+            except ValueError:
+                i += 1
+                continue
+            yield value, i, end
+            i = end
+        else:
+            i += 1
+
+
+def text_tool_calls(content: str | None, tool_names=None) -> tuple[list[dict], str]:
+    """Tool calls written into the reply text, as (calls [{"name", "arguments"}], the text without them).
+    tool_names: the tools the model was given; a call in an unmarked format (bare JSON, Mistral, Llama's python_tag)
+    must name one of them, so ordinary text is never taken for an action."""
+    content = content or ""
+    names = set(tool_names) if tool_names is not None else None
+    calls = []
+    # 1. Hermes / Qwen: <tool_call> ... </tool_call>, with JSON or Qwen's XML inside
     for block in _TOOL_CALL.findall(content):
         block = block.strip()
         function = _XML_FUNCTION.search(block)
-        if function:
+        if function and not function.group(2).lstrip().startswith("{"):
             calls.append({"name": function.group(1),
                           "arguments": {k: _xml_value(v) for k, v in _XML_PARAMETER.findall(function.group(2))}})
             continue
+        if function:
+            block = function.group(2)
+            try:
+                calls.append({"name": function.group(1), "arguments": json.loads(json_text(block))})
+            except ValueError:
+                pass
+            continue
         try:
-            data = json.loads(json_text(block))
+            calls += _call_from_data(json.loads(json_text(block)), None)
         except ValueError:
             continue
-        if isinstance(data, dict) and data.get("name"):
-            args = data.get("arguments", data.get("parameters", {}))
-            if isinstance(args, str):
-                try:
-                    args = json.loads(args)
-                except ValueError:
-                    args = {}
-            calls.append({"name": data["name"], "arguments": args if isinstance(args, dict) else {}})
-    rest = _TOOL_CALL.sub("", content).strip() if calls else content
-    return calls, rest
+    if calls:
+        return calls, _TOOL_CALL.sub("", content).strip()
+    # 2. Llama 3.1: <function=name>{"arg": ...}</function>
+    for name, raw in _LLAMA_FUNCTION.findall(content):
+        try:
+            args = json.loads(raw)
+        except ValueError:
+            continue
+        if names is None or name in names:
+            calls.append({"name": name, "arguments": args if isinstance(args, dict) else {}})
+    if calls:
+        return calls, _LLAMA_FUNCTION.sub("", content).strip()
+    # 3. Mistral [TOOL_CALLS] [...], Llama 3.1 <|python_tag|>{...}, and bare JSON (in a ```json fence or not)
+    marked = _MISTRAL.search(content) or _PYTHON_TAG.search(content)
+    text = content[marked.end():] if marked else content
+    for value, start, end in _json_values(text):
+        found = _call_from_data(value, names) if (names is not None or marked) else []
+        if found:
+            rest = (content[:marked.start()] if marked else "") + text[:start] + text[end:]
+            return found, _FENCE_ANY.sub("", rest).strip()
+    return [], content
 
 
 def refuses_think(response) -> bool:
@@ -153,5 +272,40 @@ def check(model: str, *, tools: bool, url: str | None = None) -> dict:
     if tools and capabilities and "tools" not in capabilities:
         out["problems"].append(f"{model} can't use tools, which the AI Assistant needs. Use a model that supports "
                                f"tools, e.g. {DEFAULT_MODEL}.")
+    out["ok"] = not out["problems"]
+    return out
+
+
+def check_compatible(model: str, *, url: str | None = None, key: str | None = None) -> dict:
+    """Is the OpenAI-compatible server at LLM_BASE_URL reachable, and does it list the model?
+    {"ok": bool, "model", "base_url", "problems": [clear messages]}"""
+    url = (url or llm_base_url()).rstrip("/")
+    key = llm_api_key() if key is None else key
+    out = {"ok": False, "model": model, "base_url": url, "problems": []}
+    if not url:
+        out["problems"].append("No server is set. Add LLM_BASE_URL (the server's /v1 address) to .env.")
+        return out
+    if not model:
+        out["problems"].append("No model is set. Add LLM_MODEL (a name from the server's /v1/models list) to .env.")
+        return out
+    try:
+        res = httpx.get(f"{url}/models", headers={"Authorization": f"Bearer {key}"} if key else {}, timeout=10)
+    except httpx.HTTPError:
+        out["problems"].append(f"The model server could not be reached at {url}. Start it, and check LLM_BASE_URL in "
+                               ".env (from Docker, use host.docker.internal instead of localhost).")
+        return out
+    if res.status_code in (401, 403):
+        out["problems"].append("The model server refused the request. Check LLM_API_KEY in .env.")
+        return out
+    if res.status_code != 200:
+        out["problems"].append(f"The model server answered {res.status_code} at {url}/models. Check that LLM_BASE_URL "
+                               "ends with /v1.")
+        return out
+    try:
+        listed = [m.get("id") for m in res.json().get("data", []) if isinstance(m, dict)]
+    except (ValueError, AttributeError):
+        listed = []
+    if listed and model not in listed:
+        out["problems"].append(f"The server doesn't list the model {model}. Available: {', '.join(listed[:8])}.")
     out["ok"] = not out["problems"]
     return out

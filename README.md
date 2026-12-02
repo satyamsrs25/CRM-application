@@ -477,25 +477,49 @@ not included. Access requires the email permission and access to the related CRM
 (`EMAIL_DRAFT_MODE=sample`) is for backend tests: it doesn't interpret instructions or refine drafts. No API call
 sends an email or changes the CRM.
 
-### Test email drafting locally with Ollama
+### Open-source AI models (Ollama or any OpenAI-compatible server)
 
-Install and run `qwen3.5:9b` in Ollama (`ollama pull qwen3.5:9b`). For Docker Desktop, set these in the root `.env`:
+The AI Assistant, lead email drafts and campaign drafts all work with open-source models, not only OpenAI. Any model
+family works (Qwen, Llama, Mistral, Granite, Gemma, Phi...). The AI Assistant needs a model with **tool calling**;
+email drafting works with almost any chat model.
+
+**Option 1: Ollama.** Install a model (`ollama pull qwen3.5:9b`, `ollama pull llama3.1:8b`, ...) and set in `.env`:
 
 ```dotenv
-OLLAMA_MODEL=qwen3.5:9b          # AI Assistant
+ASSISTANT_PROVIDER=ollama
+OLLAMA_MODEL=qwen3.5:9b          # the AI Assistant: needs the "tools" tag on ollama.com
 EMAIL_DRAFT_MODE=ollama          # lead email drafts and campaign drafts
-OLLAMA_BASE_URL=http://host.docker.internal:11434
 OLLAMA_EMAIL_MODEL=qwen3.5:9b    # optional: defaults to OLLAMA_MODEL
-OLLAMA_KEEP_ALIVE=30m
+OLLAMA_BASE_URL=http://host.docker.internal:11434
 ```
 
-Check the setup as the Admin: `GET /api/assistant/status?check=true` says whether Ollama is reachable, the model is
-installed and it supports tools, with a clear message for each problem.
+**Option 2: any OpenAI-compatible server** (vLLM, LM Studio, llama.cpp server, LocalAI, TGI, or a hosted
+open-model API). Set in `.env`:
 
-Qwen 3.5 on Ollama has known quirks that the backend handles (`backend/app/local_ai.py`): it can ignore the JSON
-format when thinking is off (the JSON is pulled out of the reply, and the model is asked once more if there is none),
-it can leave its reasoning in the reply (removed), and it sometimes writes a tool call as text instead of calling the
-tool (read and run). Campaign drafts use the local model too.
+```dotenv
+ASSISTANT_PROVIDER=openai_compatible
+EMAIL_DRAFT_MODE=openai_compatible
+LLM_BASE_URL=http://host.docker.internal:1234/v1   # LM Studio; vLLM: :8000/v1; llama.cpp: :8080/v1
+LLM_MODEL=meta-llama-3.1-8b-instruct                # a name from the server's /v1/models list
+LLM_EMAIL_MODEL=                                    # optional: defaults to LLM_MODEL
+LLM_API_KEY=                                        # only if the server needs one
+```
+
+For the AI Assistant on vLLM, start the server with tool calling on: `--enable-auto-tool-choice` and the
+`--tool-call-parser` for your model (e.g. `hermes` for Qwen, `llama3_json` for Llama 3.1, `mistral` for Mistral).
+
+**Check the setup** as the Admin: `GET /api/assistant/status?check=true` says whether the server is reachable, the
+model is there and (with Ollama) it supports tools, with a clear message for each problem.
+
+Open models answer in different ways, and the backend handles them for every model (`backend/app/local_ai.py`):
+reasoning left in the reply (`<think>`, `<thinking>`, `<reasoning>`) is removed; a tool call written as text instead
+of a real tool call is read and run, in the formats the main model families use (Hermes / Qwen `<tool_call>`, Qwen
+XML, Llama 3.1 `<|python_tag|>` and `<function=...>`, Mistral `[TOOL_CALLS]`, bare JSON naming a CRM tool); JSON
+drafts in fences or after a preamble are pulled out, and the model is asked once more when a reply has no JSON; a
+server or model without JSON-schema or thinking support gets the request again without it.
+
+Smaller models are faster but less reliable at actions (creating leads, booking demos). On a laptop without a GPU,
+use a 2B to 4B model, or run the model on a machine with a GPU and point `OLLAMA_BASE_URL` / `LLM_BASE_URL` at it.
 
 Run `docker compose up -d --build`, reopen New Email, choose **Help me write**, describe the email, and click the blue arrow.
 The local model needs no OpenAI key; email drafting in Ollama mode does not read or send that key.

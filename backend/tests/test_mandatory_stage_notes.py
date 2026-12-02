@@ -91,7 +91,7 @@ def lead_backward(client):
 
 def lead_skipping_a_confirmed_stage(client):
     return "put", f"/api/leads/{new_lead(client)['id']}/stage", {
-        "stage": "Demo", "demo_date": "2026-12-01T11:00:00", "completed_stages": ["New", "Nurturing"],
+        "stage": "Demo", "demo_date": "2037-12-01T11:00:00", "completed_stages": ["New", "Nurturing"],
         "completed_note": "Covered on the first call", "task": TASK}, "note"
 
 
@@ -107,7 +107,7 @@ def lead_convert(client):
 
 def lead_cancel_demo(client):
     lead = new_lead(client)
-    ok(client.put(f"/api/leads/{lead['id']}/stage", json={"task": TASK, "stage": "Demo", "demo_date": "2026-12-01T11:00:00",
+    ok(client.put(f"/api/leads/{lead['id']}/stage", json={"task": TASK, "stage": "Demo", "demo_date": "2037-12-01T11:00:00",
                                                           "completed_stages": ["New", "Nurturing"], "note": "Demo booked"}))
     return "post", f"/api/leads/{lead['id']}/cancel-demo", {"task": TASK}, "reason"
 
@@ -211,7 +211,7 @@ def test_lead_notes_are_trimmed_and_kept_in_the_history_after_conversion(client,
     assert SAVED in sent[-1]["body"]  # the owner's "moved to Nurturing" email shows the note
     ok(client.put(f"/api/leads/{lid}/stage", json={"task": TASK, "stage": "New", "note": "  Wrong stage, moving back  "}))  # backward
     ok(client.put(f"/api/leads/{lid}/stage", json={"task": TASK, "stage": "Nurturing", "completed_stages": ["New"], "note": "Follow-up call booked"}))
-    ok(client.put(f"/api/leads/{lid}/stage", json={"task": TASK, "stage": "Demo", "demo_date": "2026-12-01T11:00:00",
+    ok(client.put(f"/api/leads/{lid}/stage", json={"task": TASK, "stage": "Demo", "demo_date": "2037-12-01T11:00:00",
                                                    "note": "Demo booked for December"}))
     res = ok(client.post(f"/api/leads/{lid}/convert", json={"task": TASK, "note": " Budget approved\nready for a proposal ",
                                                              "expected_value": 1000}))
@@ -290,7 +290,7 @@ def test_a_lost_lead_keeps_its_reason_and_notes(client):
 def test_cancelling_a_demo_needs_a_reason_but_rescheduling_does_not(client):
     lead = new_lead(client)
     lid = lead["id"]
-    ok(client.put(f"/api/leads/{lid}/stage", json={"task": TASK, "stage": "Demo", "demo_date": "2026-12-01T11:00:00",
+    ok(client.put(f"/api/leads/{lid}/stage", json={"task": TASK, "stage": "Demo", "demo_date": "2037-12-01T11:00:00",
                                                    "completed_stages": ["New", "Nurturing"], "note": "Demo booked"}))
     later = (datetime.now() + timedelta(days=5)).replace(hour=15, minute=0, second=0, microsecond=0)
     moved = ok(client.post(f"/api/leads/{lid}/cancel-demo", json={"reschedule_to": later.isoformat()}))

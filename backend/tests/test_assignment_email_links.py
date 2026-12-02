@@ -1,4 +1,4 @@
-"""Issue 1: the "View URL" button of a lead assignment email opens that lead.
+"""Issue 1: the "Open in SalesTrack" link of a lead assignment email opens that lead.
 
 What the backend owns in that journey: the email is sent only after the assignment is saved (the new owner is in the
 database when the email leaves), its button is APP_URL + "/#/leads/<id>" (the address the email recipient opens; no
@@ -35,9 +35,10 @@ def mails(monkeypatch):
 
 
 def button(mail):
-    """The href of the email's View URL button (the HTML version) and the link in its plain text."""
-    [href] = re.findall(r'<a href="([^"]+)"[^>]*>View URL</a>', mail["html"])
-    [text] = re.findall(r"View URL: (\S+)", mail["body"])
+    """The href of the email's link (the HTML version shows the address itself) and the link in its plain text."""
+    [(href, shown)] = re.findall(r'<a href="([^"]+)"[^>]*>([^<]+)</a>', mail["html"])
+    assert shown == href
+    [text] = re.findall(r"Open in SalesTrack: (\S+)", mail["body"])
     return href, text
 
 

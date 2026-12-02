@@ -52,14 +52,22 @@ services:
       MS_TENANT_ID: ${MS_TENANT_ID:-}
       MS_CLIENT_ID: ${MS_CLIENT_ID:-}
       MS_CLIENT_SECRET: ${MS_CLIENT_SECRET:-}
-      # AI Assistant (off until OPENAI_API_KEY, or OLLAMA_MODEL for a local model, is set in .env)
+      # AI Assistant (off until OPENAI_API_KEY, OLLAMA_MODEL or LLM_BASE_URL + LLM_MODEL is set in .env)
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
-      # ...or a local model with Ollama, e.g. OLLAMA_MODEL=qwen3.5:9b (uses OLLAMA_BASE_URL below; no OpenAI key needed)
+      # ...or an open-source model with Ollama, e.g. qwen3.5:9b, llama3.1:8b, mistral-nemo (uses OLLAMA_BASE_URL below)
       OLLAMA_MODEL: ${OLLAMA_MODEL:-}
       OLLAMA_NUM_CTX: ${OLLAMA_NUM_CTX:-16384}
-      ASSISTANT_PROVIDER: ${ASSISTANT_PROVIDER:-}   # openai or ollama, when both are set
+      OLLAMA_TIMEOUT_SECONDS: ${OLLAMA_TIMEOUT_SECONDS:-300}
+      # ...or an open-source model on any OpenAI-compatible server (vLLM, LM Studio, llama.cpp, LocalAI, TGI...):
+      # LLM_BASE_URL is its /v1 address, e.g. http://host.docker.internal:1234/v1 (LM Studio)
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_EMAIL_MODEL: ${LLM_EMAIL_MODEL:-}   # empty: LLM_MODEL
+      LLM_API_KEY: ${LLM_API_KEY:-}           # only if the server needs one
+      LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-300}
+      ASSISTANT_PROVIDER: ${ASSISTANT_PROVIDER:-}   # openai, ollama or openai_compatible, when more than one is set
       # LinkedIn autofill on New Lead (Apollo People Enrichment; off until APOLLO_API_KEY is set in .env, backend only)
       APOLLO_API_KEY: ${APOLLO_API_KEY:-}
       # Login: the default Admin created on the first start, and the key that signs login tokens
@@ -74,7 +82,8 @@ services:
       # automatic sign-out: a warning after this many minutes without activity (0 = off), then a countdown (seconds)
       SESSION_IDLE_MINUTES: ${SESSION_IDLE_MINUTES:-30}
       SESSION_WARNING_SECONDS: ${SESSION_WARNING_SECONDS:-60}
-      # sample, openai or ollama. Empty: ollama when only a local model is set (no OpenAI key), otherwise openai
+      # sample, openai, ollama or openai_compatible. Empty: with no OpenAI key, ollama if an Ollama model is set,
+      # otherwise openai_compatible if LLM_BASE_URL is set; otherwise openai
       EMAIL_DRAFT_MODE: ${EMAIL_DRAFT_MODE:-}
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
       # empty: the assistant's OLLAMA_MODEL, then qwen3.5:9b (lead emails and campaign drafts use the same model)

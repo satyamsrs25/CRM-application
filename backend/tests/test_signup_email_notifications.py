@@ -198,7 +198,7 @@ def test_assignment_notifies_new_owner(client, outbox):
     assert f"Lead: {lead['name']}" in lines and f"Company: {lead['company']}" in lines and "Assigned by: Asha Rao" in lines
     assert f"Email: {lead['email']}" in lines
     mail = next(m for m in outbox if m["to"] == ["ravi@crm.test"])
-    assert "<table" in mail["html"] and f"{lead['email']}</td>" in mail["html"] and "View URL</a>" in mail["html"]
+    assert "<table" in mail["html"] and f"{lead['email']}</td>" in mail["html"] and "/#/" in mail["html"] and "View URL" not in mail["html"]
     assert "Lead: " in mail["body"]  # the plain-text version is still there
     # setting the owner it already has sends nothing
     before = len(client.get("/api/notifications", params={"user_id": 2, "unread_only": False}).json())

@@ -115,7 +115,7 @@ def test_salesperson_sees_and_changes_only_own_records(client):
     assert any(n["title"] == "Lead assigned to you" for n in login_as(client, 1).get("/api/notifications").json())
     login_as(client, 2)
     assert client.post("/api/leads", json={"first_name": "Test", "source": "Website", "last_name": "X", "company": "Y", "owner_id": 3}).status_code == 400
-    assert client.post("/api/tasks", json={"title": "T", "due_date": "2026-12-01T10:00:00", "owner_id": 1}).status_code == 403
+    assert client.post("/api/tasks", json={"title": "T", "due_date": "2037-12-01T10:00:00", "owner_id": 1}).status_code == 403
 
 
 def test_manager_gives_team_access_to_view_not_edit(client, outbox):
@@ -154,7 +154,7 @@ def test_roles_and_permissions_matrix(client):
     assert [l["name"] for l in login_as(client, 2).get("/api/leads").json()] == ["Test Priya Lead"]
     # take reassign away from Managers
     login_as(client, 3).put("/api/permissions", json={"role": "Manager", "permission": "reassign_owner", "allowed": False})
-    task = login_as(client, 1).post("/api/tasks", json={"title": "T", "due_date": "2026-12-01T10:00:00", "owner_id": 2})
+    task = login_as(client, 1).post("/api/tasks", json={"title": "T", "due_date": "2037-12-01T10:00:00", "owner_id": 2})
     assert task.status_code == 403  # giving records to someone else needs Reassign owner (new leads can be assigned)
 
 
@@ -383,7 +383,7 @@ def test_email_settings(client, outbox):
     saved = client.put("/api/auth/me", json={"email_stage_updates": True, "email_assignments": False}).json()
     assert (saved["email_stage_updates"], saved["email_assignments"], saved["full_name"]) == (True, False, "Ravi Kumar")
     outbox.clear()
-    client.put(f"/api/leads/{record['id']}/stage", json={"task": TASK, "completed_stages": ["New", "Nurturing"], "stage": "Demo", "demo_date": "2026-12-01T10:00:00", "note": "Synthetic test note"})
+    client.put(f"/api/leads/{record['id']}/stage", json={"task": TASK, "completed_stages": ["New", "Nurturing"], "stage": "Demo", "demo_date": "2037-12-01T10:00:00", "note": "Synthetic test note"})
     assert [m["subject"] for m in outbox if m["to"] == ["ravi@crm.test"]] == ["[SalesTrack] Lead Moved to Demo"]
     outbox.clear()
     lead(login_as(client, 1), owner_id=2)

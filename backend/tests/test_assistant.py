@@ -114,10 +114,10 @@ def test_new_message_instead_of_confirm_keeps_conversation_valid(client, ai):
 def test_stage_rule_comes_back_as_a_question(client, ai):
     script, seen = ai
     lead = client.post("/api/leads", json={"first_name": "Test", "source": "Website", "last_name": "Rao", "company": "Acme"}).json()
-    script += [[call("move_lead_stage", lead_id=lead["id"], stage="Demo", demo_date="2026-12-01T11:00",
+    script += [[call("move_lead_stage", lead_id=lead["id"], stage="Demo", demo_date="2037-12-01T11:00",
                      note="Synthetic test: demo booked", task_title="Synthetic follow-up task", task_due_date="2030-01-15T10:00")],
                "Was Nurturing already done?",
-               [call("move_lead_stage", lead_id=lead["id"], stage="Demo", demo_date="2026-12-01T11:00",
+               [call("move_lead_stage", lead_id=lead["id"], stage="Demo", demo_date="2037-12-01T11:00",
                      completed_stages=["New", "Nurturing"], note="Synthetic test: demo booked", task_title="Synthetic follow-up task", task_due_date="2030-01-15T10:00")],
                "Booked the demo for 1 Dec 2026, 11:00 AM."]
     first = client.post("/api/assistant/chat", json={"message": "book a demo with Rao on 1 Dec 11am"}).json()

@@ -62,7 +62,7 @@ class GeneratedDraft(EmailDraft):
 class DraftResponse(GeneratedDraft):
     stage: str | None
     record_stage: str | None = None
-    mode: Literal["sample", "openai", "ollama"]
+    mode: Literal["sample", "openai", "ollama", "openai_compatible"]
 
 
 class ModelReply(BaseModel):
@@ -123,18 +123,31 @@ SAMPLE_EMAILS = {
 }
 
 
+# open-source models: through Ollama, or any OpenAI-compatible server (vLLM, LM Studio, llama.cpp...; app/local_ai.py)
+OPEN_MODES = ("ollama", "openai_compatible")
+
+
 def mode() -> str:
-    """sample, openai or ollama. Not set: ollama when only a local model is configured (OLLAMA_MODEL or
-    OLLAMA_EMAIL_MODEL and no OpenAI key), otherwise openai."""
+    """sample, openai, ollama or openai_compatible. Not set: when there's no OpenAI key, ollama if an Ollama model is
+    set (OLLAMA_MODEL or OLLAMA_EMAIL_MODEL), otherwise openai_compatible if LLM_BASE_URL is set; otherwise openai."""
     chosen = os.getenv("EMAIL_DRAFT_MODE", "").strip().lower()
     if chosen:
         return chosen
-    local = os.getenv("OLLAMA_EMAIL_MODEL", "").strip() or os.getenv("OLLAMA_MODEL", "").strip()
-    return "ollama" if local and not api_key() else "openai"
+    if api_key():
+        return "openai"
+    if os.getenv("OLLAMA_EMAIL_MODEL", "").strip() or os.getenv("OLLAMA_MODEL", "").strip():
+        return "ollama"
+    return "openai_compatible" if local_ai.llm_base_url() else "openai"
+
+
+def open_model() -> str:
+    """The open-source model email drafting uses (Ollama's or the OpenAI-compatible server's)."""
+    return local_ai.llm_email_model() if mode() == "openai_compatible" else local_ai.email_model()
 
 
 NOT_CONFIGURED = ("AI drafting is not configured. Ask your administrator to set OPENAI_API_KEY on the backend, or "
-                  "EMAIL_DRAFT_MODE=ollama with OLLAMA_EMAIL_MODEL (e.g. qwen3.5:9b) for a local model.")
+                  "EMAIL_DRAFT_MODE=ollama with OLLAMA_EMAIL_MODEL (e.g. qwen3.5:9b), or "
+                  "EMAIL_DRAFT_MODE=openai_compatible with LLM_BASE_URL and LLM_MODEL, for an open-source model.")
 
 
 def local_messages(system: str, *user: str) -> list[dict]:
@@ -567,6 +580,8 @@ def api_key() -> str:
 
 
 def configured() -> bool:
+    if mode() == "openai_compatible":
+        return bool(local_ai.llm_base_url() and local_ai.llm_email_model())
     return mode() in {"sample", "ollama"} or (mode() == "openai" and bool(api_key()))
 
 
@@ -618,9 +633,9 @@ async def generate_draft(data: DraftRequest, context: dict, sender_name: str, se
         return EmailDraft(subject=option.subject, body=f"{greeting}\n\n{option.sample}\n\n{sender_closing(sender_name)}")
     if mode() == "sample":
         return sample_draft({**context, "current_stage": draft_stage}, sender_name, sender_email, data.action)
-    local = mode() == "ollama"
-    if mode() not in {"openai", "ollama"}:
-        raise HTTPException(503, "Invalid EMAIL_DRAFT_MODE. Use sample, openai or ollama.")
+    local = mode() in OPEN_MODES
+    if mode() not in {"openai", *OPEN_MODES}:
+        raise HTTPException(503, "Invalid EMAIL_DRAFT_MODE. Use sample, openai, ollama or openai_compatible.")
     key = "" if local else api_key()
     if not local and not key:
         raise HTTPException(503, NOT_CONFIGURED)
@@ -666,7 +681,7 @@ async def generate_draft(data: DraftRequest, context: dict, sender_name: str, se
         if revising:
             local_content["existing_message"] = without_signature(data.current_body, sender_name, sender_email)
         payload = {
-            "model": local_ai.email_model(),
+            "model": open_model(),
             "messages": local_messages(
                 EDIT_INSTRUCTIONS if revising else LOCAL_DRAFT_INSTRUCTIONS, json.dumps(local_content),
                 "Please perform this customer sales email task using the reference data above:\n"
@@ -675,7 +690,7 @@ async def generate_draft(data: DraftRequest, context: dict, sender_name: str, se
             "stream": False,
             "think": False,
             "keep_alive": os.getenv("OLLAMA_KEEP_ALIVE", "30m"),
-            "options": {"num_ctx": 8192, "num_predict": 1400, "temperature": 0.2},
+            "options": {"num_ctx": local_ai.num_ctx(), "num_predict": 1400, "temperature": 0.2},
         }
     endpoint = provider_endpoint(local)
     # Whatever the user typed is checked first; an unrelated request never reaches the drafting model.
@@ -725,13 +740,13 @@ async def check_scope(question: dict, endpoint: str, key: str, local: bool) -> N
     as drafting; a separate short call, so the drafting context can't turn an unrelated request into a sales email."""
     if local:
         payload = {
-            "model": local_ai.email_model(),
+            "model": open_model(),
             "messages": local_messages(SCOPE_INSTRUCTIONS, json.dumps(question)),
             "format": SCOPE_SCHEMA,
             "stream": False,
             "think": False,
             "keep_alive": os.getenv("OLLAMA_KEEP_ALIVE", "30m"),
-            "options": {"num_ctx": 8192, "num_predict": 60, "temperature": 0},  # same context size: the model stays loaded
+            "options": {"num_ctx": local_ai.num_ctx(), "num_predict": 60, "temperature": 0},  # one size: the model stays loaded
         }
     else:
         payload = {
@@ -751,9 +766,68 @@ async def check_scope(question: dict, endpoint: str, key: str, local: bool) -> N
         raise HTTPException(422, NOT_CRM)
 
 
+async def compatible_text(payload: dict, purpose: str) -> str:
+    """The same open-source request (written for Ollama) sent to an OpenAI-compatible server's /chat/completions:
+    vLLM, LM Studio, llama.cpp server, LocalAI, TGI, or a hosted open-model API. The JSON schema goes as response_format
+    (sent again without it when the server doesn't support it), and the JSON is pulled out of the reply; a reply with
+    no JSON is asked for once more."""
+    base, model = local_ai.llm_base_url(), payload.get("model") or local_ai.llm_email_model()
+    if not base or not model:
+        raise HTTPException(503, NOT_CONFIGURED)
+    key = local_ai.llm_api_key()
+    options = payload.get("options", {})
+    body = {"model": model, "messages": payload["messages"], "temperature": options.get("temperature", 0.2),
+            "max_tokens": options.get("num_predict", 1200), "stream": False,
+            "response_format": {"type": "json_schema", "json_schema": {"name": f"crm_{purpose}", "schema": payload["format"]}}}
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    url = f"{base}/chat/completions"
+
+    def reply_json(response) -> str | None:
+        try:
+            choice = response.json()["choices"][0]
+            text = local_ai.json_text(choice["message"].get("content"))
+            return text if choice.get("finish_reason") != "length" and isinstance(json.loads(text), dict) else None
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+            return None
+
+    started = time.monotonic()
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(local_ai.llm_timeout(), connect=10.0)) as client:
+            response = await client.post(url, headers=headers, json=body)
+            if response.status_code in (400, 422) and "response_format" in body:  # no JSON-schema support
+                body = {k: v for k, v in body.items() if k != "response_format"}
+                response = await client.post(url, headers=headers, json=body)
+            if response.is_success and reply_json(response) is None:
+                response = await client.post(url, headers=headers, json={**body, "temperature": 0})
+    except httpx.TimeoutException as exc:
+        connect = isinstance(exc, httpx.ConnectTimeout)
+        detail = ("Cannot reach the model server (no answer in 10 seconds). Check that it is running and LLM_BASE_URL. "
+                  "Your email is unchanged." if connect else
+                  "AI drafting took too long. Your email is unchanged; please try again.")
+        raise HTTPException(502 if connect else 504, detail) from None
+    except httpx.RequestError:
+        raise HTTPException(502, f"Cannot reach the model server at {base}. Check that it is running and LLM_BASE_URL. "
+                                 "Your email is unchanged.") from None
+    log.info("draft_provider provider=openai_compatible purpose=%s status=%s elapsed_ms=%d", purpose,
+             response.status_code, int((time.monotonic() - started) * 1000))
+    if response.status_code in (401, 403):
+        raise HTTPException(502, "The model server refused the request. Check LLM_API_KEY in .env.")
+    if response.status_code == 404:
+        raise HTTPException(502, f"The model server has no model {model} (or LLM_BASE_URL doesn't end with /v1). Check "
+                                 "LLM_EMAIL_MODEL / LLM_MODEL against the server's /v1/models list.")
+    if not response.is_success:
+        raise HTTPException(502, f"The model server could not run {model} (error {response.status_code}). Check its logs.")
+    text = reply_json(response)
+    if text is None:
+        raise HTTPException(502, UNUSABLE)
+    return text
+
+
 async def provider_text(endpoint: str, payload: dict, key: str, local: bool, purpose: str) -> str:
     """Sends one request to the drafting provider and returns the model's JSON text. Provider errors become short,
     safe messages; nothing from the provider's error text is shown."""
+    if local and mode() == "openai_compatible":
+        return await compatible_text(payload, purpose)
     try:
         url = httpx.URL(endpoint)
         if url.scheme not in {"http", "https"} or not url.host or url.username or url.password or url.query or url.fragment:
@@ -770,7 +844,7 @@ async def provider_text(endpoint: str, payload: dict, key: str, local: bool, pur
                 payload = {k: v for k, v in payload.items() if k != "think"}
                 response = await client.post(endpoint, json=payload)
             if local and response.is_success and not local_reply_is_json(response):
-                # Qwen 3.5 can ignore the JSON format with thinking off: asked once more, more strictly
+                # some models (e.g. Qwen 3.5) ignore the JSON format with thinking off: asked once more, more strictly
                 payload = {**payload, "options": {**payload.get("options", {}), "temperature": 0}}
                 response = await client.post(endpoint, json=payload)
     except httpx.ConnectTimeout:
@@ -838,9 +912,9 @@ async def provider_text(endpoint: str, payload: dict, key: str, local: bool, pur
     return text
 
 
-# ---------- Email Campaigns: AI drafting (the same provider as lead emails: OpenAI or a local Ollama model) ----------
+# ---------- Email Campaigns: AI drafting (the same provider as lead emails: OpenAI or an open-source model) ----------
 
-CAMPAIGN_FIELDS = ("first_name", "company", "sender_name")
+CAMPAIGN_FIELDS = ("full_name", "first_name", "company", "sender_name")
 CAMPAIGN_INSTRUCTIONS = """You write B2B sales campaign emails for SalesTrack CRM. One email goes to many people, so
 personal details are placeholders that the CRM fills in for each recipient.
 Return JSON with outcome, a concise subject (one line) and a plain-text body.
@@ -850,14 +924,20 @@ For anything else (personal requests, general writing, code), return outcome "un
 If the request is too vague to write a useful email, return outcome "needs_context".
 
 RULES
-- Use these placeholders exactly, including the braces, and no others: {first_name} (the recipient's first name),
-  {company} (the recipient's company), {sender_name} (the person sending).
-- Start with "Hi {first_name}," and end with a short sign-off and {sender_name} on its own line.
+- Use these placeholders exactly, including the braces, and no others: {full_name} (the recipient's full name),
+  {first_name} (the recipient's first name), {company} (the recipient's company), {sender_name} (the person sending).
+- Start with "Hi {full_name}," and end with a short sign-off and {sender_name} on its own line.
+- Mention {company} at least once in the message.
 - Never invent facts: no prices, dates, statistics, customer names, links or attachments the user didn't give.
 - 60 to 160 words, short paragraphs, plain text (no markdown), one clear call to action.
 - Don't add an unsubscribe line: the CRM adds the Unsubscribe and Subscribe links automatically.
+- Always write a subject that fits the email you return (it may use {company} or {first_name}); keep existing_subject
+  only when subject_rule says "keep".
 - When an existing draft is given and the user asks for a change, revise that draft and keep what they didn't ask to
-  change."""
+  change in the message."""
+# the Campaigns page's starting example (frontend/src/CampaignsPage.jsx SAMPLE_BODY): not a draft to revise
+CAMPAIGN_SAMPLE_BODY = ("Hi {full_name},\n\nI wanted to share a quick update that may be useful for {company}.\n\n"
+                        "Would you be open to a short call next week?\n\nBest regards,\n{sender_name}")
 CAMPAIGN_REFINE = {
     "formalize": "Make the current campaign email more professional. Keep its meaning and placeholders.",
     "friendly": "Make the current campaign email warmer and more conversational. Keep its meaning and placeholders.",
@@ -872,17 +952,71 @@ class CampaignDraftRequest(BaseModel):
     current_body: str = Field("", max_length=20000)
 
 
+CAMPAIGN_NAMES = {
+    # the recipient (filled with each lead's full name, or first name when the model says so)
+    **dict.fromkeys(("firstname", "recipientfirstname", "fname"), "first_name"),
+    **dict.fromkeys(("name", "recipientname", "recipient", "prospectname", "prospect", "clientname", "contactname",
+                     "contact", "customername", "customer", "leadname", "lead", "fullname", "recipientfullname"),
+                    "full_name"),
+    "lastname": "last_name",
+    # the recipient's company
+    **dict.fromkeys(("company", "companyname", "recipientcompany", "recipientcompanyname", "prospectcompany",
+                     "clientcompany", "customercompany", "leadcompany", "theircompany", "organization", "organisation",
+                     "organizationname", "organisationname", "business", "businessname", "account", "accountname"),
+                    "company"),
+    # the person sending (filled with the sender's name)
+    **dict.fromkeys(("yourname", "yourfullname", "sender", "sendername", "myname", "salesperson", "salespersonname",
+                     "repname", "salesrepname", "signature"), "sender_name"),
+}
+
+
 def campaign_placeholders(text: str) -> str:
-    """Placeholders as the campaign uses them ({first_name}...); common variants the model may write are fixed."""
-    names = {"firstname": "first_name", "name": "first_name", "recipientname": "first_name", "lastname": "last_name",
-             "fullname": "full_name", "company": "company", "companyname": "company", "yourname": "sender_name",
-             "sender": "sender_name", "sendername": "sender_name", "myname": "sender_name"}
+    """Placeholders as the campaign uses them ({first_name}, {company}, {sender_name}); the variants a model writes
+    ([Recipient's Name], {{Company Name}}, <Your Name>, [Prospect Company]...) are changed to them."""
 
     def fix(match):
-        key = re.sub(r"[\s_\-]", "", match.group(1)).lower()
-        return "{" + names[key] + "}" if key in names else match.group(0)
+        key = re.sub(r"[\s_\-'’]|'s\b|’s\b", "", match.group(1).lower().replace("'s ", " ").replace("’s ", " "))
+        return "{" + CAMPAIGN_NAMES[key] + "}" if key in CAMPAIGN_NAMES else match.group(0)
 
-    return re.sub(r"[\[{]{1,2}\s*([A-Za-z][A-Za-z _\-]{0,30}?)\s*[\]}]{1,2}", fix, text)
+    return re.sub(r"(?:[\[{]{1,2}|<)\s*([A-Za-z][A-Za-z _\-'’]{0,40}?)\s*(?:[\]}]{1,2}|>)", fix, text)
+
+
+CAMPAIGN_GREETING = re.compile(r"^(?:hi|hello|hey|dear|greetings|good (?:morning|afternoon|day))\b[^,\n]{0,40}"
+                               r"(?:,|$)", re.IGNORECASE)
+
+
+def campaign_greeting(body: str) -> str:
+    """Every campaign email opens with "Hi {full_name}," so each recipient sees their own name: a greeting without a
+    name field ("Hi there,", "Dear Sir/Madam,", "Hello team, ...") becomes "Hi {full_name}," and one is added when the
+    model wrote none. A greeting the model wrote with {first_name} is kept."""
+    lines = body.lstrip("\n").split("\n")
+    first = lines[0].strip() if lines else ""
+    if "{first_name}" in first or "{full_name}" in first:
+        return "\n".join(lines)
+    greeting = CAMPAIGN_GREETING.match(first)
+    if greeting:
+        lines[0] = "Hi {full_name}," + first[greeting.end():]
+        return "\n".join(lines)
+    return "Hi {full_name},\n\n" + "\n".join(lines)
+
+
+def campaign_sign_off(body: str) -> str:
+    """Every campaign email ends with the sender's name ({sender_name}): a name the model made up under the closing
+    ("Best regards,\nJohn") is replaced, and a closing is added when there is none."""
+    if "{sender_name}" in body:
+        return body
+    lines = body.rstrip().split("\n")
+    closing = max((i for i, line in enumerate(lines) if CLOSING_LINE.fullmatch(line.strip())), default=None)
+    if closing is None:
+        return body.rstrip() + "\n\nBest regards,\n{sender_name}"
+    match = CLOSING_LINE.fullmatch(lines[closing].strip())
+    word = lines[closing].strip()[: len(lines[closing].strip()) - len(match.group(1))].rstrip()
+    lines[closing] = word if word.endswith(",") else word.rstrip(",.!:") + ","
+    rest = lines[closing + 1:]
+    # a short name line right after the closing (the model's made-up sender) is replaced by {sender_name}
+    if rest and rest[0].strip() and len(rest[0].split()) <= 4 and not rest[0].strip().endswith((".", "?", "!", ":")):
+        rest = rest[1:]
+    return "\n".join(lines[: closing + 1] + ["{sender_name}"] + rest).rstrip()
 
 
 # a line that is only a placeholder: [Your Title], <Your Email>, {your_phone} (not the {sender_name} the CRM fills in)
@@ -910,24 +1044,33 @@ async def generate_campaign_draft(data: CampaignDraftRequest) -> EmailDraft:
         raise HTTPException(422, "Describe the email you want, e.g. invite them to a 20-minute demo next week.")
     if not refining and OFF_TOPIC.search(text):
         raise HTTPException(422, OUT_OF_SCOPE)
-    local = mode() == "ollama"
-    if mode() not in {"openai", "ollama"}:
-        raise HTTPException(422, "AI drafting needs an AI model: set EMAIL_DRAFT_MODE=openai (with OPENAI_API_KEY) or "
-                                 "EMAIL_DRAFT_MODE=ollama (with OLLAMA_EMAIL_MODEL, e.g. qwen3.5:9b).")
+    local = mode() in OPEN_MODES
+    if mode() not in {"openai", *OPEN_MODES}:
+        raise HTTPException(422, "AI drafting needs an AI model: set EMAIL_DRAFT_MODE=openai (with OPENAI_API_KEY), "
+                                 "EMAIL_DRAFT_MODE=ollama (with OLLAMA_EMAIL_MODEL, e.g. qwen3.5:9b), or "
+                                 "EMAIL_DRAFT_MODE=openai_compatible (with LLM_BASE_URL and LLM_MODEL).")
     key = "" if local else api_key()
     if not local and not key:
         raise HTTPException(503, NOT_CONFIGURED)
+    # the page's starting example isn't a draft: a request then writes a new email (and subject) from scratch
+    current_body = "" if data.current_body.replace("\r\n", "\n").strip() == CAMPAIGN_SAMPLE_BODY else data.current_body
+    if refining and not current_body.strip():
+        raise HTTPException(422, "Write or generate the email first. Professional, Conversational and Concise refine it.")
+    # Professional / Conversational / Concise only change the tone, so the subject stays; a written request (new email
+    # or a change) gets a subject that fits the email the AI returns
+    keep_subject = bool(data.current_subject.strip()) and refining
     request_input = json.dumps({
-        "task": "revise_campaign_email" if refining or data.current_body.strip() else "new_campaign_email",
+        "task": "revise_campaign_email" if refining or current_body.strip() else "new_campaign_email",
         "user_request": CAMPAIGN_REFINE.get(data.action) or text,
-        "existing_subject": data.current_subject,
-        "existing_message": data.current_body,
+        "existing_subject": data.current_subject if current_body.strip() else "",
+        "existing_message": current_body,
+        "subject_rule": "keep" if keep_subject else "write a new subject that fits the email",
     })
-    if local:  # the same local model as lead emails (Qwen 3.5 by default), with its JSON fixes (app/local_ai.py)
-        payload = {"model": local_ai.email_model(), "messages": local_messages(CAMPAIGN_INSTRUCTIONS, request_input),
+    if local:  # the same open-source model as lead emails, with its JSON fixes (app/local_ai.py)
+        payload = {"model": open_model(), "messages": local_messages(CAMPAIGN_INSTRUCTIONS, request_input),
                    "format": DRAFT_SCHEMA, "stream": False, "think": False,
                    "keep_alive": os.getenv("OLLAMA_KEEP_ALIVE", "30m"),
-                   "options": {"num_ctx": 8192, "num_predict": 1200, "temperature": 0.2}}
+                   "options": {"num_ctx": local_ai.num_ctx(), "num_predict": 1200, "temperature": 0.2}}
     else:
         payload = {"model": os.getenv("OPENAI_EMAIL_MODEL", "gpt-4.1-mini"), "store": False, "max_output_tokens": 1200,
                    "instructions": CAMPAIGN_INSTRUCTIONS, "input": request_input,
@@ -942,12 +1085,11 @@ async def generate_campaign_draft(data: CampaignDraftRequest) -> EmailDraft:
     if reply.outcome == "needs_context":
         raise HTTPException(422, NEEDS_CONTEXT)
     subject = without_sender_placeholders(campaign_placeholders(reply.subject), "{sender_name}", "")
-    body = campaign_signature(campaign_placeholders(reply.body))
+    body = campaign_sign_off(campaign_greeting(campaign_signature(campaign_placeholders(reply.body))))
     supplied = "\n".join((text, data.current_subject, data.current_body))
     body = without_new_links(body, supplied)
     unknown = [f for f in re.findall(r"\{(\w+)\}", subject + body) if f not in CAMPAIGN_FIELDS + ("last_name", "full_name")]
     for field in unknown:  # a placeholder the CRM can't fill would block sending
         subject, body = subject.replace("{" + field + "}", ""), body.replace("{" + field + "}", "")
-    keep_subject = bool(data.current_subject.strip()) and refining
     return EmailDraft(subject=data.current_subject if keep_subject else (subject or data.current_subject or "Quick question"),
                       body=body)
