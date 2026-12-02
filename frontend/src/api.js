@@ -3,15 +3,17 @@ import { transferRequestQuery } from "./transferRequestRules.js";
 // The React dev server proxies /api to the locally configured backend.
 const BASE = (import.meta.env?.VITE_API_BASE_URL || "/api").replace(/\/$/, "");
 
-// Login token from POST /auth/login, sent on every request. A 401 means the login expired
-// (or the user was deactivated): the app then goes back to the login page.
+// Login token from POST /auth/login, sent on every request. A 401 means the login ended (expired, signed out
+// elsewhere, signed out after inactivity, password changed, user deactivated): the app goes back to the login page,
+// with the API's reason when it gave one.
 let token = "";
 export const setToken = (value) => {
   token = value || "";
 };
 const authHeaders = () => (token ? { Authorization: `Bearer ${token}` } : {});
-function checkLogin(response) {
-  if (response.status === 401 && token) window.dispatchEvent(new Event("crm-logout"));
+function checkLogin(response, detail) {
+  if (response.status === 401 && token)
+    window.dispatchEvent(new CustomEvent("crm-logout", { detail: typeof detail === "string" ? detail : "" }));
 }
 
 export async function apiRequest(path, { method = "GET", body, signal } = {}) {
@@ -34,8 +36,8 @@ export async function apiRequest(path, { method = "GET", body, signal } = {}) {
       { unreachable: true },
     );
   }
-  checkLogin(response);
   const result = await response.json().catch(() => null);
+  checkLogin(response, result?.detail);
   if (!response.ok) {
     const detail = result?.detail;
     // a gateway in front of the API answered for it (502/503/504 without the API's own message): the API is
@@ -167,8 +169,8 @@ async function upload(
         : "Cannot reach the backend. Check that it is running and try again.",
     );
   }
-  checkLogin(response);
   const result = await response.json().catch(() => null);
+  checkLogin(response, result?.detail);
   if (!response.ok) {
     const detail = result?.detail;
     throw new Error(
@@ -229,8 +231,8 @@ async function lookupProfile(linkedinUrl, path = "/leads/enrichment", extra = {}
       { status: 0 },
     );
   }
-  checkLogin(response);
   const result = await response.json().catch(() => null);
+  checkLogin(response, result?.detail);
   if (!response.ok) {
     const detail = result?.detail;
     throw Object.assign(new Error(typeof detail === "string" ? detail : "The profile could not be looked up."), {
@@ -384,6 +386,10 @@ export const api = {
       method: "POST",
       body: { email: email.trim(), password },
     }),
+  // Log Out and the automatic sign-out end the session on the server (backend/app/sessions.py); "idle" or "logout"
+  logout: (reason = "logout") => apiRequest("/auth/logout", { method: "POST", body: { reason } }),
+  // the person's own activity (never background refreshes), at most once a minute (idleSession.js)
+  reportActivity: () => apiRequest("/auth/activity", { method: "POST", body: {} }),
   // Forgot password and the password-link page (no login needed)
   forgotPassword: (email) => apiRequest("/auth/forgot-password", { method: "POST", body: { email: email.trim() } }),
   checkPasswordLink: (token) => apiRequest(`/auth/password-link/${encodeURIComponent(token)}`),
@@ -487,13 +493,13 @@ export const api = {
     ),
   // Draft with AI in New Campaign
   draftCampaign: (body, signal) => apiRequest("/campaigns/draft", { method: "POST", body, signal }),
-  campaign: (id, params = {}) =>
-    apiRequest(`/campaigns/${id}?${new URLSearchParams(Object.entries(params).filter(([, v]) => v !== "" && v != null))}`),
+  campaign: (id, params = {}, { signal } = {}) =>
+    apiRequest(`/campaigns/${id}?${new URLSearchParams(Object.entries(params).filter(([, v]) => v !== "" && v != null))}`, { signal }),
   campaignPreview: (audience) => apiRequest("/campaigns/preview", { method: "POST", body: audience }),
   createCampaign: (values) => apiRequest("/campaigns", { method: "POST", body: values }),
   campaignAction: (id, action) => apiRequest(`/campaigns/${id}/${action}`, { method: "POST", body: {} }),
   // open and click tracking: the Admin's setting (everyone reads it for New Campaign; only the Admin changes it)
-  trackingSettings: () => apiRequest("/campaigns/tracking"),
+  trackingSettings: ({ signal } = {}) => apiRequest("/campaigns/tracking", { signal }),
   setTracking: (enabled) => apiRequest("/campaigns/tracking", { method: "PUT", body: { enabled } }),
   // each user's own saved views (Opportunities and Leads)
   savedViews: (collection) => apiRequest(`/saved-views?collection=${encodeURIComponent(collection)}`),

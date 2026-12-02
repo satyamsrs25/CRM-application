@@ -8917,3 +8917,23 @@ button.engagement-tile:disabled {
   font-weight: 600;
   white-space: nowrap;
 }
+
+/* the warning before the automatic sign-out (IdleSession.jsx): above every other dialog */
+.idle-backdrop {
+  z-index: 300;
+}
+.idle-warning .idle-countdown {
+  margin: 12px 0 0;
+  font-size: 15px;
+}
+.idle-warning .idle-countdown b {
+  font-variant-numeric: tabular-nums;
+}
+
+/* a campaign page that refreshes itself: when it last did */
+.engagement-updated {
+  white-space: nowrap;
+}
+.recipients-signal-note {
+  flex-basis: 100%;
+}

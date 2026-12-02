@@ -4,6 +4,8 @@ import React, { useEffect, useState } from "react";
 import { api, setToken } from "./api";
 import { senderClosing } from "./domain";
 import { EmailComposer } from "./Email";
+import IdleSignOut from "./IdleSession";
+import { clearActivityClock, idleNotice, idleState, lastActivityTime, startActivityClock } from "./idleSession";
 import Header, { Sidebar } from "./Header";
 import ListView from "./ListView";
 import { linkDestination } from "./linkAccess";
@@ -25,8 +27,27 @@ import { useWorkspace } from "./useWorkspace";
 
 const SESSION_KEY = "crm-session";
 const SCOPE_KEY = "crm-home-scope";
+const SIGNED_OUT_KEY = "crm-signed-out"; // why this browser last signed out, for the other tabs' sign-in page
 
-// The login (user + token) is remembered in this browser until Log Out or until the token expires.
+const storage = () => {
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+};
+const remember = (key, value) => {
+  try {
+    if (value) localStorage.setItem(key, value);
+    else localStorage.removeItem(key);
+  } catch {
+    /* storage unavailable */
+  }
+};
+
+// The login (user + token + the inactivity setting) is remembered in this browser until Log Out, the automatic
+// sign-out after inactivity (IdleSession.jsx), or until the server ends the session (expired, password changed...).
+// Every tab of the browser shares it: signing out in one signs out all.
 function loadSession() {
   try {
     localStorage.removeItem("crm-user"); // older versions saved the user without a token
@@ -65,9 +86,23 @@ function Unreachable() {
   );
 }
 
+// On opening the app: a saved login whose inactivity time ran out while the browser was closed or asleep is signed out
+// before anything loads (the server ends it too), and the sign-in page says why. The address is kept.
+function openingState() {
+  const session = loadSession();
+  if (session && idleState(Date.now(), lastActivityTime(storage()) ?? Date.now(), session.policy).phase === "expired") {
+    api.logout("idle").catch(() => {});
+    saveSession(null);
+    clearActivityClock(storage());
+    return { session: null, notice: idleNotice(session.policy) };
+  }
+  return { session, notice: false };
+}
+
 export default function App() {
-  const [session, setSession] = useState(loadSession);
-  const [sessionExpired, setSessionExpired] = useState(false);
+  const [opening] = useState(openingState);
+  const [session, setSession] = useState(opening.session);
+  const [sessionExpired, setSessionExpired] = useState(opening.notice);
   // re-read the address when it changes, so a password link (#/set-password/...) opens and closes its page
   const [, setAddress] = useState(readRoute);
   useEffect(() => {
@@ -80,14 +115,53 @@ export default function App() {
     setSession(next);
   };
   useEffect(() => {
-    // the backend said the login is no longer valid (expired, or the user was deactivated)
-    const onExpired = () => {
-      setSessionExpired(true);
+    // the backend said the login is no longer valid (expired, signed out after inactivity, password changed, signed out
+    // in another browser, the user was deactivated): its reason, or the usual words
+    const onExpired = (event) => {
+      const reason = event.detail && event.detail !== "Please log in again" ? event.detail : true;
+      setSessionExpired(reason);
+      clearActivityClock(storage());
       update(null);
     };
     addEventListener("crm-logout", onExpired);
     return () => removeEventListener("crm-logout", onExpired);
   }, []);
+  useEffect(() => {
+    // another tab of this browser signed in or out: this tab follows (one login per browser)
+    const onStorage = (event) => {
+      if (event.key !== SESSION_KEY && event.key !== null) return;
+      const next = loadSession(); // sets this tab's token when there is a login
+      if (!next) {
+        setToken("");
+        let why = null;
+        try {
+          why = localStorage.getItem(SIGNED_OUT_KEY);
+        } catch {
+          /* ignore */
+        }
+        setSessionExpired(why && why !== "logout" ? why : false); // the automatic sign-out's words, or none
+      }
+      setSession((current) => (next?.token === current?.token ? current : next));
+    };
+    addEventListener("storage", onStorage);
+    return () => removeEventListener("storage", onStorage);
+  }, []);
+  // Log Out, Sign out now and the automatic sign-out: the server ends the session first (its token stops working in
+  // every tab and anywhere it was copied), then this browser forgets it and the other tabs follow. After the automatic
+  // sign-out the address stays, so signing in continues where the person was; Log Out starts the next person at Home.
+  const signOut = (reason, { keepAddress = reason === "idle" } = {}) => {
+    api.logout(reason === "idle" ? "idle" : "logout").catch(() => {});
+    remember(SIGNED_OUT_KEY, reason === "idle" ? idleNotice(session?.policy) : "logout");
+    clearActivityClock(storage());
+    try {
+      sessionStorage.removeItem("crm-campaign-watch"); // the progress pop-ups of the person who signed out
+    } catch {
+      /* ignore */
+    }
+    setSessionExpired(reason === "idle" ? idleNotice(session?.policy) : false);
+    if (!keepAddress) window.location.hash = "/";
+    update(null);
+  };
   useEffect(() => {
     // pick up role / name changes the Admin made since this browser logged in
     if (!session) return;
@@ -119,23 +193,26 @@ export default function App() {
       <Login
         sessionExpired={sessionExpired}
         destination={linkDestination(readRoute())}
-        onLogin={(user, token) => {
+        onLogin={(user, token, policy) => {
           setSessionExpired(false);
-          update({ user, token });
+          remember(SIGNED_OUT_KEY, null);
+          startActivityClock(storage()); // the inactivity clock starts at sign-in
+          update({ user, token, policy });
         }}
       />
     );
   return (
-    <Workspace
-      key={session.user.id}
-      user={session.user}
-      onLogout={() => {
-        window.location.hash = "/";
-        update(null);
-      }}
-      onSwitchAccount={() => update(null)} // signs out here only; the same link opens after the next sign-in
-      onUserChanged={(user) => update({ ...session, user })}
-    />
+    <>
+      <Workspace
+        key={session.user.id}
+        user={session.user}
+        onLogout={() => signOut("logout")}
+        onSwitchAccount={() => signOut("logout", { keepAddress: true })} // the same link opens after the next sign-in
+        onUserChanged={(user) => update({ ...session, user })}
+      />
+      {/* the warning after inactivity and the automatic sign-out (gone, with its listeners and timers, once signed out) */}
+      <IdleSignOut key={session.token} policy={session.policy} onSignOut={(reason) => signOut(reason)} />
+    </>
   );
 }
 

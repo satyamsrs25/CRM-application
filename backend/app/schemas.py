@@ -90,7 +90,7 @@ class UserCreate(BaseModel):
     email: str = Field(..., max_length=255)
     # Not needed: the user gets an email with a link to set their own password (app/password_links.py). A password
     # sent here (older screens, scripts) is still saved, but it is never emailed.
-    password: str | None = Field(None, min_length=8, max_length=128)
+    password: str | None = Field(None, max_length=128)  # the password rule: app/passwords.py
     role: UserRole = "Salesperson"
     reports_to_id: int | None = None  # a Salesperson's Manager (a Manager adding someone: always themselves)
 
@@ -136,7 +136,7 @@ class SetPassword(BaseModel):
 class PasswordChange(BaseModel):
     """A user changes their own password."""
     current_password: str
-    new_password: str = Field(..., min_length=8, max_length=128)
+    new_password: str = Field(..., max_length=128)  # the password rule: app/passwords.py
 
 
 class TransferRecords(BaseModel):
@@ -149,10 +149,23 @@ class TestEmail(BaseModel):
     to: str = Field(..., min_length=3, max_length=255, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
+class SessionPolicy(BaseModel):
+    """The app's automatic sign-out (app/sessions.py): warn after idle_minutes without activity (0 = never), then sign
+    out when warning_seconds have counted down."""
+    idle_minutes: float
+    warning_seconds: int
+
+
 class LoginResponse(BaseModel):
     message: str
     user: UserOut
     token: str  # send as "Authorization: Bearer <token>" on every request
+    session: SessionPolicy
+
+
+class Logout(BaseModel):
+    """Log Out ("logout") or the app's automatic sign-out after inactivity ("idle")."""
+    reason: Literal["logout", "idle"] = "logout"
 
 
 # ---------- History, tasks, notes (shown on record pages) ----------

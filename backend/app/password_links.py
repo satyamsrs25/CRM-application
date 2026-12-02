@@ -3,7 +3,11 @@
 - A link carries a random token (secrets.token_urlsafe, 256 bits). Only its SHA-256 is stored (password_tokens table),
   so a database copy can't be used to sign in as anyone.
 - Each link works once and expires: a setup link after PASSWORD_SETUP_HOURS (default 72), a reset link after
-  PASSWORD_RESET_MINUTES (default 60). A new link for the same user cancels that user's earlier unused links.
+  PASSWORD_RESET_MINUTES (default 60, never more than an hour). A new link for the same user cancels that user's
+  earlier unused links, and so does setting or changing the password.
+- Once means once: the link is used up by one conditional UPDATE (consume), so of two submissions at the same moment
+  only one sets the password. Expiry is checked by the server in the same statement.
+- Using a link ends every session the user had (app/sessions.py): a reset signs out a browser someone else may have.
 - The token is in the page address after the # (APP_URL/#/set-password/<token>), so the browser never sends it to the
   server in a request line or a Referer header; the app posts it to the API itself.
 - Forgot password always answers the same way, whether or not the email belongs to a user, so it can't be used to find
@@ -14,7 +18,7 @@ import os
 import secrets
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from app import mailer
@@ -27,6 +31,8 @@ RESET_COOLDOWN_SECONDS = 60
 LINK_INVALID = "This link is not valid. Ask for a new one from the sign-in page (Forgot password?)."
 LINK_USED = "This link was already used. Sign in with your password, or ask for a new link from Forgot password?."
 LINK_EXPIRED = "This link has expired. Ask for a new one from the sign-in page (Forgot password?)."
+LINK_REPLACED = ("This link no longer works: a newer link was sent, or the password was already set. Use the latest "
+                 "email, or ask for a new link from the sign-in page (Forgot password?).")
 ACCOUNT_INACTIVE = "This account is deactivated. Contact your Admin."
 
 
@@ -35,7 +41,12 @@ def setup_hours() -> float:
 
 
 def reset_minutes() -> float:
-    return float(os.getenv("PASSWORD_RESET_MINUTES", "60"))
+    """A reset link's lifetime in minutes: PASSWORD_RESET_MINUTES (default 60), between 1 and 60."""
+    try:
+        minutes = float(os.getenv("PASSWORD_RESET_MINUTES", "60"))
+    except ValueError:
+        minutes = 60.0
+    return min(max(minutes, 1.0), 60.0)
 
 
 def now_utc() -> datetime:
@@ -59,12 +70,19 @@ def unusable_password_hash() -> str:
     return UNSET + secrets.token_hex(16)
 
 
+def cancel_unused(db: Session, user_id: int) -> None:
+    """The user's unused links stop working (a newer link was sent, or the password was set or changed). They are
+    marked used_at = expires_at = now, which find() tells apart from a link that was used (always before it expired)."""
+    now = now_utc()
+    db.execute(update(PasswordToken)
+               .where(PasswordToken.user_id == user_id, PasswordToken.used_at.is_(None))
+               .values(used_at=now, expires_at=now).execution_options(synchronize_session=False))
+
+
 def new_token(db: Session, user: User, purpose: str) -> str:
     """A fresh link token for this user; their earlier unused links stop working."""
     now = now_utc()
-    db.execute(update(PasswordToken)
-               .where(PasswordToken.user_id == user.id, PasswordToken.used_at.is_(None))
-               .values(used_at=now))
+    cancel_unused(db, user.id)
     lifetime = timedelta(hours=setup_hours()) if purpose == SETUP else timedelta(minutes=reset_minutes())
     token = secrets.token_urlsafe(32)
     db.add(PasswordToken(user_id=user.id, token_hash=_hash(token), purpose=purpose, created_at=now,
@@ -123,7 +141,8 @@ def send_link_for(db: Session, user: User) -> str:
 
 def request_reset(db: Session, email: str) -> None:
     """Forgot password: emails a reset link when the address is an active user's. Says nothing either way."""
-    user = db.scalar(select(User).where(User.email == (email or "").strip().lower()))
+    address = (email or "").strip().lower()
+    user = db.scalar(select(User).where(func.lower(User.email) == address).order_by(User.id).limit(1))
     if user is None or not user.is_active:
         return
     last = db.scalar(select(PasswordToken.created_at).where(PasswordToken.user_id == user.id, PasswordToken.purpose == RESET)
@@ -141,10 +160,21 @@ def find(db: Session, token: str) -> tuple[PasswordToken | None, str]:
     if row is None:
         return None, LINK_INVALID
     if row.used_at is not None:
-        return row, LINK_USED
+        return row, LINK_REPLACED if row.expires_at <= row.used_at else LINK_USED
     if row.expires_at <= now_utc():
         return row, LINK_EXPIRED
     user = db.get(User, row.user_id)
     if user is None or not user.is_active:
         return row, ACCOUNT_INACTIVE
     return row, ""
+
+
+def consume(db: Session, row: PasswordToken) -> bool:
+    """Uses the link up: True for the one request that gets it. A single conditional UPDATE, so of two submissions at
+    the same moment only one succeeds (PostgreSQL makes the second wait, then finds it used). False: it was used,
+    cancelled or expired a moment ago."""
+    now = now_utc()
+    table = PasswordToken.__table__
+    result = db.execute(table.update().where(table.c.id == row.id, table.c.used_at.is_(None), table.c.expires_at > now)
+                        .values(used_at=now))
+    return result.rowcount == 1

@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app import password_links
+from app import password_links, passwords
 from app.database import get_db
 from app.models import User
 from app.routers.auth import EMAIL_RE, allowed_domains, hash_password
@@ -87,9 +87,8 @@ async def import_users(file: UploadFile = File(...), dry_run: bool = Form(True),
             problem = f"{email} is not a company email (" + " or ".join("@" + d for d in domains) + ")"
         elif role is None:
             problem = f"Role '{raw.get('role')}' is not Salesperson, Manager or Admin"
-        elif password and (len(password) < 8 or not (any(c.isalpha() for c in password)
-                                                       and any(c.isdigit() for c in password))):
-            problem = "Password must have at least 8 characters, with letters and numbers"
+        elif password and passwords.problem(password):
+            problem = passwords.problem(password)
         if problem:
             errors.append({"row": number_in_file, "reason": problem})
         elif email in taken:

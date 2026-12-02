@@ -8,6 +8,7 @@ import { UploadUsers } from "./LeadFiles";
 import { can } from "./permissions";
 import PermissionsTab from "./PermissionsPage";
 import { dateTime } from "./format";
+import { newPasswordProblems, PASSWORD_RULE } from "./domain";
 import { Avatar, Icon, Pagination, usePaged } from "./ui";
 import { Th } from "./Filters";
 import { filterText } from "./listHelpers";
@@ -125,7 +126,6 @@ function useSave(close, notify) {
   return { busy, error, save };
 }
 
-const PASSWORD_HINT = "At least 8 characters, with letters and numbers.";
 
 export function ChangePassword({ close, notify }) {
   const { busy, error, save } = useSave(close, notify);
@@ -138,9 +138,14 @@ export function ChangePassword({ close, notify }) {
       error={mismatch || error}
       submitLabel="Change password"
       onSubmit={(form) => {
-        if (form.get("new") !== form.get("confirm")) return setMismatch("The new passwords don't match.");
+        // the password rule (the API checks it too), then both boxes must match
+        const found = newPasswordProblems({ password: form.get("new"), confirm: form.get("confirm") });
+        if (found.password || found.confirm) return setMismatch(found.password || found.confirm);
         setMismatch("");
-        save(() => api.changePassword(form.get("current"), form.get("new")), "Your password was changed.");
+        save(
+          () => api.changePassword(form.get("current"), form.get("new")),
+          "Your password was changed. Any other browser signed in to your account was signed out.",
+        );
       }}
     >
       <label className="field">
@@ -149,13 +154,13 @@ export function ChangePassword({ close, notify }) {
       </label>
       <label className="field">
         <span>New Password</span>
-        <input type="password" name="new" autoComplete="new-password" required minLength={8} />
+        <input type="password" name="new" autoComplete="new-password" required />
       </label>
       <label className="field">
         <span>Confirm New Password</span>
         <input type="password" name="confirm" autoComplete="new-password" required />
       </label>
-      <p className="login-hint">{PASSWORD_HINT}</p>
+      <p className="login-hint">{PASSWORD_RULE}</p>
     </Dialog>
   );
 }

@@ -634,3 +634,32 @@ class SavedView(Base):
     sort: Mapped[str | None] = mapped_column(Text)        # JSON: {"column": "Amount", "dir": -1}
     created_at: Mapped[datetime | None] = mapped_column(server_default=func.now())
     updated_at: Mapped[datetime | None] = mapped_column(server_default=func.now(), onupdate=func.now())
+
+
+class UserSession(Base):
+    """A login (app/sessions.py): only the SHA-256 of its random id is kept (the id is in the signed login token).
+    Ended by Log Out, the automatic sign-out after inactivity, a password change or reset, or deactivation; never
+    usable after expires_at. Times are UTC."""
+
+    __tablename__ = "user_sessions"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    created_at: Mapped[datetime]
+    last_active_at: Mapped[datetime]  # the last activity the app reported (never a background refresh)
+    expires_at: Mapped[datetime]
+    ended_at: Mapped[datetime | None]
+    end_reason: Mapped[str | None] = mapped_column(String(20))  # logout, idle, password, deactivated
+
+
+class FailedLogin(Base):
+    """Incorrect passwords in a row for one email address (app/login_lockout.py). Only the address's SHA-256 is kept,
+    also for addresses with no account. Times are UTC."""
+
+    __tablename__ = "failed_logins"
+
+    email_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    failures: Mapped[int] = mapped_column(default=0)
+    last_failed_at: Mapped[datetime]
+    locked_until: Mapped[datetime | None]

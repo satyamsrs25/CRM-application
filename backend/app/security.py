@@ -3,6 +3,8 @@
 - After login the API returns a signed token. The app sends it on every request:
       Authorization: Bearer <token>
   (file downloads may pass it as ?token=... because a plain link can't send headers).
+- The token names a server-side session (app/sessions.py), checked on every request: Log Out, the automatic sign-out
+  after inactivity, a password change or reset, and deactivation end it, so the token stops working at once.
 - Permissions (see PERMISSIONS): each role has a set of permissions, which the Admin can change on the
   Roles & Permissions page (saved in the role_permissions table). The API checks permissions, not role names.
       Salesperson  sees and changes only their own records (unless given team access)
@@ -13,7 +15,8 @@
 
 Settings (environment variables):
   SECRET_KEY      signs the tokens. Set your own value in .env (anyone with it could make tokens).
-  TOKEN_HOURS     how long a login lasts, default 12
+  TOKEN_HOURS     how long a login lasts at most, default 12 (however active the person is)
+  SESSION_IDLE_MINUTES / SESSION_WARNING_SECONDS   automatic sign-out after inactivity (app/sessions.py)
   ADMIN_NAME / ADMIN_EMAIL / ADMIN_PASSWORD   the default Admin account
 """
 import base64
@@ -31,6 +34,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app import passwords, sessions
 from app.database import get_db
 from app.models import Lead, User
 
@@ -119,24 +123,37 @@ def _unb64(text: str) -> bytes:
     return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
 
 
-def make_token(user_id: int) -> str:
+def make_token(user_id: int, session_id: str | None = None) -> str:
+    """A signed login token. Only a token with a session (app/sessions.py start, at login) is accepted by the API."""
     hours = float(os.getenv("TOKEN_HOURS", "12"))
-    payload = _b64(json.dumps({"uid": user_id, "exp": int(time.time() + hours * 3600)}).encode())
+    claims = {"uid": user_id, "exp": int(time.time() + hours * 3600)}
+    if session_id:
+        claims["sid"] = session_id
+    payload = _b64(json.dumps(claims).encode())
     signature = _b64(hmac.new(_secret(), payload.encode(), hashlib.sha256).digest())
     return f"{payload}.{signature}"
 
 
-def read_token(token: str) -> int | None:
-    """The user id in a valid, unexpired token; otherwise None."""
+def read_claims(token: str) -> tuple[int, str | None] | None:
+    """(user id, session id or None) from a valid, unexpired token; otherwise None."""
     try:
         payload, signature = token.split(".")
         expected = _b64(hmac.new(_secret(), payload.encode(), hashlib.sha256).digest())
         if not hmac.compare_digest(signature, expected):
             return None
         data = json.loads(_unb64(payload))
-        return int(data["uid"]) if data["exp"] > time.time() else None
-    except (ValueError, KeyError, TypeError):
+        if data["exp"] <= time.time():
+            return None
+        session_id = data.get("sid")
+        return int(data["uid"]), (session_id if isinstance(session_id, str) and session_id else None)
+    except (ValueError, KeyError, TypeError, AttributeError):
         return None
+
+
+def read_token(token: str) -> int | None:
+    """The user id in a valid, unexpired token; otherwise None."""
+    claims = read_claims(token)
+    return claims[0] if claims else None
 
 
 @dataclass(frozen=True)
@@ -147,6 +164,7 @@ class Acting:
     full_name: str
     email: str
     permissions: frozenset = frozenset()
+    session_id: int | None = None  # this login's row in user_sessions
 
     def can(self, permission: str) -> bool:
         return permission in self.permissions
@@ -167,15 +185,20 @@ bearer = HTTPBearer(auto_error=False, description="The token from POST /api/auth
 
 async def authenticate(request: Request, credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
                        db: Session = Depends(get_db)) -> Acting:
-    """Dependency on every protected API: checks the token and remembers the user for this request.
+    """Dependency on every protected API: checks the token and its session, and remembers the user for this request.
     (async on purpose: the user is then visible to the sync endpoint that runs after it.)"""
     token = credentials.credentials if credentials else request.query_params.get("token", "")
-    user_id = read_token(token) if token else None
-    user = db.get(User, user_id) if user_id is not None else None
-    if user is None or not user.is_active:
-        raise HTTPException(status_code=401, detail="Please log in again", headers={"WWW-Authenticate": "Bearer"})
+    claims = read_claims(token) if token else None
+    user = db.get(User, claims[0]) if claims else None
+    session = sessions.find(db, user.id, claims[1]) if user is not None and claims[1] else None
+    reason = sessions.ended_reason(session) if user is not None and user.is_active else "unknown"
+    if reason:
+        if session is not None and session.ended_at is None:  # idle or expired: ended now, for good
+            sessions.end(session, reason)
+            db.commit()
+        raise HTTPException(status_code=401, detail=sessions.message(reason), headers={"WWW-Authenticate": "Bearer"})
     acting = Acting(id=user.id, role=user.role, full_name=user.full_name, email=user.email,
-                    permissions=frozenset(user_permissions(db, user)))
+                    permissions=frozenset(user_permissions(db, user)), session_id=session.id)
     _acting.set(acting)
     return acting
 
@@ -331,6 +354,10 @@ def ensure_default_admin(db: Session) -> User | None:
     password = os.getenv("ADMIN_PASSWORD", DEFAULT_ADMIN_PASSWORD)
     user = db.scalar(select(User).where(User.email == email))
     if user is None:
+        if passwords.problem(password):  # the same password rule as everywhere else (the password is never logged)
+            log.error("Default Admin not created: ADMIN_PASSWORD doesn't meet the password rule (%s) Set a stronger "
+                      "ADMIN_PASSWORD and restart.", passwords.RULE)
+            return None
         user = User(full_name=os.getenv("ADMIN_NAME", "Administrator"), email=email, password_hash=hash_password(password))
         db.add(user)
     user.role, user.is_active = "Admin", True

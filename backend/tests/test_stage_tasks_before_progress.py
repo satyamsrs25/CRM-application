@@ -185,7 +185,7 @@ def test_task_of_someone_else_is_named_and_completed_by_them_or_a_manager(client
 def test_people_who_cannot_edit_the_deal_get_403_not_the_task_list(client):
     opp = new_opportunity(client)
     login_as(client, ASHA)
-    other = client.post("/api/users", json={"full_name": "Sam Tester", "email": "sam@crm.test", "password": "Password123",
+    other = client.post("/api/users", json={"full_name": "Sam Tester", "email": "sam@crm.test", "password": "Password@123",
                                             "role": "Salesperson"})
     assert other.status_code == 201
     res = move(login_as(client, other.json()["id"]), opp["id"], "Discovery")

@@ -223,7 +223,7 @@ def test_won_uploads_need_edit_rights_and_lost_deals_take_no_files(client):
     opp = new_opportunity(client)
     to_won(client, opp["id"])
     sam = login_as(client, ASHA).post("/api/users", json={"full_name": "Sam Tester", "email": "sam@crm.test",
-                                                           "password": "Password123", "role": "Salesperson"}).json()["id"]
+                                                           "password": "Password@123", "role": "Salesperson"}).json()["id"]
     assert upload(login_as(client, sam), opp["id"], "Mine.pptx", PPTX).status_code == 404  # can't see the deal
     assert login_as(client, PRIYA).put(f"/api/users/{sam}/team-access", json={"team_access": True}).status_code == 200
     res = upload(login_as(client, sam), opp["id"], "Mine.pptx", PPTX)  # read-only team access

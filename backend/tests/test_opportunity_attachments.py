@@ -14,8 +14,7 @@ from app.database import get_db
 from app.main import app
 from app.models import ActivityLog, OpportunityAttachment
 from app.routers.attachments import MAX_FILE_BYTES, MAX_REQUEST_BYTES
-from app.security import make_token
-from conftest import alpha, finish_stage_tasks, login_as
+from conftest import alpha, finish_stage_tasks, login_as, session_token
 
 TASK = {"title": "Synthetic follow-up task", "due_date": "2030-01-15T10:00:00"}  # every stage change needs one
 
@@ -137,7 +136,7 @@ def move(client, opp_id, stage):
 
 def add_salesperson(client, name="Sam Tester", email="sam@crm.test") -> int:
     res = login_as(client, ASHA).post("/api/users", json={"full_name": name, "email": email,
-                                                          "password": "Password123", "role": "Salesperson"})
+                                                          "password": "Password@123", "role": "Salesperson"})
     assert res.status_code == 201, res.text
     return res.json()["id"]
 
@@ -318,7 +317,7 @@ def test_every_request_needs_the_login_header(client):
         # a token in the address is not accepted for files (no shareable file links)
         assert getattr(client, method)(path, params={"token": token}).status_code == 401
     assert client.get(url(opp["id"]), headers={"Authorization": "Bearer not-a-token"}).status_code == 401
-    assert client.get(url(opp["id"]), headers={"Authorization": f"Bearer {make_token(RAVI)}"}).status_code == 200
+    assert client.get(url(opp["id"]), headers={"Authorization": f"Bearer {session_token(RAVI)}"}).status_code == 200
 
 
 def test_access_follows_the_opportunity(client):

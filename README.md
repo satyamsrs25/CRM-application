@@ -257,6 +257,7 @@ Settings are read from `.env` in the project root. This file is excluded from ve
 | `COMPANY_NAME` | Company name shown in customer emails |
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | Default Admin account created on first start |
 | `SECRET_KEY` | Secret used to sign login tokens (use a long random value) |
+| `SESSION_IDLE_MINUTES`, `SESSION_WARNING_SECONDS` | Automatic sign-out: a warning after 30 minutes without activity, a 60-second countdown with Continue Session, then sign-out; the server ends the session too (`0` minutes = off). `TOKEN_HOURS` (default 12) is the longest a login lasts |
 | `APP_URL` | Base URL used in email links (default `http://localhost:5173`) |
 | `PUBLIC_URL` | Address of the app that leads can open, used by the Unsubscribe / Subscribe links in campaign emails (falls back to `APP_URL`; must not be localhost on a server) |
 | `CAMPAIGN_PER_MINUTE`, `CAMPAIGN_PER_DAY` | Campaign sending pace (defaults 20 and 1,800; Microsoft 365 allows 30 a minute and 2,000 external recipients a day per mailbox) |
@@ -393,7 +394,11 @@ See [backend/README.md](backend/README.md) and [frontend/README.md](frontend/REA
 - Campaign emails are plain text; a mailbox can send to about 2,000 external recipients a day.
 - Customer replies are not synced back into the CRM.
 - Password links (new user setup: 72 hours, Forgot password: 60 minutes) work once; change the times with
-  `PASSWORD_SETUP_HOURS` / `PASSWORD_RESET_MINUTES`. Links open `APP_URL`, so set it to the address people use.
+  `PASSWORD_SETUP_HOURS` / `PASSWORD_RESET_MINUTES` (a reset link never lasts more than an hour). Links open `APP_URL`,
+  so set it to the address people use.
+- Passwords need at least 8 characters, an uppercase letter, a number and a special character when they are set;
+  existing passwords keep working. Three incorrect passwords in a row pause signing in to that account for 5 minutes
+  (there is no permanent lockout). Resetting or changing a password signs out the account's other sessions.
 
 **Roadmap**
 - AI assistant to draft follow-up emails from a previous conversation

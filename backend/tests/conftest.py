@@ -16,11 +16,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ["MAIL_ASYNC"] = "false"  # send notification emails before the request returns, so tests can check them
 os.environ.setdefault("ALLOWED_EMAIL_DOMAINS", "")  # tests use example addresses; the SRS-only rule has its own test
 
+from app import sessions  # noqa: E402
 from app.database import Base, get_db  # noqa: E402
 from app.main import app  # noqa: E402
 from app.models import User  # noqa: E402
 from app.routers.auth import hash_password  # noqa: E402
-from app.security import make_token  # noqa: E402
 
 
 # The New Lead form (POST /api/leads) needs a valid Phone (Manimohan issue 35). Tests about other things don't send one,
@@ -49,9 +49,21 @@ class CrmTestClient(TestClient):
         return super().post(url, *args, **kwargs)
 
 
+def session_token(user_id: int) -> str:
+    """A login token for this user with its server-side session, as POST /api/auth/login makes (app/sessions.py)."""
+    gen = app.dependency_overrides[get_db]()
+    db = next(gen)
+    try:
+        token = sessions.start(db, user_id)
+        db.commit()
+    finally:
+        gen.close()
+    return token
+
+
 def login_as(client, user_id: int):
-    """The next requests are made as this user (same as logging in)."""
-    client.headers["Authorization"] = f"Bearer {make_token(user_id)}"
+    """The next requests are made as this user (same as logging in: a new session)."""
+    client.headers["Authorization"] = f"Bearer {session_token(user_id)}"
     return client
 
 

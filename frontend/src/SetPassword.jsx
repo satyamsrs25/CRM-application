@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { api } from "./api";
-import { newPasswordProblems } from "./domain";
+import { newPasswordProblems, PASSWORD_RULE } from "./domain";
 import { LoginIcon, SignInLayout } from "./Login";
 
 // The page a password link opens (#/set-password/<token>): a new user's "Set your password" email, or the reset link
@@ -85,7 +85,7 @@ export default function SetPassword({ token, onDone }) {
             <form className="signin-form" onSubmit={submit} aria-busy={busy} noValidate>
               {error && <div className="signin-error" role="alert">{error}</div>}
               {field("password", "new-password", "New password", "new-password")}
-              <p id="new-password-rule" className="signin-rule">At least 8 characters, with letters and numbers.</p>
+              <p id="new-password-rule" className="signin-rule">{PASSWORD_RULE}</p>
               {field("confirm", "confirm-password", "Confirm new password", "new-password")}
               <button className="signin-submit" type="submit" disabled={busy}>{busy ? "Saving…" : setup ? "Set password" : "Reset password"}</button>
             </form>
