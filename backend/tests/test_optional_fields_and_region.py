@@ -135,7 +135,8 @@ def test_conversion_keeps_a_missing_last_name_and_the_region(client):
     assert (contact["phone_country"], contact["region"]) == ("US", "United States")
 
 
-def test_campaign_merge_fields_and_drafts_without_a_last_name(client):
+def test_campaign_merge_fields_and_drafts_without_a_last_name(client, monkeypatch):
+    monkeypatch.setenv("EMAIL_DRAFT_MODE", "sample")  # the built-in drafts: no AI provider needed for this test
     lead = new_lead(client, first_name="Tara").json()
     with db() as s:
         row = s.get(Lead, lead["id"])
@@ -414,7 +415,9 @@ def test_the_migration_only_adds_empty_columns():
     main = Path(__file__).resolve().parents[1].joinpath("app", "main.py").read_text(encoding="utf-8")
     assert '("leads", "phone_country", "VARCHAR(2)"), ("contacts", "phone_country", "VARCHAR(2)")' in main
     assert "UPDATE leads SET phone_country" not in main and "UPDATE contacts SET phone_country" not in main
-    schema = Path("/database/schema.sql").read_text(encoding="utf-8")
+    # the repository's database/schema.sql (inside the Docker image it is mounted at /database)
+    repo_schema = Path(__file__).resolve().parents[2].joinpath("database", "schema.sql")
+    schema = (repo_schema if repo_schema.exists() else Path("/database/schema.sql")).read_text(encoding="utf-8")
     assert schema.count("phone_country VARCHAR(2)") == 2
 
 

@@ -11,6 +11,9 @@ import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "reac
 import { api } from "./api";
 import { campaignDraftAvailability, campaignHasDraft, campaignWritingAction, draftContent, emailWritingAction, toRecordContact } from "./domain";
 
+// open-source models (Ollama, or an OpenAI-compatible server such as vLLM or LM Studio) can take up to two minutes
+const OPEN_MODES = ["ollama", "openai_compatible"];
+
 const REFINE = [["formalize", "Formalize"], ["friendly", "Friendly"], ["shorten", "Shorten"]];
 const DESCRIBE_FIRST = "Describe the email you need first. Formalize, Friendly, and Shorten refine an existing draft.";
 // Server messages that already say the email was kept, or that ask for more, are shown as they are. A request that
@@ -38,7 +41,7 @@ export default function EmailDraftAssistant({ target, settings, user, subject, m
     contextKey: record,
     context: () => `${record}|${recipients()}`, // the record and To: a draft for other recipients isn't applied
     contextChangedMessage: "The recipient changed while the draft was being written, so the draft wasn't applied.",
-    timeoutMs: settings?.draft_mode === "ollama" ? 130000 : 50000,
+    timeoutMs: OPEN_MODES.includes(settings?.draft_mode) ? 130000 : 50000,
     maxInstructions: 4000, // the server's DraftRequest.instructions
     request: ({ action, refining, instructions, subject: currentSubject, message: currentBody, freshStart }, signal) =>
       api.draftEmail(
@@ -72,7 +75,7 @@ export function CampaignDraftAssistant({ settings, subject, message, sending, on
     contextKey: "campaign",
     context: () => "campaign", // a campaign draft doesn't depend on the recipients (placeholders are filled when sent)
     contextChangedMessage: "",
-    timeoutMs: settings?.draft_mode === "ollama" ? 130000 : 50000, // a local model can take up to two minutes
+    timeoutMs: OPEN_MODES.includes(settings?.draft_mode) ? 130000 : 50000, // a local model can take up to two minutes
     maxInstructions: 2000, // the server's CampaignDraftRequest.instructions
     request: ({ action, refining, instructions, subject: currentSubject, message: currentBody, freshStart }, signal) =>
       api.draftCampaign(

@@ -1,4 +1,4 @@
-"""Automatic emails: a "View URL" button (not "Open in SalesTrack"), title-case subjects, people's names with
+"""Automatic emails: "Open in SalesTrack:" and the link itself (no button), title-case subjects, people's names with
 standard capitals and lines that start with a capital. Users: 1 Priya (Manager), 2 Ravi (Salesperson),
 3 Asha (Admin). All data is made up."""
 from app import mailer
@@ -41,7 +41,7 @@ def test_people_names_and_lines_get_standard_capitals():
         "Company: ACME LTD", "Email: maria.lopez@acme.example", "maria.lopez@acme.example wrote"]
 
 
-def test_a_notification_email_has_a_view_url_button_and_standard_capitals(client, monkeypatch):
+def test_a_notification_email_shows_the_link_itself_and_standard_capitals(client, monkeypatch):
     sent = []
     monkeypatch.setattr(mailer, "send", lambda to, subject, body, **kw: sent.append((subject, body, kw.get("html"))))
     with db() as s:
@@ -51,9 +51,13 @@ def test_a_notification_email_has_a_view_url_button_and_standard_capitals(client
         s.commit()
     subject, body, html = sent[-1]
     assert subject == "[SalesTrack] Lead Assigned to You"
-    assert body.startswith("Hi Ravi,\n\nVikram sake assigned you a lead.\nLead: Maria Lopez\n\nView URL: ")
+    assert body.startswith("Hi Ravi,\n\nVikram sake assigned you a lead.\nLead: Maria Lopez\n\nOpen in SalesTrack: ")
     assert body.split("\n")[5].endswith("/#/leads/7")
-    assert ">View URL</a>" in html and "Open in SalesTrack" not in html and "Hi Ravi," in html
+    # "Open in SalesTrack:" then the full address as a clickable link (no button)
+    link = body.split("\n")[5].split("Open in SalesTrack: ")[1]
+    assert f'<a href="{link}"' in html and f">{link}</a>" in html and link.endswith("/#/leads/7")
+    assert f'Open in SalesTrack: <a href="{link}"' in html
+    assert "View URL" not in html and "background:#0176d3" not in html and "Hi Ravi," in html
     with db() as s:  # the bell keeps the text as it was written
         bell = login_as(client, 2).get("/api/notifications").json()
         assert bell[0]["title"] == "Lead assigned to you" and bell[0]["message"].startswith("vikram sake")
@@ -71,4 +75,4 @@ def test_the_welcome_email_for_a_new_user_has_a_set_password_button(client, monk
     assert body.startswith("Hi Neha Iyer,\n\nAn account was created for you in SalesTrack CRM as Salesperson.\n\nUsername: ")
     assert "Username: neha.iyer@company.com" in body and "Set your password: " in body and "/#/set-password/" in body
     assert "Synthetic@2026" not in body and "Synthetic@2026" not in html
-    assert ">Set your password</a>" in html and "Hi Neha Iyer," in html
+    assert "Set your password: <a href=" in html and "/#/set-password/" in html and "Hi Neha Iyer," in html

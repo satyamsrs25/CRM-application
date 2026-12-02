@@ -881,12 +881,12 @@ export const CAMPAIGN_SUCCESS_CLOSE_MS = 2500; // every email sent: "All N email
 export const CAMPAIGN_AI_UNAVAILABLE = "AI drafting is currently unavailable. You can still write your email.";
 export function campaignDraftAvailability(settings) {
   if (!settings) return { available: false, message: "", error: "" };
-  // OpenAI or a local Ollama model (Qwen 3.5 by default); sample mode can't write campaign emails
-  if (["openai", "ollama"].includes(settings.draft_mode) && settings.ai_drafting_enabled !== false)
+  // OpenAI or an open-source model (Ollama or an OpenAI-compatible server); sample mode can't write campaign emails
+  if (["openai", "ollama", "openai_compatible"].includes(settings.draft_mode) && settings.ai_drafting_enabled !== false)
     return { available: true, message: "", error: "" };
   return { available: false, message: CAMPAIGN_AI_UNAVAILABLE, error: settings.settings_error || "" };
 }
-// A campaign message is a draft to refine once it has words besides "Hi {first_name}," and the sign-off with
+// A campaign message is a draft to refine once it has words besides "Hi {full_name}," and the sign-off with
 // {sender_name} (the placeholders stay as they are: they are filled in for each recipient when it is sent).
 export const campaignHasDraft = (body) => !!draftContent(body, "{sender_name}");
 // Enter / the arrow: a typed request writes or changes the campaign; with none, Polish refines an existing draft.

@@ -93,7 +93,7 @@ def test_role_change_is_dated_logged_and_resets_team_access(client):
 def test_cancel_demo(client):
     lead = new_lead(client)
     client.put(f"/api/leads/{lead['id']}/stage",
-               json={"task": TASK, "stage": "Demo", "demo_date": "2026-12-01T11:00:00", "completed_stages": ["New", "Nurturing"], "note": "Synthetic test note"})
+               json={"task": TASK, "stage": "Demo", "demo_date": "2037-12-01T11:00:00", "completed_stages": ["New", "Nurturing"], "note": "Synthetic test note"})
     res = client.post(f"/api/leads/{lead['id']}/cancel-demo", json={"task": TASK, "reason": "Client travelling"})
     assert res.status_code == 200, res.text
     out = res.json()

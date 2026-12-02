@@ -16,13 +16,18 @@ Settings (.env)
     OPENAI_API_KEY    turns the assistant on
     OPENAI_MODEL      default gpt-4o-mini
     OPENAI_BASE_URL   default https://api.openai.com/v1
-  A local model with Ollama (e.g. Qwen), no API key needed:
-    OLLAMA_MODEL      turns the assistant on, e.g. qwen3.5:9b (must match `ollama list`; it must support tools)
+  An open-source model with Ollama (Qwen, Llama, Mistral, Granite...), no API key needed:
+    OLLAMA_MODEL      turns the assistant on, e.g. qwen3.5:9b or llama3.1:8b (must match `ollama list`; it must
+                      support tools)
     OLLAMA_BASE_URL   default http://host.docker.internal:11434 (the same one email drafting uses)
     OLLAMA_NUM_CTX    the model's context window, default 16384 (the CRM's tools alone are about 6,000 tokens:
                       Ollama's small default would cut them off)
     OLLAMA_KEEP_ALIVE default 30m (keeps the model loaded between messages)
-  ASSISTANT_PROVIDER  optional: openai or ollama, when both are set (default: openai if OPENAI_API_KEY is set)
+  An open-source model on any OpenAI-compatible server (vLLM, LM Studio, llama.cpp, LocalAI, TGI...):
+    LLM_BASE_URL, LLM_MODEL (a model with tool calling), LLM_API_KEY (only if the server needs one): see
+    app/local_ai.py
+  ASSISTANT_PROVIDER  openai, ollama or openai_compatible (default: openai if OPENAI_API_KEY is set, otherwise
+                      ollama if OLLAMA_MODEL is set, otherwise openai_compatible if LLM_BASE_URL is set)
 """
 import json
 import logging
@@ -59,11 +64,18 @@ def settings() -> dict:
     key = os.getenv("OPENAI_API_KEY", "").strip()
     local_model = local_ai.assistant_model()
     chosen = os.getenv("ASSISTANT_PROVIDER", "").strip().lower()
-    provider = chosen if chosen in ("openai", "ollama") else ("openai" if key or not local_model else "ollama")
+    if chosen in ("openai", "ollama", "openai_compatible"):
+        provider = chosen
+    else:
+        provider = ("openai" if key else "ollama" if local_model else
+                    "openai_compatible" if local_ai.llm_base_url() else "openai")
     if provider == "ollama":
         return {
             "provider": "ollama", "key": "", "model": local_model, "base_url": local_ai.base_url(),
         }
+    if provider == "openai_compatible":
+        return {"provider": "openai_compatible", "key": local_ai.llm_api_key(), "model": local_ai.llm_model(),
+                "base_url": local_ai.llm_base_url()}
     return {
         "provider": "openai", "key": key,
         "model": os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini",
@@ -73,7 +85,11 @@ def settings() -> dict:
 
 def enabled() -> bool:
     cfg = settings()
-    return bool(cfg["model"] if cfg["provider"] == "ollama" else cfg["key"])
+    if cfg["provider"] == "ollama":
+        return bool(cfg["model"])
+    if cfg["provider"] == "openai_compatible":
+        return bool(cfg["model"] and cfg["base_url"])
+    return bool(cfg["key"])
 
 
 # ---------- tool definitions (what the model can ask for) ----------
@@ -704,14 +720,41 @@ def greeting_reply(message: str, now: datetime | None = None) -> str | None:
     return f"Good {part}{', ' + first if first else ''}! How can I help you with SalesTrack CRM today?"
 
 
+def time_note() -> str:
+    """The current date and time, added to the end of the user's latest message (not to the instructions)."""
+    now, ist = datetime.now(), datetime.now(BUSINESS_TIMEZONE)
+    return (f"[Now: {now:%A, %d %B %Y, %I:%M %p} (America/New_York); in IST {ist:%A, %d %B %Y, %I:%M %p}. "
+            f"Today in IST is {ist:%d %B %Y}.]")
+
+
+def with_time_note(messages: list[dict]) -> list[dict]:
+    """The conversation with the current time added to the end of the latest user message, for this request only.
+    Keeping the time out of the instructions keeps them identical between messages, so a local model (Ollama, vLLM,
+    llama.cpp) reuses its work on the instructions and the ~6,000 tokens of tools instead of reading them again on
+    every message: the biggest wait on a computer without a GPU."""
+    out = list(messages)
+    for i in range(len(out) - 1, -1, -1):
+        if out[i].get("role") != "user":
+            continue
+        content = out[i].get("content")
+        if isinstance(content, list):
+            content = [*content, {"type": "text", "text": time_note()}]
+        else:
+            content = f"{content or ''}\n\n{time_note()}"
+        out[i] = {**out[i], "content": content}
+        break
+    return out
+
+
 def system_prompt() -> str:
+    """The assistant's instructions. They stay the same from message to message (the current time goes with the user's
+    message: with_time_note), so a model server can reuse its work on them."""
     me = acting_user()
-    now = datetime.now()
     return (
         "You are the SalesTrack CRM assistant. You help the logged-in user do their CRM work by calling tools. "
-        f"Today is {now:%A, %d %B %Y}, time {now:%I:%M %p} (America/New_York). "
-        f"Demo dates and times are in IST (Asia/Kolkata, UTC+05:30): now it is "
-        f"{datetime.now(BUSINESS_TIMEZONE):%A, %d %B %Y, %I:%M %p} IST; give demo_date / new_date in IST. "
+        "The current date and time are in the note in square brackets at the end of the user's latest message; use "
+        "them for words like 'today' or 'tomorrow', and never mention the note. "
+        "Demo dates and times are in IST (Asia/Kolkata, UTC+05:30); give demo_date / new_date in IST. "
         f"The user is {me.full_name} ({me.role}).\n"
         + role_guidance(me) +
         "Scope:\n"
@@ -767,7 +810,7 @@ def system_prompt() -> str:
         "results, which are capped at 25. Show reports as short sections with bullet points or a markdown table.\n"
         "- Assignments (leads assigned from the Unassigned Pool: how many, to whom, by whom, when): always use "
         "assignment_report, never crm_report's created counts (leads created are not leads assigned). Its days are "
-        f"IST days (today in IST is {datetime.now(BUSINESS_TIMEZONE):%d %B %Y}). 'How many did I assign', or 'how "
+        "IST days (today in IST is in the note). 'How many did I assign', or 'how "
         "many did you assign' about the user's own work: assigned_by_me=true. If the user asks what the Assistant "
         "itself did, say it can't assign pooled leads (assistant_assigned is 0). Give the count with its date, "
         "time zone, who assigned and to whom, and the scope.\n"
@@ -807,24 +850,60 @@ def call_model(messages: list[dict]) -> dict:
     cfg = settings()
     if cfg["provider"] == "ollama":
         return call_ollama(cfg, messages)
+    compatible = cfg["provider"] == "openai_compatible"
+    tools = tools_for(acting_user())
+    body = {"model": cfg["model"], "messages": messages, "tools": tools, "temperature": 0.1}
+    # an open-source model on modest hardware can take minutes; it has 10 seconds to accept the connection
+    timeout = httpx.Timeout(local_ai.llm_timeout(), connect=10.0) if compatible else 60
+    headers = {"Authorization": f"Bearer {cfg['key']}"} if cfg["key"] else {}
     try:
-        res = httpx.post(f"{cfg['base_url']}/chat/completions", timeout=60,
-                         headers={"Authorization": f"Bearer {cfg['key']}"},
-                         json={"model": cfg["model"], "messages": messages, "tools": tools_for(acting_user()), "temperature": 0.1})
+        res = httpx.post(f"{cfg['base_url']}/chat/completions", timeout=timeout, headers=headers, json=body)
+        if compatible and res.status_code == 400 and "tool" in (res.text or "").lower():
+            raise HTTPException(status_code=502, detail=f"{cfg['model']} (or its server) doesn't support tool calling, "
+                                "which the assistant needs. Use a model with tool calling, and for vLLM start it with "
+                                "--enable-auto-tool-choice and a --tool-call-parser.")
+    except httpx.TimeoutException as exc:
+        raise HTTPException(status_code=504, detail="The AI model took too long to answer. Try again, or use a smaller "
+                            "or faster model.") from exc
     except httpx.HTTPError as exc:
-        raise HTTPException(status_code=502, detail=f"The AI service could not be reached: {exc}") from exc
+        where = f" at {cfg['base_url']}. Check that the model server is running and LLM_BASE_URL in .env" if compatible else ""
+        raise HTTPException(status_code=502, detail=f"The AI service could not be reached{where}.") from exc
     if res.status_code == 401:
-        raise HTTPException(status_code=502, detail="The AI service refused the API key. Check OPENAI_API_KEY in .env.")
+        name = "LLM_API_KEY" if compatible else "OPENAI_API_KEY"
+        raise HTTPException(status_code=502, detail=f"The AI service refused the API key. Check {name} in .env.")
+    if res.status_code == 404 and compatible:
+        raise HTTPException(status_code=502, detail=f"The model server has no model {cfg['model']} (or LLM_BASE_URL "
+                            "doesn't end with /v1). Check LLM_MODEL against the server's /v1/models list.")
     if res.status_code >= 400:
         try:
             msg = res.json().get("error", {}).get("message") or res.text
-        except ValueError:
+        except (ValueError, AttributeError):
             msg = res.text
-        raise HTTPException(status_code=502, detail=f"AI service error: {msg[:300]}")
-    return res.json()["choices"][0]["message"]
+        raise HTTPException(status_code=502, detail=f"AI service error: {str(msg)[:300]}")
+    try:
+        message = res.json()["choices"][0]["message"]
+    except (ValueError, KeyError, IndexError, TypeError):
+        raise HTTPException(status_code=502, detail="The AI model sent a reply SalesTrack couldn't read. Try again.") from None
+    return normalized_reply(message, tools)
 
 
-# ---------- a local model with Ollama (e.g. Qwen) ----------
+def tool_names(tools: list[dict]) -> set[str]:
+    return {t["function"]["name"] for t in tools}
+
+
+def normalized_reply(message: dict, tools: list[dict]) -> dict:
+    """An OpenAI-format reply from any model, cleaned the same way: reasoning removed, and a tool call the model wrote
+    as text (in any common format) turned into a real one (app/local_ai.py)."""
+    content = local_ai.without_thinking(message.get("content"))
+    calls = message.get("tool_calls") or []
+    if not calls:
+        written, content = local_ai.text_tool_calls(content, tool_names(tools))
+        calls = [{"id": f"call_{os.urandom(4).hex()}_{i}", "type": "function",
+                  "function": {"name": c["name"], "arguments": json.dumps(c["arguments"])}} for i, c in enumerate(written)]
+    return {"role": "assistant", "content": content, **({"tool_calls": calls} if calls else {})}
+
+
+# ---------- an open-source model with Ollama (Qwen, Llama, Mistral, Granite...) ----------
 
 
 
@@ -850,15 +929,16 @@ def to_ollama(messages: list[dict]) -> list[dict]:
     return out
 
 
-def from_ollama(message: dict) -> dict:
+def from_ollama(message: dict, names: set[str] | None = None) -> dict:
     """Ollama's reply in OpenAI format: tool calls get ids and JSON arguments; a model's reasoning is left out.
-    Qwen 3.5 sometimes writes a tool call into the text (<tool_call>...) instead of tool_calls: it is read from there,
-    so the action runs instead of the markup being shown (app/local_ai.py)."""
+    A model that writes a tool call into the text (Qwen's <tool_call>, Llama's <|python_tag|>, Mistral's [TOOL_CALLS],
+    bare JSON...) instead of tool_calls has it read from there, so the action runs instead of the markup being shown
+    (app/local_ai.py). names: the tools the model was given."""
     raw = [((c.get("function") or {}).get("name", ""), (c.get("function") or {}).get("arguments"))
            for c in message.get("tool_calls") or []]
     content = local_ai.without_thinking(message.get("content"))
     if not raw:
-        written, content = local_ai.text_tool_calls(content)
+        written, content = local_ai.text_tool_calls(content, names)
         raw = [(c["name"], c["arguments"]) for c in written]
     calls = [{"id": f"call_{os.urandom(4).hex()}_{i}", "type": "function",
               "function": {"name": name, "arguments": args if isinstance(args, str) else json.dumps(args or {})}}
@@ -868,9 +948,11 @@ def from_ollama(message: dict) -> dict:
 
 def call_ollama(cfg: dict, messages: list[dict]) -> dict:
     """One /api/chat call to the local model (with the CRM's tools). Thinking is turned off: it only slows replies."""
-    body = {"model": cfg["model"], "messages": to_ollama(messages), "tools": tools_for(acting_user()), "stream": False,
+    tools = tools_for(acting_user())
+    names = tool_names(tools)
+    body = {"model": cfg["model"], "messages": to_ollama(messages), "tools": tools, "stream": False,
             "think": False, "keep_alive": os.getenv("OLLAMA_KEEP_ALIVE", "30m"),
-            "options": {"temperature": 0.1, "num_ctx": int(os.getenv("OLLAMA_NUM_CTX", "16384") or 16384)}}
+            "options": {"temperature": 0.1, "num_ctx": local_ai.num_ctx()}}
     url = f"{cfg['base_url']}/api/chat"
     # up to OLLAMA_TIMEOUT_SECONDS for an answer, but only 10 seconds to connect: an Ollama that can't be reached says
     # so at once instead of after the full wait
@@ -880,9 +962,9 @@ def call_ollama(cfg: dict, messages: list[dict]) -> dict:
         if local_ai.refuses_think(res):  # a model without a thinking switch
             body.pop("think")
             res = httpx.post(url, json=body, timeout=timeout)
-        reply = from_ollama(res.json().get("message") or {}) if res.status_code < 400 else None
+        reply = from_ollama(res.json().get("message") or {}, names) if res.status_code < 400 else None
         if reply is not None and not reply["content"] and not reply.get("tool_calls"):
-            # Qwen 3.5 can answer with reasoning only (nothing left once it is removed): asked once more
+            # a model can answer with reasoning only (nothing left once it is removed): asked once more
             res = httpx.post(url, json={**body, "options": {**body["options"], "temperature": 0}}, timeout=timeout)
     except httpx.ConnectTimeout as exc:
         raise HTTPException(status_code=502, detail=f"Ollama could not be reached at {cfg['base_url']} (no answer in 10 "
@@ -896,7 +978,7 @@ def call_ollama(cfg: dict, messages: list[dict]) -> dict:
     if res.status_code >= 400:
         raise HTTPException(status_code=502, detail=local_ai.error_message(res, cfg["model"], what="assistant"))
     try:
-        reply = from_ollama(res.json().get("message") or {})
+        reply = from_ollama(res.json().get("message") or {}, names)
     except (ValueError, AttributeError):
         raise HTTPException(status_code=502, detail="The local AI model sent a reply SalesTrack couldn't read. Try again.") from None
     if not reply["content"] and not reply.get("tool_calls"):
@@ -911,7 +993,7 @@ def converse(db: Session, history: list[dict]) -> dict:
     messages = list(history)
     links, done, used = [], [], []
     for _ in range(MAX_STEPS):
-        reply = call_model([{"role": "system", "content": system_prompt()}, *messages])
+        reply = call_model([{"role": "system", "content": system_prompt()}, *with_time_note(messages)])
         msg = {"role": "assistant", "content": reply.get("content") or ""}
         calls = reply.get("tool_calls") or []
         if calls:

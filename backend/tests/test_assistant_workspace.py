@@ -52,8 +52,10 @@ def test_chats_are_saved_continued_renamed_and_deleted(client, ai):
     assert [e["from"] for e in first["chat"]] == ["me", "ai"]
     second = chat(client, "show my tasks", conv["id"])
     # the server loaded the saved history: the model saw the first message too
-    assert [m["content"] for m in seen[-1] if m["role"] == "user"] == ["Hi there, what can you do for my pipeline today?",
-                                                                    "show my tasks"]
+    # (the current time is added to the end of the latest message for the model: assistant.with_time_note)
+    sent = [m["content"].split("\n\n[Now: ")[0] for m in seen[-1] if m["role"] == "user"]
+    assert sent == ["Hi there, what can you do for my pipeline today?", "show my tasks"]
+    assert seen[-1][-1]["content"].startswith("show my tasks\n\n[Now: ") and "[Now: " not in seen[-1][1]["content"]
     assert len(second["chat"]) == 4 and second["conversation"]["id"] == conv["id"]
     listed = client.get("/api/assistant/conversations").json()
     assert [c["id"] for c in listed] == [conv["id"]] and listed[0]["updated_at"]
@@ -413,7 +415,8 @@ def test_pasted_details_reach_the_ai_whole_and_the_lead_is_created(client, ai):
                      company_website="https://www.brightline.test", source="Event",
                      company_linkedin_url="https://www.linkedin.com/company/brightline-test")], "Created Kavya Menon."]
     res = chat(client, "Create a lead from this:\n" + long_thread)
-    assert user_text(seen[0]) == ("Create a lead from this:\n" + long_thread).strip()  # nothing cut off
+    sent = user_text(seen[0]).split("\n\n[Now: ")[0]  # the time note added for the model
+    assert sent == ("Create a lead from this:\n" + long_thread).strip()  # nothing cut off
     lead = client.get(f"/api/leads/{res['links'][0]['id']}").json()
     assert (lead["name"], lead["company"], lead["title"], lead["source"]) == ("Kavya Menon", "Brightline Logistics",
                                                                               "Head of Operations", "Event")

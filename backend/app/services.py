@@ -598,7 +598,7 @@ def notify(db: Session, user_id: int, title: str, message: str, *, task_id: int 
             db,
             user.email,
             mailer.title_case(f"[SalesTrack] {title}"),
-            f"Hi {first},\n\n{text}\n\n{mailer.BUTTON_LABEL}: {mailer.app_link(link)}\n\n{why}",
+            f"Hi {first},\n\n{text}\n\n{mailer.LINK_LABEL}: {mailer.app_link(link)}\n\n{why}",
             html=mailer.notification_html(first, text, mailer.app_link(link), why),
         )
 

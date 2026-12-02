@@ -5,7 +5,7 @@ import httpx
 import pytest
 from sqlalchemy import func, select
 
-from app import ai_email, mailer
+from app import ai_email, local_ai, mailer
 from app.database import get_db
 from app.main import app
 from app.models import Account, Email, Lead, Opportunity, RolePermission
@@ -987,7 +987,7 @@ def test_ollama_checks_the_scope_with_the_local_model(client, record, provider, 
     [check] = provider[1]['scope_requests']
     payload = json.loads(check.content)
     assert str(check.url) == 'http://host.docker.internal:11434/api/chat' and 'authorization' not in check.headers
-    assert payload['format'] == ai_email.SCOPE_SCHEMA and payload['options']['num_ctx'] == 8192
+    assert payload['format'] == ai_email.SCOPE_SCHEMA and payload['options']['num_ctx'] == local_ai.num_ctx()  # the assistant's size: no model reload
     assert json.loads(payload['messages'][1]['content'])['user_request'] == 'what is algebra'
     assert not provider[0]
 

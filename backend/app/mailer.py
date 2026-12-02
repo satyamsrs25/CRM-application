@@ -231,7 +231,8 @@ def _deliver(messages: list[tuple[str, str, str, str, str | None]]) -> None:
 # "Vikram Sake") and every line starting with a capital. Words that already have a capital (IBM, iPhone, McKay) and
 # anything that isn't a word (emails, links, numbers) are left as they are. Campaign emails are the sender's own words
 # and are not changed.
-BUTTON_LABEL = "View URL"  # the link button in automatic emails
+LINK_LABEL = "Open in SalesTrack"  # the label before the link in automatic emails ("Open in SalesTrack: https://...")
+BUTTON_LABEL = LINK_LABEL  # the older name
 SMALL_WORDS = {"a", "an", "and", "as", "at", "but", "by", "for", "in", "nor", "of", "off", "on", "or", "per", "so",
                "the", "to", "up", "via", "vs", "yet"}
 PERSON_LABELS = {"Lead", "Contact", "Owner", "Name", "Salesperson", "Manager", "Assigned by", "Assigned to",
@@ -287,9 +288,11 @@ def tidy_text(text: str) -> str:
 _DETAIL = re.compile(r"^([A-Z][A-Za-z /]{0,28}): (.+)$")  # "Company: Acme" -> a row of the details table
 
 
-def notification_html(first_name: str, message: str, link_url: str | None, why: str, *, button: str = BUTTON_LABEL) -> str:
+def notification_html(first_name: str, message: str, link_url: str | None, why: str, *,
+                      link_label: str = LINK_LABEL) -> str:
     """The HTML version of a notification email: each line of the message on its own line, "Label: value" lines as a
-    details table, "- " lines as a list, and a button (BUTTON_LABEL "View URL", or e.g. "Set your password")."""
+    details table, "- " lines as a list, and the link itself as clickable text (the full address, not a button) after
+    its label: "Open in SalesTrack: https://..." (password emails: "Set your password: https://...")."""
     esc = html_text.escape
     parts, rows, items = [], [], []
 
@@ -324,11 +327,11 @@ def notification_html(first_name: str, message: str, link_url: str | None, why: 
             flush()
             parts.append(f'<p style="margin:0 0 10px">{esc(line)}</p>')
     flush()
-    button_html = (f'<p style="margin:18px 0"><a href="{esc(link_url)}" style="background:#0176d3;color:#ffffff;'
-              f'padding:9px 18px;border-radius:6px;text-decoration:none;font-weight:600">{esc(button)}</a></p>'
-              if link_url else "")
+    label = f"{esc(link_label)}: " if link_label else ""
+    link_html = (f'<p style="margin:18px 0">{label}<a href="{esc(link_url)}" style="color:#0176d3;'
+                 f'text-decoration:underline;word-break:break-all">{esc(link_url)}</a></p>' if link_url else "")
     return ('<div style="font-family:Segoe UI,Arial,sans-serif;font-size:14px;line-height:1.5;color:#181818">'
-            f'<p style="margin:0 0 12px">Hi {esc(first_name)},</p>{"".join(parts)}{button_html}'
+            f'<p style="margin:0 0 12px">Hi {esc(first_name)},</p>{"".join(parts)}{link_html}'
             f'<p style="margin:18px 0 0;color:#747474;font-size:12px">{esc(why)}</p></div>')
 
 

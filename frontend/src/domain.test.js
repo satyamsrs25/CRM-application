@@ -5,6 +5,7 @@ import "./idleView.test.js"; // Leads and Opportunities > No Activity (3+ Days)
 import "./passwordLinks.test.js"; // Set your password and Forgot password
 import "./idleSession.test.js"; // automatic sign-out after inactivity
 import "./campaignRefresh.test.js"; // a campaign page that refreshes itself
+import "./campaignSample.test.js"; // campaign starting example = backend copy
 import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
@@ -2704,7 +2705,8 @@ test("People: Open Leads come from the server, counted like each person's My Ope
   assert.doesNotMatch(users, /data\.leads\.filter/); // the workspace list leaves uploads nobody worked on out
   assert.match(source("./api.js"), /openLeadCounts: \(\) => apiRequest\("\/leads\/open-counts"\)/);
   const backend = readFileSync(new URL("../../backend/app/routers/lead_files.py", import.meta.url), "utf8");
-  assert.match(backend, /visible\(select\(Lead\.owner_id, func\.count\(\)\), Lead\)\.where\(Lead\.stage\.in_\(LEAD_OPEN_STAGES\)\)/);
+  // (the query may be split over lines; pooled leads, with no owner, count for nobody)
+  assert.match(backend, /visible\(select\(Lead\.owner_id, func\.count\(\)\), Lead\)\s*\.where\(Lead\.stage\.in_\(LEAD_OPEN_STAGES\)/);
   assert.match(backend, /"my_open": lambda q, me: q\.where\(Lead\.stage\.in_\(LEAD_OPEN_STAGES\), Lead\.owner_id == me\.id\)/);
 });
 
@@ -2762,6 +2764,7 @@ test("Help me write: New Campaign uses the same drafting bar as New Email, with 
   assert.deepEqual(campaignDraftAvailability(null), { available: false, message: "", error: "" });
   assert.deepEqual(campaignDraftAvailability({ draft_mode: "openai", ai_drafting_enabled: true }), { available: true, message: "", error: "" });
   assert.deepEqual(campaignDraftAvailability({ draft_mode: "ollama", ai_drafting_enabled: true }), { available: true, message: "", error: "" });
+  assert.deepEqual(campaignDraftAvailability({ draft_mode: "openai_compatible", ai_drafting_enabled: true }), { available: true, message: "", error: "" });
   for (const settings of [{ draft_mode: "sample" }, { draft_mode: "openai", ai_drafting_enabled: false }])
     assert.deepEqual(campaignDraftAvailability(settings), { available: false, message: CAMPAIGN_AI_UNAVAILABLE, error: "" }, JSON.stringify(settings));
   assert.doesNotMatch(source("./domain.js"), /AI drafting for campaigns uses OpenAI|isn't set up on this server|local model/);
@@ -2779,7 +2782,8 @@ test("Help me write: New Campaign uses the same drafting bar as New Email, with 
   assert.equal(campaignWritingAction("", "Hi {first_name},\n\nWould {company} like a demo?", true), "custom"); // a fresh start
   // the backend drafts campaigns with the configured provider only (OpenAI or Ollama; no silent fallback)
   const backend = readFileSync(new URL("../../backend/app/ai_email.py", import.meta.url), "utf8");
-  assert.match(backend, /local = mode\(\) == "ollama"\s*if mode\(\) not in \{"openai", "ollama"\}:\s*raise HTTPException\(422, "AI drafting needs an AI model/);
+  assert.match(backend, /local = mode\(\) in OPEN_MODES\s*if mode\(\) not in \{"openai", \*OPEN_MODES\}:\s*raise HTTPException\(422, "AI drafting needs an AI model/);
+  assert.match(backend, /OPEN_MODES = \("ollama", "openai_compatible"\)/);
 });
 
 test("Help me write: the keyboard hint sits under the open bar, in New Email and New Campaign, also while AI is unavailable", () => {

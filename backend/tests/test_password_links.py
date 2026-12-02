@@ -39,7 +39,7 @@ def test_new_user_without_a_password_gets_a_link_and_sets_it(client, outbox):
     add_user(client)
     mail = outbox[-1]
     assert mail["to"] == ["neha@company.com"] and mail["subject"] == "[SalesTrack] Your Account Is Ready"
-    assert "expires in 72 hours" in mail["body"] and ">Set your password</a>" in mail["html"]
+    assert "expires in 72 hours" in mail["body"] and "Set your password: <a href=" in mail["html"]
     # can't sign in before setting a password (no password exists yet)
     assert client.post("/api/auth/login", json={"email": "neha@company.com", "password": "anything1"}).status_code == 401
     token = token_in(mail)

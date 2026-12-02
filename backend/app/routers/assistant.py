@@ -50,7 +50,8 @@ def require_enabled():
 def status(check: bool = False):
     """Is the assistant switched on? (The page shows a setup message when it isn't.)
     check=true also verifies the setup (Admin): for Ollama, that it is reachable and the model is installed and can use
-    tools; the email drafting model is checked too. Problems come back as clear messages."""
+    tools; for an OpenAI-compatible server (vLLM, LM Studio...), that it is reachable and lists the model; the email
+    drafting model is checked too. Problems come back as clear messages."""
     cfg = assistant.settings()
     out = {"enabled": assistant.enabled(), "model": cfg["model"], "provider": cfg["provider"]}
     if check:
@@ -64,6 +65,8 @@ def assistant_check(cfg: dict) -> dict:
 
     if cfg["provider"] == "ollama":
         result = {"assistant": local_ai.check(cfg["model"], tools=True, url=cfg["base_url"])}
+    elif cfg["provider"] == "openai_compatible":
+        result = {"assistant": local_ai.check_compatible(cfg["model"], url=cfg["base_url"], key=cfg["key"])}
     else:
         result = {"assistant": {"ok": bool(cfg["key"]), "model": cfg["model"],
                                 "problems": [] if cfg["key"] else ["OPENAI_API_KEY is not set (or set OLLAMA_MODEL to use a "
@@ -71,6 +74,8 @@ def assistant_check(cfg: dict) -> dict:
     mode = ai_email.mode()
     if mode == "ollama":
         result["email_drafting"] = local_ai.check(local_ai.email_model(), tools=False)
+    elif mode == "openai_compatible":
+        result["email_drafting"] = local_ai.check_compatible(local_ai.llm_email_model())
     else:
         ready = mode == "sample" or bool(ai_email.api_key())
         result["email_drafting"] = {"ok": ready, "mode": mode, "problems": [] if ready else [

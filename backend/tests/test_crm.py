@@ -98,7 +98,7 @@ def test_list_filter_search_and_edit(client):
 
 def test_stage_change_closes_old_task_and_creates_next(client):
     lead = new_lead(client)
-    demo_at = "2026-12-01T11:00:00"
+    demo_at = "2037-12-01T11:00:00"
     nurt = client.put(f"/api/leads/{lead['id']}/stage", json={"task": TASK, "stage": "Nurturing", "completed_stages": ["New"], "note": "call in 2 weeks"}).json()
     assert [t["title"] for t in open_tasks(nurt)] == [TASK["title"]]  # the user's new task, not a system follow-up
     assert any(t["status"] == "Auto-closed" for t in nurt["tasks"])
@@ -106,7 +106,7 @@ def test_stage_change_closes_old_task_and_creates_next(client):
     assert demo["demo_date"] == demo_at
     # the demo reminder is due at the demo; a prep task is due at 9 AM the day before; and the user's new task
     assert sorted((t["title"], t["due_date"]) for t in open_tasks(demo)) == [
-        ("Conduct demo - Arjun Mehta", demo_at), ("Prepare for demo - Arjun Mehta", "2026-11-30T09:00:00"),
+        ("Conduct demo - Arjun Mehta", demo_at), ("Prepare for demo - Arjun Mehta", "2037-11-30T09:00:00"),
         (TASK["title"], TASK["due_date"])]
     assert [h["to_stage"] for h in demo["history"]] == ["New", "Nurturing", "Demo"]
     assert demo["history"][1]["note"] == "call in 2 weeks"
@@ -321,15 +321,15 @@ def test_contacts_and_probability_edit(client):
 def test_demo_reminders_follow_the_demo_date(client):
     lead = new_lead(client)
     lid = lead["id"]
-    client.put(f"/api/leads/{lid}/stage", json={"task": TASK, "completed_stages": ["New", "Nurturing"], "stage": "Demo", "demo_date": in_server_time("2026-12-01T11:00:00"), "note": "Synthetic test note"})
+    client.put(f"/api/leads/{lid}/stage", json={"task": TASK, "completed_stages": ["New", "Nurturing"], "stage": "Demo", "demo_date": in_server_time("2037-12-01T11:00:00"), "note": "Synthetic test note"})
     # reschedule from the Edit form: both demo reminders move and are re-armed; the user's own task keeps its date
-    client.put(f"/api/leads/{lid}", json={"demo_date": in_server_time("2026-12-10T15:30:00")})
+    client.put(f"/api/leads/{lid}", json={"demo_date": in_server_time("2037-12-10T15:30:00")})
     tasks = {t["title"].split(" - ")[0]: t for t in open_tasks(client.get(f"/api/leads/{lid}").json())}
     assert set(tasks) == {"Conduct demo", "Prepare for demo", TASK["title"]}
-    assert tasks["Conduct demo"]["due_date"] == "2026-12-10T15:30:00"
-    assert tasks["Conduct demo"]["reminder_at"] == "2026-12-10T14:30:00"  # 1 hour before
+    assert tasks["Conduct demo"]["due_date"] == "2037-12-10T15:30:00"
+    assert tasks["Conduct demo"]["reminder_at"] == "2037-12-10T14:30:00"  # 1 hour before
     assert tasks[TASK["title"]]["due_date"] == TASK["due_date"]
-    assert tasks["Prepare for demo"]["due_date"] == tasks["Prepare for demo"]["reminder_at"] == "2026-12-09T09:00:00"
+    assert tasks["Prepare for demo"]["due_date"] == tasks["Prepare for demo"]["reminder_at"] == "2037-12-09T09:00:00"
     bell = [n["title"] for n in client.get("/api/notifications", params={"user_id": 2}).json()]
     assert "Lead demo rescheduled" in bell
     # moving back to Nurturing closes both demo reminders
@@ -367,7 +367,7 @@ def test_close_date_reminder(client):
 
 def test_new_owner_gets_the_reminders(client):
     lead = new_lead(client)
-    client.put(f"/api/leads/{lead['id']}/stage", json={"task": TASK, "completed_stages": ["New", "Nurturing"], "stage": "Demo", "demo_date": "2026-12-01T11:00:00", "note": "Synthetic test note"})
+    client.put(f"/api/leads/{lead['id']}/stage", json={"task": TASK, "completed_stages": ["New", "Nurturing"], "stage": "Demo", "demo_date": "2037-12-01T11:00:00", "note": "Synthetic test note"})
     login_as(client, 3).put(f"/api/leads/{lead['id']}", json={"owner_id": 1})  # the Admin transfers it to Priya
     tasks = open_tasks(client.get(f"/api/leads/{lead['id']}").json())
     assert {t["owner_id"] for t in tasks if t["is_auto"]} == {1}  # system reminders follow the new owner

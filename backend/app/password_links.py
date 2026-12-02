@@ -112,7 +112,7 @@ def send_setup_link(db: Session, user: User) -> None:
     why = "This is an automatic email. Please don't reply to it."
     body = f"Hi {name},\n\n{intro}\n\n{details}\n\nSet your password: {link}\n\n{why}"
     mailer.queue(db, user.email, mailer.title_case("[SalesTrack] Your account is ready"), body,
-                 html=mailer.notification_html(name, f"{intro}\n\n{details}", link, why, button="Set your password"))
+                 html=mailer.notification_html(name, f"{intro}\n\n{details}", link, why, link_label="Set your password"))
 
 
 def send_reset_link(db: Session, user: User) -> None:
@@ -125,7 +125,7 @@ def send_reset_link(db: Session, user: User) -> None:
     why = "If you didn't ask for this, you can ignore this email: your password stays the same."
     body = f"Hi {name},\n\n{intro}\n\n{details}\n\nReset your password: {link}\n\n{why}"
     mailer.queue(db, user.email, mailer.title_case("[SalesTrack] Reset your password"), body,
-                 html=mailer.notification_html(name, f"{intro}\n\n{details}", link, why, button="Reset your password"))
+                 html=mailer.notification_html(name, f"{intro}\n\n{details}", link, why, link_label="Reset your password"))
 
 
 def send_link_for(db: Session, user: User) -> str:
