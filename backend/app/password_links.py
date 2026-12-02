@@ -139,17 +139,18 @@ def send_link_for(db: Session, user: User) -> str:
     return f"A new link to set their password was emailed to {user.email}. It expires in {_lifetime_text(SETUP)}."
 
 
-def request_reset(db: Session, email: str) -> None:
-    """Forgot password: emails a reset link when the address is an active user's. Says nothing either way."""
+def request_reset(db: Session, email: str) -> bool:
+    """Forgot password: return whether the address belongs to an active user and email a reset link when allowed."""
     address = (email or "").strip().lower()
     user = db.scalar(select(User).where(func.lower(User.email) == address).order_by(User.id).limit(1))
     if user is None or not user.is_active:
-        return
+        return False
     last = db.scalar(select(PasswordToken.created_at).where(PasswordToken.user_id == user.id, PasswordToken.purpose == RESET)
                      .order_by(PasswordToken.created_at.desc()).limit(1))
     if last is not None and (now_utc() - last).total_seconds() < RESET_COOLDOWN_SECONDS:
-        return  # one email a minute is enough; a repeated click doesn't flood the inbox
+        return True  # one email a minute is enough; a repeated click doesn't flood the inbox
     send_reset_link(db, user)
+    return True
 
 
 def find(db: Session, token: str) -> tuple[PasswordToken | None, str]:

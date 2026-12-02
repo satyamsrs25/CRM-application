@@ -701,6 +701,26 @@ export function draftContent(body, senderName = "", senderEmail = "") {
   if (lines.length && EMAIL_GREETING.test(lines[0].trim())) lines.shift();
   return lines.join("\n").trim();
 }
+
+// Campaigns use a plain-text textarea, but rich-text clipboard sources (notably Apple Mail) can paste HTML markup into
+// it. Convert common email HTML to readable plain text before treating the body as a draft or sending it to AI.
+export function emailBodyText(value = "") {
+  let text = String(value ?? "");
+  if (!/<(?:br|div|p|li|ul|ol|h[1-6])\b/i.test(text)) return text;
+  text = text
+    .replace(/<br\b[^>]*>/gi, "\n")
+    .replace(/<\/(?:div|p|li|ul|ol|h[1-6])\s*>/gi, "\n")
+    .replace(/<[^>]*>/g, "")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/\r\n?/g, "\n")
+    .replace(/\n[ \t]*\n(?:[ \t]*\n)+/g, "\n\n");
+  return text.trim();
+}
 // Whether To still addresses the record's contact (only then does the AI greet them by name).
 export function toRecordContact(to, recordEmail) {
   const list = (to || "").split(/[,;]/).map((address) => address.trim().toLowerCase()).filter(Boolean);
@@ -888,7 +908,11 @@ export function campaignDraftAvailability(settings) {
 }
 // A campaign message is a draft to refine once it has words besides "Hi {full_name}," and the sign-off with
 // {sender_name} (the placeholders stay as they are: they are filled in for each recipient when it is sent).
-export const campaignHasDraft = (body) => !!draftContent(body, "{sender_name}");
+const CAMPAIGN_STARTER_BODY = "Hi {full_name},\n\nI wanted to share a quick update that may be useful for {company}.\n\n" +
+  "Would you be open to a short call next week?\n\nBest regards,\n{sender_name}";
+const campaignBodyKey = (body) => emailBodyText(body).replace(/\r\n?/g, "\n").replace(/\s+/g, " ").trim();
+export const campaignHasDraft = (body) => campaignBodyKey(body) !== campaignBodyKey(CAMPAIGN_STARTER_BODY) &&
+  !!draftContent(emailBodyText(body), "{sender_name}");
 // Enter / the arrow: a typed request writes or changes the campaign; with none, Polish refines an existing draft.
 export const campaignWritingAction = (instructions, body, freshStart = false) =>
   String(instructions ?? "").trim() ? "custom" : !freshStart && campaignHasDraft(body) ? "formalize" : "custom";

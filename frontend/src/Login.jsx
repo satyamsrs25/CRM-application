@@ -31,6 +31,16 @@ export default function Login({ onLogin, sessionExpired = false, destination = n
     setProblems((p) => ({ ...p, [name]: undefined })); // typing clears that field's message
   };
 
+  const startForgotPassword = () => {
+    const emailProblem = signInProblems({ email: values.email, password: "x" }).email;
+    if (emailProblem) {
+      setProblems((p) => ({ ...p, email: emailProblem }));
+      document.getElementById("signin-email")?.focus();
+      return;
+    }
+    setForgot(true);
+  };
+
   const submit = async (event) => {
     event.preventDefault();
     setError("");
@@ -74,7 +84,7 @@ export default function Login({ onLogin, sessionExpired = false, destination = n
                 {problems.email && <p id="signin-email-problem" className="signin-field-problem">{problems.email}</p>}
               </div>
               <div className="signin-control">
-                <div className="signin-label-row"><label htmlFor="signin-password">Password</label><button type="button" className="signin-forgot" onClick={() => setForgot(true)}>Forgot password?</button></div>
+                <div className="signin-label-row"><label htmlFor="signin-password">Password</label><button type="button" className="signin-forgot" onClick={startForgotPassword}>Forgot password?</button></div>
                 <div className={`signin-field${problems.password ? " invalid" : ""}`}><LoginIcon name="lock"/><input id="signin-password" name="password" type={showPassword ? "text" : "password"} placeholder="Enter your password" autoComplete="current-password" value={values.password} onChange={set("password")} required disabled={busy} aria-invalid={problems.password ? true : undefined} aria-describedby={[problems.password && "signin-password-problem", error && "signin-error"].filter(Boolean).join(" ") || undefined}/><button className="signin-visibility" type="button" aria-label={showPassword ? "Hide password" : "Show password"} aria-pressed={showPassword} onClick={() => setShowPassword(v => !v)}><LoginIcon name={showPassword ? "eye" : "eyeOff"}/></button></div>
                 {problems.password && <p id="signin-password-problem" className="signin-field-problem">{problems.password}</p>}
               </div>
@@ -139,9 +149,16 @@ function ForgotPassword({ initialEmail = "", onBack }) {
   const [error, setError] = useState("");
   const [sent, setSent] = useState("");
   const [busy, setBusy] = useState(false);
+  const signInAddress = initialEmail.trim().toLowerCase();
+  const lockToSignInAddress = !signInProblems({ email: signInAddress, password: "x" }).email;
   const submit = async (event) => {
     event.preventDefault();
     setError("");
+    if (lockToSignInAddress && email.trim().toLowerCase() !== signInAddress) {
+      setProblem("Use the same email address you entered on the sign-in page.");
+      document.getElementById("forgot-email")?.focus();
+      return;
+    }
     const found = signInProblems({ email, password: "x" }).email;
     setProblem(found || "");
     if (found) return document.getElementById("forgot-email")?.focus();
@@ -165,12 +182,12 @@ function ForgotPassword({ initialEmail = "", onBack }) {
         </>
       ) : (
         <>
-          <p className="signin-intro">Enter your registered email address and we&apos;ll email you a link to choose a new password.</p>
+          <p className="signin-intro">{lockToSignInAddress ? "This reset is for the email address you entered on the sign-in page. To reset a different account, go back and enter that account's email first." : "Enter the exact email address registered to your account. We send a reset link only to that account's saved email. If you don't receive one, double-check the address and your spam folder."}</p>
           <form className="signin-form" onSubmit={submit} aria-busy={busy} noValidate>
             {error && <div id="forgot-error" className="signin-error" role="alert">{error}</div>}
             <div className="signin-control">
               <label htmlFor="forgot-email">Email address</label>
-              <div className={`signin-field${problem ? " invalid" : ""}`}><LoginIcon name="mail"/><input id="forgot-email" type="email" placeholder="you@company.com" autoComplete="username" value={email} onChange={(e) => (setEmail(e.target.value), setProblem(""))} required disabled={busy} autoFocus aria-invalid={problem ? true : undefined} aria-describedby={problem ? "forgot-email-problem" : undefined}/></div>
+              <div className={`signin-field${problem ? " invalid" : ""}`}><LoginIcon name="mail"/><input id="forgot-email" type="email" placeholder="you@company.com" autoComplete="username" value={email} onChange={(e) => (setEmail(e.target.value), setProblem(""))} required disabled={busy} readOnly={lockToSignInAddress} autoFocus aria-invalid={problem ? true : undefined} aria-describedby={problem ? "forgot-email-problem" : undefined}/></div>
               {problem && <p id="forgot-email-problem" className="signin-field-problem">{problem}</p>}
             </div>
             <button className="signin-submit" type="submit" disabled={busy}>{busy ? "Sending…" : "Email me a reset link"}</button>
