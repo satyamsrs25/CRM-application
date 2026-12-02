@@ -339,7 +339,6 @@ export default function Header({ section, user, data, onLogout, openNew, notify,
                   <Avatar name={user.full_name} size={44} />
                   <div>
                     <b>{user.full_name}</b>
-                    <small>{user.email}</small>
                     <small>{user.role}</small>
                   </div>
                 </div>

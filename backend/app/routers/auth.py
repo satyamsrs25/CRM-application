@@ -75,18 +75,18 @@ NO_ACCOUNT_HASH = hash_password(secrets.token_urlsafe(16))
 
 # ---------- password links (no login needed): new user's "set your password", and Forgot password ----------
 
-FORGOT_SENT = ("If that email belongs to an active SalesTrack account, a link to reset the password is on its way. "
+FORGOT_SENT = ("A reset link is on its way to the email address registered to your account. "
                "Check your inbox (and spam folder).")
 
 
 @router.post("/auth/forgot-password")
 def forgot_password(data: schemas.ForgotPassword, db: Session = Depends(get_db)):
-    """Emails a one-time reset link to an active user's registered address. The answer is the same whether or not the
-    email has an account, so this can't be used to find out who has one."""
+    """Emails a one-time reset link to an active user's registered address, or reports that no account was found."""
     email = data.email.strip().lower()
     if not EMAIL_RE.match(email):
         raise HTTPException(status_code=422, detail="Enter a valid email address")
-    password_links.request_reset(db, email)
+    if not password_links.request_reset(db, email):
+        raise HTTPException(status_code=404, detail="No active account is registered with this email address.")
     db.commit()  # the email goes out after the commit (mailer outbox)
     return {"message": FORGOT_SENT}
 

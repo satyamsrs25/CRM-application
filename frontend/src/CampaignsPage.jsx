@@ -6,7 +6,7 @@
 // Unsubscribed and bounced addresses are never emailed again, and every email ends with an unsubscribe link.
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
-import { CAMPAIGN_SUCCESS_CLOSE_MS, campaignProgress, LEAD_OPEN_STAGES, LEAD_STAGES, parseRecipients } from "./domain";
+import { CAMPAIGN_SUCCESS_CLOSE_MS, campaignProgress, emailBodyText, LEAD_OPEN_STAGES, LEAD_STAGES, parseRecipients } from "./domain";
 import { can } from "./permissions";
 import { Th } from "./Filters";
 import { CampaignDraftAssistant } from "./EmailDraftAssistant";
@@ -455,7 +455,7 @@ export function NewCampaign({ user, users = [], leadIds = null, onClose, onCreat
                 ref={bodyRef}
                 rows={9}
                 value={body}
-                onChange={(e) => setBody(e.target.value)}
+                onChange={(e) => setBody(emailBodyText(e.target.value))}
                 onSelect={remember("body")}
                 maxLength={20000}
               />
