@@ -784,7 +784,15 @@ def local_reply_is_json(response) -> bool:
 def provider_endpoint(local: bool) -> str:
     if local:
         return local_ai.base_url() + "/api/chat"
-    return "https://api.openai.com/v1/responses"
+    # OPENAI_BASE_URL lets any OpenAI-compatible gateway (e.g. one serving a local model) stand in for api.openai.com
+    return os.getenv("OPENAI_BASE_URL", "").strip().rstrip("/") + "/responses" if os.getenv("OPENAI_BASE_URL", "").strip() \
+        else "https://api.openai.com/v1/responses"
+
+
+def custom_gateway() -> bool:
+    """True when OPENAI_BASE_URL points somewhere other than OpenAI (a slower, often local, model)."""
+    base = os.getenv("OPENAI_BASE_URL", "").strip()
+    return bool(base) and "api.openai.com" not in base
 
 
 async def check_scope(question: dict, endpoint: str, key: str, local: bool) -> None:
@@ -889,7 +897,7 @@ async def provider_text(endpoint: str, payload: dict, key: str, local: bool, pur
     started = time.monotonic()
     try:
         # a local model may take two minutes to answer, but has 10 seconds to accept the connection
-        async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0) if local else 40.0) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0) if local or custom_gateway() else 40.0) as client:
             # Local inference never receives the OpenAI key, including in request headers.
             response = await client.post(endpoint, headers={} if local else {"Authorization": f"Bearer {key}"}, json=payload)
             if local and local_ai.refuses_think(response):  # a model without a thinking switch

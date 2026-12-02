@@ -29,6 +29,7 @@ Settings (.env)
   ASSISTANT_PROVIDER  openai, ollama or openai_compatible (default: openai if OPENAI_API_KEY is set, otherwise
                       ollama if OLLAMA_MODEL is set, otherwise openai_compatible if LLM_BASE_URL is set)
 """
+import contextvars
 import json
 import logging
 import os
@@ -53,10 +54,18 @@ from app.security import acting_user
 from app.services import BUSINESS_TIMEZONE, demo_input, log_activity
 
 log = logging.getLogger("crm.assistant")
-MAX_STEPS = 10         # model <-> tool round trips per message
+MAX_STEPS = max(2, int(os.getenv("ASSISTANT_MAX_STEPS", "10") or 10))  # model <-> tool round trips per message
+# True only for the last step: the model gets no tools and must answer in words with what it already found
+_final_answer = contextvars.ContextVar("assistant_final_answer", default=False)
+FINAL_ANSWER_NUDGE = ("You have used all your tool steps. Do not call any more tools. Answer the user now, in words, "
+                      "using only the tool results above. If something could not be found or done, say so plainly.")
+REPEAT_CALL = ("You already ran this exact call in this conversation turn and its result is above. Do not repeat it: use "
+               "that result and answer the user now.")
 MAX_LIST = 25          # rows a list tool returns to the model
 MAX_USER_CHARS = 90_000  # a message with pasted details or attached files' text (kept whole in the history)
-MAX_TOOL_CHARS = 12_000  # a tool result the model reads
+MAX_TOOL_CHARS = int(os.getenv("ASSISTANT_MAX_TOOL_CHARS", "12000") or 12000)  # a tool result the model reads
+# a model server with a small context window (e.g. a gateway to a local model) stalls on long prompts: set
+# ASSISTANT_MAX_TOOL_CHARS=1500 and ASSISTANT_COMPACT_TOOLS=true in .env to send less
 
 
 def settings() -> dict:
@@ -340,8 +349,19 @@ def tools_for(me) -> list[dict]:
     - Manager / Salesperson: the sales tools; transfer and delete only with those permissions.
     Record access is unchanged: every tool runs through the same API as the screens, as this user."""
     if me.role == "Admin":
-        return [t for t in TOOLS if t["function"]["name"] in READ_TOOLS | ADMIN_ACTIONS]
-    return [t for t in TOOLS if not (need := NEEDS_PERMISSION.get(t["function"]["name"])) or any(me.can(p) for p in need)]
+        tools = [t for t in TOOLS if t["function"]["name"] in READ_TOOLS | ADMIN_ACTIONS]
+    else:
+        tools = [t for t in TOOLS if not (need := NEEDS_PERMISSION.get(t["function"]["name"])) or any(me.can(p) for p in need)]
+    if os.getenv("ASSISTANT_COMPACT_TOOLS", "").strip().lower() in ("1", "true", "yes", "on"):
+        tools = [compact_tool(t) for t in tools]  # about a quarter fewer tokens, for small-context model servers
+    return tools
+
+
+def compact_tool(tool: dict) -> dict:
+    """A copy of the tool without its parameters' descriptions (names, types and the tool's own description stay)."""
+    params = tool["function"]["parameters"]
+    props = {k: {kk: vv for kk, vv in v.items() if kk != "description"} for k, v in (params.get("properties") or {}).items()}
+    return {**tool, "function": {**tool["function"], "parameters": {**params, "properties": props}}}
 
 
 def role_guidance(me) -> str:
@@ -852,9 +872,13 @@ def call_model(messages: list[dict]) -> dict:
         return call_ollama(cfg, messages)
     compatible = cfg["provider"] == "openai_compatible"
     tools = tools_for(acting_user())
-    body = {"model": cfg["model"], "messages": messages, "tools": tools, "temperature": 0.1}
-    # an open-source model on modest hardware can take minutes; it has 10 seconds to accept the connection
-    timeout = httpx.Timeout(local_ai.llm_timeout(), connect=10.0) if compatible else 60
+    body = {"model": cfg["model"], "messages": messages, "temperature": 0.1}
+    if not _final_answer.get():  # the last step has no tools: the model must answer in words
+        body["tools"] = tools
+    # an open-source model on modest hardware can take minutes; it has 10 seconds to accept the connection.
+    # Also for OPENAI_BASE_URL pointing at a gateway that serves a local model (not api.openai.com).
+    timeout = (httpx.Timeout(local_ai.llm_timeout(), connect=10.0)
+               if compatible or "api.openai.com" not in cfg["base_url"] else 60)
     headers = {"Authorization": f"Bearer {cfg['key']}"} if cfg["key"] else {}
     try:
         res = httpx.post(f"{cfg['base_url']}/chat/completions", timeout=timeout, headers=headers, json=body)
@@ -950,9 +974,11 @@ def call_ollama(cfg: dict, messages: list[dict]) -> dict:
     """One /api/chat call to the local model (with the CRM's tools). Thinking is turned off: it only slows replies."""
     tools = tools_for(acting_user())
     names = tool_names(tools)
-    body = {"model": cfg["model"], "messages": to_ollama(messages), "tools": tools, "stream": False,
+    body = {"model": cfg["model"], "messages": to_ollama(messages), "stream": False,
             "think": False, "keep_alive": os.getenv("OLLAMA_KEEP_ALIVE", "30m"),
             "options": {"temperature": 0.1, "num_ctx": local_ai.num_ctx()}}
+    if not _final_answer.get():  # the last step has no tools: the model must answer in words
+        body["tools"] = tools
     url = f"{cfg['base_url']}/api/chat"
     # up to OLLAMA_TIMEOUT_SECONDS for an answer, but only 10 seconds to connect: an Ollama that can't be reached says
     # so at once instead of after the full wait
@@ -992,10 +1018,25 @@ def converse(db: Session, history: list[dict]) -> dict:
     history: the conversation so far in OpenAI format (without the system message)."""
     messages = list(history)
     links, done, used = [], [], []
-    for _ in range(MAX_STEPS):
-        reply = call_model([{"role": "system", "content": system_prompt()}, *with_time_note(messages)])
+    seen_calls: set[str] = set()
+    for step in range(MAX_STEPS):
+        last = step == MAX_STEPS - 1
+        prompt = [{"role": "system", "content": system_prompt()}, *with_time_note(messages)]
+        if last and step > 0:  # tool results are in hand but no answer yet: no more tools, answer in words
+            prompt.append({"role": "user", "content": FINAL_ANSWER_NUDGE})
+        token = _final_answer.set(last and step > 0)
+        try:
+            reply = call_model(prompt)
+        finally:
+            _final_answer.reset(token)
         msg = {"role": "assistant", "content": reply.get("content") or ""}
         calls = reply.get("tool_calls") or []
+        if last and step > 0:
+            calls = []  # whatever it asks for now is not run: its words are the answer
+            if not msg["content"].strip():
+                msg["content"] = "I couldn't finish that request. Please try again or break it into smaller requests."
+        log.info("assistant step=%d/%d tools=%s", step + 1, MAX_STEPS,
+                 [c["function"]["name"] for c in calls] or "answer")  # names only: arguments can hold lead details
         if calls:
             msg["tool_calls"] = [{"id": c["id"], "type": "function",
                                   "function": {"name": c["function"]["name"], "arguments": c["function"]["arguments"]}}
@@ -1016,7 +1057,12 @@ def converse(db: Session, history: list[dict]) -> dict:
             args = fill_defaults(db, name, args)
             used.append(name)
             offered = {t["function"]["name"] for t in tools_for(acting_user())}
-            if name not in offered:  # e.g. a sales action asked of the Admin
+            call_key = name + json.dumps(args, sort_keys=True, default=str)
+            repeated = call_key in seen_calls
+            seen_calls.add(call_key)
+            if repeated and name not in CONFIRM_FIRST:  # a small model can ask for the same thing again and again
+                result, link = {"error": REPEAT_CALL}, None
+            elif name not in offered:  # e.g. a sales action asked of the Admin
                 result, link = {"error": f"{name} isn't available for the {acting_user().role} role."}, None
             elif missing := missing_required(name, args):
                 result, link = {"error": required_message(missing)}, None  # e.g. a lead without its Email

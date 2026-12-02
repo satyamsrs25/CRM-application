@@ -68,6 +68,8 @@ services:
       LLM_API_KEY: ${LLM_API_KEY:-}           # only if the server needs one
       LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-300}
       ASSISTANT_PROVIDER: ${ASSISTANT_PROVIDER:-}   # openai, ollama or openai_compatible, when more than one is set
+      ASSISTANT_MAX_TOOL_CHARS: ${ASSISTANT_MAX_TOOL_CHARS:-12000}   # lower (e.g. 1500) for a small-context model server
+      ASSISTANT_COMPACT_TOOLS: ${ASSISTANT_COMPACT_TOOLS:-}   # true: send shorter tool definitions
       # LinkedIn autofill on New Lead (Apollo People Enrichment; off until APOLLO_API_KEY is set in .env, backend only)
       APOLLO_API_KEY: ${APOLLO_API_KEY:-}
       # Login: the default Admin created on the first start, and the key that signs login tokens
