@@ -111,7 +111,9 @@ import {
   sortText,
   withoutFilter,
   isMyOpenTask,
+  isOverdueTask,
   myOverdueTasks,
+  taskViews,
   OVERDUE_SHORTCUT_FILTERS,
   boardPages,
   boardQueryKey,
@@ -1585,7 +1587,60 @@ test("Home overdue shortcut: the count and the Tasks page use one definition, an
   assert.match(source("./listHelpers.js"), /case "overdue":\s*return \[null, today\];/);
   assert.equal(dateRangeBounds("overdue", "", "", new Date(2026, 10, 10, 15))[0], null);
   assert.equal(dateRangeBounds("overdue", "", "", new Date(2026, 10, 10, 15))[1].getTime(), new Date(2026, 10, 10).getTime());
-  assert.match(page, /\["My Tasks", \(t\) => mine\(t\)\],\s*\["Open Tasks", \(t\) => !t\.completed\],\s*\["Completed Tasks", \(t\) => t\.completed\],/);
+  // the list views moved to listHelpers.js (taskViews): the existing ones unchanged, Overdue Tasks added after them
+  assert.match(source("./listHelpers.js"), /\["My Tasks", \(t\) => mine\(t\)\],\s*\["Open Tasks", \(t\) => !t\.completed\],\s*\["Completed Tasks", \(t\) => t\.completed\],/);
+  assert.match(page, /const views = taskViews\(user\.id, team\);/);
+});
+
+// ---------- Tasks > Overdue Tasks (a list view in the existing picker) ----------
+
+test("Overdue Tasks view: the server's overdue rule, open tasks only, after the existing views, never wider access", async () => {
+  const { normalizeTask } = await import("./api.js");
+  // as GET /api/tasks returns them: is_overdue = Open and due before the start of today (server time)
+  const server = [
+    { id: 1, title: "Call back", status: "Open", due_date: "2026-11-30T10:00:00", is_overdue: true, owner_id: 2 },
+    { id: 2, title: "Late evening", status: "Open", due_date: "2026-12-01T23:59:00", is_overdue: true, owner_id: 5 },
+    { id: 3, title: "Due at midnight", status: "Open", due_date: "2026-12-02T00:00:00", is_overdue: false, owner_id: 2 },
+    { id: 4, title: "Earlier today", status: "Open", due_date: "2026-12-02T09:00:00", is_overdue: false, owner_id: 2 },
+    { id: 5, title: "Next week", status: "Open", due_date: "2026-12-09T10:00:00", is_overdue: false, owner_id: 2 },
+    { id: 6, title: "Done late", status: "Done", due_date: "2026-11-20T10:00:00", is_overdue: false, owner_id: 2 },
+    { id: 7, title: "Closed by the system", status: "Auto-closed", due_date: "2026-11-20T10:00:00", is_overdue: false, owner_id: 2 },
+  ].map(normalizeTask);
+  const pick = (views, name) => views.find(([n]) => n === name)[1];
+  const seller = taskViews(2, false);
+  const manager = taskViews(1, true);
+  assert.deepEqual(seller.map(([n]) => n), ["All Tasks", "My Tasks", "Open Tasks", "Completed Tasks", "Overdue Tasks"]);
+  assert.deepEqual(manager.map(([n]) => n), ["All Tasks", "My Tasks", "Open Tasks", "Completed Tasks", "My Open Tasks", "Overdue Tasks"]);
+  const overdue = pick(seller, "Overdue Tasks");
+  assert.equal(overdue, isOverdueTask);
+  assert.deepEqual(server.filter(overdue).map((t) => t.title), ["Call back", "Late evening"]); // due today isn't overdue
+  // only the tasks this user was sent (the API applies the role's access): the view never adds any
+  const sellersOwn = server.filter((t) => t.owner_id === 2);
+  assert.deepEqual(sellersOwn.filter(overdue).map((t) => t.title), ["Call back"]);
+  // open tasks only, and never one without a due date, whatever the flag says
+  assert.equal(isOverdueTask({ ...server[5], isOverdue: true }), false);
+  assert.equal(isOverdueTask({ ...server[6], isOverdue: true }), false);
+  assert.equal(isOverdueTask({ ...server[0], due_date: null }), false);
+  assert.equal(isOverdueTask({ ...server[0], isOverdue: undefined }), false);
+  // the same tasks the Home overdue shortcut counts for its owner
+  assert.deepEqual(myOverdueTasks(server, 2).map((t) => t.title), sellersOwn.filter(overdue).map((t) => t.title));
+  // the other views are unchanged
+  assert.deepEqual(server.filter(pick(seller, "Open Tasks")).map((t) => t.id), ["1", "2", "3", "4", "5"]);
+  assert.deepEqual(server.filter(pick(seller, "Completed Tasks")).map((t) => t.id), ["6", "7"]);
+  assert.deepEqual(server.filter(pick(manager, "My Open Tasks")).map((t) => t.id), []);
+  assert.deepEqual(server.filter(pick(seller, "My Tasks")).map((t) => t.id), ["1", "3", "4", "5", "6", "7"]);
+  // the page: the view narrows the list first, then the column filters and search, then the pages; a new view starts
+  // on page 1 with nothing ticked; Done and edits reload the tasks from the server, so a task that is no longer
+  // overdue leaves the view
+  const page = source("./TasksPage.jsx");
+  assert.match(page, /const viewTest = shortcut \? \(t\) => isMyOpenTask\(t, user\.id\) : views\.find\(\(\[name\]\) => name === view\)\[1\];/);
+  assert.match(page, /const rows = applyFilters\(data\.tasks\.filter\(viewTest\), defs, active\)\s*\.filter\(\(t\) => !search\.trim\(\)/);
+  assert.match(page, /const resetKey = `\$\{shortcut \? "shortcut" : view\}\|\$\{search\}\|\$\{JSON\.stringify\(active\)\}`;/);
+  assert.match(page, /const \{ pageRows, pager \} = usePaged\(rows, resetKey\);/);
+  assert.match(page, /useEffect\(\(\) => setPicked\(new Set\(\)\), \[resetKey\]\);/);
+  assert.match(page, /setPicked\(new Set\(\)\);\s*setReassignTo\(""\);\s*await reload\?\.\(\);/); // Mark as Done (ticked)
+  assert.match(source("./useWorkspace.js"), /const result = await api\[name\]\(\.\.\.args\);\s*try \{\s*await latestReload\.current\(\);/); // Done in the task, edits
+  assert.doesNotMatch(page, /"Overdue Tasks"|>\s*Overdue Tasks\s*</); // one picker (taskViews), no separate button
 });
 
 test("Add to Calendar: Google and Microsoft 365 links, a valid .ics, only for a booked demo", () => {
