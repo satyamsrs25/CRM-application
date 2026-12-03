@@ -44,7 +44,7 @@ from pydantic import BaseModel, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app import local_ai, schemas
+from app import audit, local_ai, schemas
 from app.assistant_reports import PERIODS, assignment_report, crm_report, deleted_leads_report
 from app.constants import (CURRENCIES, LEAD_FLOW, LEAD_SOURCE_DETAIL_MAX, LEAD_SOURCES, LEAD_STAGES, OPPORTUNITY_FLOW,
                            OPPORTUNITY_STAGES, REVISIT_REASONS, UNQUALIFIED_REASONS)
@@ -660,10 +660,12 @@ def run_tool(db: Session, name: str, args: dict) -> tuple[dict, dict | None]:
 
 def safe_run(db: Session, name: str, args: dict) -> tuple[dict, dict | None]:
     """Like run_tool, but a refusal (no permission, missing field, wrong stage...) goes back to the model as text.
-    Every change made through the assistant is also written to the Admin's Activity Log (AI Assistant tab)."""
+    Every change made through the assistant is in the Activity Log: the screen's own line marked "via AI Assistant"
+    (e.g. Lead stage changed), or, for an action that writes none, one AI Assistant line. Never both."""
     try:
-        result, link = run_tool(db, name, args)
-        if name not in READ_TOOLS and "error" not in result:
+        with audit.via_ai() as written:
+            result, link = run_tool(db, name, args)
+        if name not in READ_TOOLS and "error" not in result and not written:
             log_ai_action(db, name, args, link)
         return result, link
     except HTTPException as exc:

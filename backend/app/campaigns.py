@@ -509,7 +509,9 @@ def _finish(db: Session, campaign: Campaign) -> None:
     summary = (f"{counts.get('Sent', 0):,} sent • {counts.get('Invalid', 0):,} invalid emails • "
                f"{counts.get('Failed', 0):,} failed • {counts.get('Skipped', 0):,} left out")
     notify(db, campaign.created_by_id, "Campaign sent", f'"{campaign.name}": {summary}', link=f"/campaigns/{campaign.id}")
-    log_activity(db, campaign.created_by_id, "Campaign completed", campaign.name, summary)
+    sender = db.get(User, campaign.created_by_id) if campaign.created_by_id else None
+    log_activity(db, None, "Campaign completed", campaign.name,
+                 summary + (f" • Sent by {sender.full_name}" if sender else ""), record=("campaign", campaign.id))
 
 
 def _pause_all(db: Session, reason: str) -> None:
@@ -517,6 +519,8 @@ def _pause_all(db: Session, reason: str) -> None:
         campaign.status, campaign.status_note = "Paused", reason[:300]
         notify(db, campaign.created_by_id, "Campaign paused", f'"{campaign.name}" is paused: {reason}',
                link=f"/campaigns/{campaign.id}")
+        log_activity(db, None, "Campaign paused automatically", campaign.name,
+                     "The mail settings stopped sending; fix them, then Resume", record=("campaign", campaign.id))
 
 
 def run(db: Session, budget: int | None = None, pause_seconds: float | None = None) -> dict:

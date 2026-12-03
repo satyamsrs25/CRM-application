@@ -326,6 +326,7 @@ async def upload_attachment(opportunity_id: int, request: Request, db: Session =
         size_bytes=len(data), data=data, uploaded_by_id=me.id,
     )
     db.add(attachment)
+    log_activity(db, me.id, "Attachment added", opp.name, f"{filename} ({opp.stage})", record=("opportunity", opp.id))
     db.commit()
     db.refresh(attachment)
     return attachment_out(attachment)

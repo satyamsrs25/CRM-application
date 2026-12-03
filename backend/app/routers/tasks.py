@@ -16,7 +16,10 @@ from app.database import get_db
 from app.security import acting_user_id, check_owner_change, owner_for_new, require, require_edit, require_view, visible
 from app.models import Lead, Opportunity, Task
 from app.serializers import task_out
-from app.services import assignment_notice, get_or_404, now, record_link, resolve_user_id, start_of_today, touch_lead
+from app import audit
+from app.models import User
+from app.services import (assignment_notice, get_or_404, log_activity, now, record_link, resolve_user_id,
+                          start_of_today, touch_lead)
 
 router = APIRouter(prefix="/api/tasks", tags=["Tasks"])
 
@@ -76,6 +79,11 @@ def create_task(data: schemas.TaskCreate, db: Session = Depends(get_db)):
     db.flush()
     assignment_notice(db, owner_id=owner_id, actor_id=acting_user_id(), kind="Task", name=task.title,
                       link=record_link(lead_id=task.lead_id, opportunity_id=task.opportunity_id))
+    owner = db.get(User, owner_id)
+    log_activity(db, acting_user_id(), "Task created", task.title,
+                 " • ".join(x for x in (f"Assigned to: {owner.full_name if owner else '-'}",
+                                        f"Due: {task.due_date:%d %b %Y}" if task.due_date else None) if x),
+                 record=("task", task.id))
     db.commit()
     db.refresh(task)
     return task_out(task)
@@ -118,6 +126,15 @@ def bulk_tasks(data: BulkTasks, db: Session = Depends(get_db)):
             assignment_notice(db, owner_id=new_owner, actor_id=me, kind="Task", name=task.title,
                               link=record_link(lead_id=task.lead_id, opportunity_id=task.opportunity_id))
         done.append(task.id)
+    if done:
+        titles = [t.title for t in db.scalars(select(Task).where(Task.id.in_(done)).order_by(Task.id)).all()]
+        if data.action == "complete":
+            log_activity(db, me, "Tasks completed", f"{len(done)} of {len(data.ids)} tasks",
+                         audit.bulk_details(titles, skipped))
+        else:
+            target = db.get(User, new_owner)
+            log_activity(db, me, "Tasks reassigned", f"{len(done)} of {len(data.ids)} tasks",
+                         audit.bulk_details(titles, skipped, f"To {target.full_name if target else '-'}"))
     found = {t["id"] for t in skipped} | set(done)
     skipped += [{"id": i, "title": f"Task {i}", "reason": "Not found"} for i in data.ids if i not in found]
     db.commit()
@@ -147,11 +164,17 @@ def update_task(task_id: int, data: schemas.TaskUpdate, db: Session = Depends(ge
         changes["owner_id"] = resolve_user_id(db, changes["owner_id"])
     if "reminder_at" in changes and changes["reminder_at"] != task.reminder_at:
         task.reminder_sent = False  # a new reminder time sends a new reminder
+    changed = audit.changed_fields(task, changes)
     for field, value in changes.items():
         setattr(task, field, value)
     if task.owner_id != old_owner:
         assignment_notice(db, owner_id=task.owner_id, actor_id=actor, kind="Task", name=task.title,
                           link=record_link(lead_id=task.lead_id, opportunity_id=task.opportunity_id))
+        new_owner = db.get(User, task.owner_id)
+        log_activity(db, actor, "Task reassigned", task.title, f"To: {new_owner.full_name if new_owner else '-'}",
+                     record=("task", task.id))
+    if changed:
+        log_activity(db, actor, "Task updated", task.title, "Changed: " + ", ".join(changed), record=("task", task.id))
     db.commit()
     db.refresh(task)
     return task_out(task)
@@ -166,6 +189,7 @@ def complete_task(task_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=400, detail=f"Task {task_id} is already {task.status}")
     task.status = "Done"
     task.completed_at = now()
+    log_activity(db, acting_user_id(), "Task completed", task.title, record=("task", task.id))
     db.commit()
     db.refresh(task)
     return task_out(task)

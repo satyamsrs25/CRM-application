@@ -39,6 +39,11 @@ def upgrade_database() -> None:
         conn.execute(text("""CREATE TABLE IF NOT EXISTS activity_log (
             id SERIAL PRIMARY KEY, actor_id INT REFERENCES users(id), action VARCHAR(60) NOT NULL,
             target VARCHAR(200) NOT NULL, details TEXT, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"""))
+        # Activity Log: the record a line is about (newer lines; older ones keep NULL), and an index for the Managers'
+        # view (their own and their team's lines, newest first). Additive and safe to repeat: no existing row changes.
+        conn.execute(text("ALTER TABLE activity_log ADD COLUMN IF NOT EXISTS record_type VARCHAR(20)"))
+        conn.execute(text("ALTER TABLE activity_log ADD COLUMN IF NOT EXISTS record_id INT"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_activity_log_actor_created ON activity_log (actor_id, created_at DESC)"))
         for column, default in (("email_stage_updates", "FALSE"), ("email_assignments", "TRUE"), ("email_reminders", "TRUE"),
                                 ("team_access", "FALSE")):
             conn.execute(text(f"ALTER TABLE users ADD COLUMN IF NOT EXISTS {column} BOOLEAN NOT NULL DEFAULT {default}"))

@@ -45,9 +45,12 @@ def test_ai_changes_are_in_the_admins_activity_log(client, monkeypatch):
     monkeypatch.setattr(assistant, "call_model", lambda messages: next(replies))
     res = client.post("/api/assistant/chat", json={"message": "Create a lead Rhea Kapoor at Lumen, rhea@lumen.example"})
     assert res.status_code == 200, res.text
-    log = login_as(client, 3).get("/api/activity", params={"category": "ai"}).json()
-    assert log["total"] == 1 and log["rows"][0]["action"] == "AI Assistant: Create lead"
+    # one line: the screen's own "Lead created", marked as done through the AI Assistant (no second AI line)
+    log = login_as(client, 3).get("/api/activity", params={"q": "Rhea Kapoor"}).json()
+    assert log["total"] == 1 and log["rows"][0]["action"] == "Lead created"
     assert log["rows"][0]["by"] == "Ravi Kumar" and "Rhea Kapoor" in log["rows"][0]["target"]
+    assert log["rows"][0]["details"].endswith("via AI Assistant") and log["rows"][0]["category"] == "leads"
+    assert client.get("/api/activity", params={"category": "ai"}).json()["total"] == 0
 
 
 # ---------- Email Campaigns: Draft with AI ----------

@@ -16,6 +16,7 @@ from pydantic_core import PydanticCustomError
 from app import schemas
 from app.constants import (AUTO_TASKS, DEFAULT_CURRENCY, LEAD_FLOW, LEAD_OPEN_STAGES, LEAD_OPTIONAL_STAGES, LEAD_SOURCES, LEAD_STAGES,
                            LEAD_START, STAGE_PROBABILITY)
+from app import audit
 from app.database import get_db
 from app.security import (acting_user, acting_user_id, can_view, manages_pool, owner_for_new, require_edit,
                           require_transfer, require_view, visible)
@@ -229,6 +230,11 @@ def add_lead(db: Session, data: schemas.LeadCreate):
     task = create_auto_task(db, stage=LEAD_START, owner_id=owner_id, record_name=lead.name, lead_id=lead.id)
     # the owner's notification (as before, one per new lead) and the owner's Manager's
     lead_created_notices(db, lead, actor_id=actor_id, task=task)
+    owner = db.get(User, owner_id)
+    log_activity(db, actor_id, "Lead created", lead.name,
+                 " • ".join(x for x in (lead.company, f"Owner: {owner.full_name if owner else '-'}",
+                                        f"Source: {lead.source}" if lead.source else None) if x),
+                 record=("lead", lead.id))
     db.commit()
     db.refresh(lead)
     return lead_detail(lead)
@@ -329,6 +335,7 @@ def update_lead(lead_id: int, data: schemas.LeadUpdate, db: Session = Depends(ge
         check_lead_phone(db, changes["phone"], first_name=changes.get("first_name", lead.first_name),
                          last_name=changes.get("last_name", lead.last_name), company=changes.get("company", lead.company),
                          exclude_lead_id=lead.id, confirmed=phone_confirmed)
+    changed = audit.changed_fields(lead, changes)
     for field, value in changes.items():
         setattr(lead, field, value)
     if new_owner is not None and new_owner != lead.owner_id:
@@ -346,6 +353,8 @@ def update_lead(lead_id: int, data: schemas.LeadUpdate, db: Session = Depends(ge
                    "\n".join([f'Demo with "{lead.name}" is now on {demo_text(lead.demo_date, "%d %b %Y at %I:%M %p")}{was}.',
                                *task_line("Prep reminder", prep)]),
                    link=record_link(lead_id=lead.id))
+    if changed:
+        log_activity(db, actor, "Lead updated", lead.name, "Changed: " + ", ".join(changed), record=("lead", lead.id))
     db.commit()
     db.refresh(lead)
     return lead_out(lead)
@@ -379,7 +388,7 @@ def transfer_lead(db: Session, lead: Lead, to_user_id: int, note: str | None, ac
     if quiet:
         log_activity(db, actor_id, "Lead reassigned", lead.name,
                      f"New owner: {target.full_name} (bulk transfer) • {len(tasks)} open task(s) moved"
-                     + (f" • Note: {record.note}" if record.note else ""))
+                     + (f" • Note: {record.note}" if record.note else ""), record=("lead", lead.id))
         return record
     actor = db.get(User, actor_id)
     if target.id != actor_id:
@@ -392,7 +401,7 @@ def transfer_lead(db: Session, lead: Lead, to_user_id: int, note: str | None, ac
         notify(db, target.id, "Lead assigned to you", "\n".join(lines), link=f"/leads/{lead.id}", category="assignment")
     log_activity(db, actor_id, "Lead reassigned", lead.name,
                  f"New owner: {target.full_name} • {len(tasks)} open task(s) moved"
-                 + (f" • Note: {record.note}" if record.note else ""))
+                 + (f" • Note: {record.note}" if record.note else ""), record=("lead", lead.id))
     if previous and previous.id != actor_id:  # e.g. the Admin moved it: tell the previous owner too
         notify(db, previous.id, "Lead transferred", f'Lead "{lead.name}" was transferred to {target.full_name}.',
                link=f"/leads/{lead.id}", category="assignment")
@@ -471,6 +480,9 @@ def bulk_transfer(data: schemas.BulkTransfer, db: Session = Depends(get_db)):
         _summary_notice(db, "Leads transferred",
                         [f"{me.full_name} transferred {len(moved)} lead{'s' if len(moved) != 1 else ''} to {target.full_name}: {names}.",
                          *note], managers, {me.id, target.id, *previous_owners})
+    if moved:
+        log_activity(db, me.id, "Leads transferred", f"{len(moved)} of {len(moved) + len(skipped)} leads",
+                     audit.bulk_details([m["name"] for m in moved], skipped, f"To {target.full_name}"))
     db.commit()
     return {"transferred": len(moved), "to": target.full_name, "moved": moved, "skipped": skipped}
 
@@ -503,6 +515,9 @@ def bulk_delete(data: schemas.BulkLeads, db: Session = Depends(get_db)):
                 continue
             _summary_notice(db, "Leads deleted", [f"{me.full_name} deleted {len(lead_names)} of your leads: {', '.join(lead_names[:10])}."],
                             {owner_id}, {me.id, *managers}, email=False)
+    if deleted:
+        log_activity(db, me.id, "Leads deleted", f"{len(deleted)} of {len(deleted) + len(skipped)} leads",
+                     audit.bulk_details([d["name"] for d in deleted], skipped, "Kept 90 days in Deleted Leads"))
     db.commit()
     return {"deleted": len(deleted), "removed": deleted, "skipped": skipped}
 
@@ -577,7 +592,7 @@ def assign_from_pool(db: Session, lead: Lead, target: User, actor_id: int, note:
                category="assignment")
     log_activity(db, actor_id, "Lead assigned", lead.name,
                  f"From the Unassigned Pool to {target.full_name}" + (f" • Request #{request.id}" if request else "")
-                 + (f" • Note: {record.note}" if record.note else ""))
+                 + (f" • Note: {record.note}" if record.note else ""), record=("lead", lead.id))
     return record
 
 
@@ -698,6 +713,8 @@ def cancel_demo(lead_id: int, data: schemas.CancelDemo, db: Session = Depends(ge
         if reason:
             lines.append(f"Reason: {reason}")
         notify(db, lead.owner_id, "Lead demo rescheduled", "\n".join(lines), link=record_link(lead_id=lead.id))
+        log_activity(db, by, "Demo rescheduled", lead.name,
+                     (f"{demo_text(was)} → " if was else "") + demo_text(new_date), record=("lead", lead.id))
         db.commit()
         db.refresh(lead)
         return lead_detail(lead)
@@ -705,7 +722,11 @@ def cancel_demo(lead_id: int, data: schemas.CancelDemo, db: Session = Depends(ge
     lead.revisit_date, lead.revisit_reason = data.task.due_date.replace(tzinfo=None), "Demo cancelled"
     note = "Demo cancelled" + (f": {reason}" if reason else "")
     record_stage_change(db, lead_id=lead.id, from_stage="Demo", to_stage="Revisit", changed_by_id=by, note=note)
-    auto_close_open_tasks(db, lead_id=lead.id)  # closes "Conduct demo" and "Prepare for demo"
+    closed = auto_close_open_tasks(db, lead_id=lead.id)  # closes "Conduct demo" and "Prepare for demo"
+    log_activity(db, by, "Demo cancelled", lead.name,
+                 " • ".join(x for x in (f"Cancelled demo: {demo_text(was)}" if was else None, "Demo → Revisit",
+                                        f"{closed} open task(s) closed automatically" if closed else None) if x),
+                 record=("lead", lead.id))
     task = add_stage_task(db, data.task, owner_id=task_owner, record_owner_id=lead.owner_id, actor_id=by,
                           lead_id=lead.id)
     details = [f"Cancelled demo: {demo_text(was)}" if was else "No demo date was set"]
@@ -747,6 +768,7 @@ def change_stage(lead_id: int, data: schemas.LeadStageChange, db: Session = Depe
             raise HTTPException(status_code=400, detail="Choose a revisit date after today")
         data.task.due_date = revisit_on
         data.task.reminder_at = data.task.reminder_at or revisit_on
+    started_at = lead.stage
     if LEAD_FLOW.index(data.stage) > LEAD_FLOW.index(lead.stage):  # forward: no skipping (going back is allowed)
         lead.stage = confirm_skipped(db, flow=LEAD_FLOW, current=lead.stage, target_index=LEAD_FLOW.index(data.stage),
                                      completed=data.completed_stages, note=data.completed_note, by=by,
@@ -760,7 +782,7 @@ def change_stage(lead_id: int, data: schemas.LeadStageChange, db: Session = Depe
     else:
         lead.revisit_date = lead.revisit_reason = None
     record_stage_change(db, lead_id=lead.id, from_stage=old, to_stage=data.stage, changed_by_id=by, note=data.note)
-    auto_close_open_tasks(db, lead_id=lead.id)
+    closed = auto_close_open_tasks(db, lead_id=lead.id)
     task = add_stage_task(db, data.task, owner_id=task_owner, record_owner_id=lead.owner_id, actor_id=by,
                           lead_id=lead.id)
     details = []
@@ -777,6 +799,11 @@ def change_stage(lead_id: int, data: schemas.LeadStageChange, db: Session = Depe
     details.append(f"Note: {data.note}")
     stage_notice(db, kind="Lead", stage=data.stage, record_name=lead.name, owner_id=lead.owner_id,
                  actor_id=by, lead_id=lead.id, task=task, details=details)
+    log_activity(db, by, "Lead stage changed", lead.name, " • ".join(x for x in (
+        f"{started_at} → {data.stage}" + (" (earlier stages confirmed as done)" if old != started_at else ""),
+        f"Demo: {demo_text(lead.demo_date)}" if data.stage == "Demo" and lead.demo_date else None,
+        f"Revisit on: {lead.revisit_date:%d %b %Y}" if data.stage == "Revisit" and lead.revisit_date else None,
+        f"{closed} open task(s) closed automatically" if closed else None) if x), record=("lead", lead.id))
     db.commit()
     db.refresh(lead)
     return lead_detail(lead)
@@ -798,7 +825,10 @@ def mark_lost(lead_id: int, data: schemas.MarkLost, db: Session = Depends(get_db
     lead.lost_notes = data.lost_notes
     lead.closed_at = now()
     record_stage_change(db, lead_id=lead.id, from_stage=old, to_stage="Lost", changed_by_id=by, note=data.lost_notes)
-    auto_close_open_tasks(db, lead_id=lead.id)
+    closed = auto_close_open_tasks(db, lead_id=lead.id)
+    log_activity(db, by, "Lead marked Lost", lead.name,
+                 f"{old} → Lost • Reason: {data.lost_reason}" + (f" • {closed} open task(s) closed automatically"
+                                                                  if closed else ""), record=("lead", lead.id))
     details = [f"Lost at stage: {old}", f"Reason: {data.lost_reason}", f"Notes: {data.lost_notes}"]
     stage_notice(db, kind="Lead", stage="Lost", record_name=lead.name, owner_id=lead.owner_id,
                  actor_id=by, lead_id=lead.id, details=details)
@@ -824,7 +854,10 @@ def mark_unqualified(lead_id: int, data: schemas.MarkUnqualified, db: Session = 
     lead.revisit_date = lead.revisit_reason = lead.demo_date = None
     record_stage_change(db, lead_id=lead.id, from_stage=old, to_stage="Unqualified", changed_by_id=by,
                         note=f"{data.reason}: {data.notes}")
-    auto_close_open_tasks(db, lead_id=lead.id)
+    closed = auto_close_open_tasks(db, lead_id=lead.id)
+    log_activity(db, by, "Lead marked Unqualified", lead.name,
+                 f"{old} → Unqualified • Reason: {data.reason}" + (f" • {closed} open task(s) closed automatically"
+                                                                   if closed else ""), record=("lead", lead.id))
     stage_notice(db, kind="Lead", stage="Unqualified", record_name=lead.name, owner_id=lead.owner_id, actor_id=by,
                  lead_id=lead.id, details=[f"Was at: {old}", f"Reason: {data.reason}", f"Notes: {data.notes}"])
     db.commit()
@@ -852,6 +885,7 @@ def reopen(lead_id: int, data: schemas.ReopenLead, db: Session = Depends(get_db)
                           lead_id=lead.id)
     stage_notice(db, kind="Lead", stage=LEAD_START, record_name=lead.name, owner_id=lead.owner_id, actor_id=by,
                  lead_id=lead.id, task=task, details=[f"Reopened: {data.note}"], title="Lead reopened")
+    log_activity(db, by, "Lead reopened", lead.name, f"Unqualified → {LEAD_START}", record=("lead", lead.id))
     db.commit()
     db.refresh(lead)
     return lead_detail(lead)
@@ -956,6 +990,11 @@ def convert_lead(lead_id: int, data: schemas.ConvertLead, db: Session = Depends(
     details.append(f"Note: {data.note}")
     stage_notice(db, kind="Opportunity", stage="Opportunity", record_name=opportunity.name, owner_id=lead.owner_id,
                  actor_id=by, opportunity_id=opportunity.id, task=task, details=details)
+    log_activity(db, by, "Lead converted", lead.name, " • ".join([
+        f"Opportunity: {opportunity.name}",
+        f"Account: {account.name} ({'existing' if reused_account else 'new'})",
+        f"Contact: {contact.full_name} ({'existing' if reused_contact else 'new'})",
+        *([f"{closed} open task(s) closed automatically"] if closed else [])]), record=("lead", lead.id))
     db.commit()
     for record in (lead, account, contact, opportunity, task):
         db.refresh(record)
@@ -1011,7 +1050,8 @@ def delete_one(db: Session, lead: Lead, actor_id: int) -> tuple[str, str, int]:
         db.execute(delete(model).where(model.lead_id == lead.id))
     db.expire(lead)
     db.delete(lead)
-    log_activity(db, actor_id, "Lead deleted", name, summary)
+    log_activity(db, actor_id, "Lead deleted", name,
+                 " • ".join(x for x in summary.split(" • ") if "@" not in x))  # no customer email in the log
     return name, summary, owner_id
 
 

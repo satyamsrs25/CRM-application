@@ -21,6 +21,8 @@ import TasksPage from "./TasksPage";
 import TransferRequestsPage from "./TransferRequests";
 import AnalyticsPage from "./Analytics";
 import ManageAccess, { ChangePassword, MyProfile } from "./UsersPage";
+import ActivityLogPage from "./ActivityLogPage";
+import { ACTIVITY_LOG_PATH, canSeeActivityLog, OLD_ACTIVITY_ROUTES } from "./activityLog.js";
 import { can, canManageAccess } from "./permissions";
 import { Icon } from "./ui";
 import { useWorkspace } from "./useWorkspace";
@@ -279,13 +281,17 @@ function Workspace({ user, onLogout, onSwitchAccount, onUserChanged }) {
     addEventListener("hashchange", onHash);
     return () => removeEventListener("hashchange", onHash);
   }, []);
+  // older Activity Log addresses (it used to be a Manage Access tab): bookmarks open the Activity Log page
+  useEffect(() => {
+    if (OLD_ACTIVITY_ROUTES.includes(section)) window.location.replace(`#${ACTIVITY_LOG_PATH}`);
+  }, [section]);
   useEffect(() => {
     if (!toast) return;
     const t = setTimeout(() => setToast(""), 4000);
     return () => clearTimeout(t);
   }, [toast]);
   useEffect(() => {
-    const titles = { home: "Home", leads: "Leads", opportunities: "Opportunities", tasks: "Tasks", accounts: "Accounts", contacts: "Contacts", campaigns: "Email Campaigns", users: "Manage Access", permissions: "Manage Access", activity: "Manage Access", assistant: "AI Assistant" };
+    const titles = { home: "Home", leads: "Leads", opportunities: "Opportunities", tasks: "Tasks", accounts: "Accounts", contacts: "Contacts", campaigns: "Email Campaigns", users: "Manage Access", permissions: "Manage Access", "activity-log": "Activity Log", assistant: "AI Assistant" };
     document.title = `${titles[section] || "SalesTrack"} | SalesTrack`;
   }, [section]);
 
@@ -382,8 +388,19 @@ function Workspace({ user, onLogout, onSwitchAccount, onUserChanged }) {
     ) : (
       <ListView key={route} collection="contacts" data={data} user={user} openNew={openNew} setModal={setModal} query={query} />
     );
-  else if (["users", "permissions", "activity", "team-activity"].includes(section) && canManageAccess(user))
+  else if (["users", "permissions"].includes(section) && canManageAccess(user))
     page = <ManageAccess tab={section === "users" ? "people" : section} user={user} data={data} reload={reload} notify={notify} onSelfChanged={onUserChanged} />;
+  else if (section === "activity-log" && canSeeActivityLog(user)) page = <ActivityLogPage key={route} user={user} />;
+  else if (section === "activity-log")
+    page = (
+      <div className="page">
+        <section className="card pad" role="alert">
+          <h2>Activity Log</h2>
+          <p>Only the Admin and Managers can see the Activity Log.</p>
+          <a href="#/">Back to Home</a>
+        </section>
+      </div>
+    );
   else if (section === "assistant") page = <AssistantPage user={user} reload={reload} />;
   else if (section === "transfer-requests") page = <TransferRequestsPage key={query} user={user} reload={reload} query={query} />;
   else if (section === "analytics") page = <AnalyticsPage user={user} query={query} />;

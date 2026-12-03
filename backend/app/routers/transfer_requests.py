@@ -127,7 +127,7 @@ def request_transfer(lead_id: int, data: schemas.TransferRequestCreate, db: Sess
                "Approve or reject it under Leads > Transfer Requests.",
                link=f"/transfer-requests?request={request.id}", category="assignment")
     log_activity(db, me.id, "Lead transfer requested", lead.name,
-                 f"Owner: {lead.owner.full_name if lead.owner else '-'} • Reason: {request.reason}")
+                 f"Owner: {lead.owner.full_name if lead.owner else '-'} • Reason: {request.reason}", record=("lead", lead.id))
     db.commit()
     db.refresh(request)
     return request_out(db, request)
@@ -187,7 +187,8 @@ def request_pool_lead(db: Session, lead_id: int, data: schemas.TransferRequestCr
                f'{requester.full_name} asked for lead "{lead.name}" ({lead.company or "no company"}) from the '
                f"Unassigned Pool.\nReason: {request.reason}\nApprove or reject it under Leads > Transfer Requests.",
                link=f"/transfer-requests?request={request.id}", category="assignment")
-    log_activity(db, me.id, "Lead requested from the Unassigned Pool", lead.name, f"Reason: {request.reason}")
+    log_activity(db, me.id, "Lead requested from the Unassigned Pool", lead.name, f"Reason: {request.reason}",
+                 record=("lead", lead.id))
     db.commit()
     db.refresh(request)
     return request_out(db, request) | pool_routing(db, requester)
@@ -386,7 +387,8 @@ def approve_one(db: Session, request_id: int, note: str | None) -> LeadTransferR
         notify(db, other.requested_by_id, "Lead transfer request rejected",
                f'Your request for lead "{lead.name}" was closed: it was transferred to {request.requested_by.full_name}.',
                link="/transfer-requests", category="assignment")
-    log_activity(db, me.id, "Lead transfer approved", lead.name, f"To: {request.requested_by.full_name}")
+    log_activity(db, me.id, "Lead transfer approved", lead.name, f"To: {request.requested_by.full_name}",
+                 record=("lead", lead.id))
     return request
 
 
@@ -408,7 +410,8 @@ def approve_pool_request(db: Session, request: LeadTransferRequest, lead: Lead, 
     if request.decision_note:
         text += f" • {request.decision_note}"
     assign_from_pool(db, lead, target, me.id, text[:300], request=request)
-    log_activity(db, me.id, "Lead request approved", lead.name, f"From the Unassigned Pool to {target.full_name}")
+    log_activity(db, me.id, "Lead request approved", lead.name, f"From the Unassigned Pool to {target.full_name}",
+                 record=("lead", lead.id))
 
 
 REJECT_REASON_REQUIRED = "Say why the request is rejected"

@@ -5773,6 +5773,46 @@ a.email-off {
 .activity-scope {
   margin: 16px 0 0;
 }
+/* the Activity Log page (ActivityLogPage.jsx): heading with Refresh, the time-zone note, and narrow screens */
+.activity-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.activity-header .sf-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.activity-zone {
+  margin: 8px 0 10px;
+}
+.activity-page .alert .sf-button {
+  margin-left: auto;
+}
+.activity-page .activity-table a {
+  font-weight: 600;
+}
+@media (max-width: 760px) {
+  .activity-page {
+    padding: 16px 14px 20px;
+  }
+  .activity-page .log-tabs {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding-bottom: 4px;
+  }
+  .activity-page .log-tab {
+    flex: 0 0 auto;
+  }
+  .activity-page .activity-filters > * {
+    flex: 1 1 100%;
+    min-width: 0;
+    max-width: 100%;
+  }
+}
 .log-tabs {
   display: flex;
   flex-wrap: wrap;

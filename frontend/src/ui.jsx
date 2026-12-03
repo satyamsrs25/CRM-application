@@ -87,6 +87,7 @@ const glyphs = {
   campaign: "M3 6h18v12H3Zm0 0 9 7 9-7",
   assistant: "M10 3 11.8 8.2 17 10l-5.2 1.8L10 17l-1.8-5.2L3 10l5.2-1.8Zm8 10 .9 2.1 2.1.9-2.1.9L18 21l-.9-2.1L15 18l2.1-.9Z",
   outcome: "M8 4h8v5a4 4 0 0 1-8 0ZM8 6H5c0 2.5 1.3 4 3.3 4.2M16 6h3c0 2.5-1.3 4-3.3 4.2M12 13v4M8.5 20h7M10 17h4",
+  activity: "M3.5 12a8.5 8.5 0 1 0 2.5-6M3.5 4v4.5H8M12 7.5V12l3 2",
 };
 const tileColor = {
   lead: "#f88962",
@@ -101,6 +102,7 @@ const tileColor = {
   assistant: "#7f56d9",
   outcome: "#e2a400",
   campaign: "#0b827c",
+  activity: "#0d9dda",
 };
 const typeKey = {
   Lead: "lead",
