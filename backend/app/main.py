@@ -7,6 +7,7 @@ Docs:  http://localhost:8000/docs   (Docker: http://localhost:8001/docs)
 import asyncio
 import logging
 import os
+import time
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException
@@ -16,14 +17,15 @@ from sqlalchemy.orm import Session
 
 from app.constants import LEAD_SOURCES, LEAD_STAGES, LEAD_START, OPPORTUNITY_STAGES
 from app.database import Base, SessionLocal, engine, get_db
-from app import mailer, scheduler, schemas
+from app import logs, mailer, scheduler, schemas
 from app.security import authenticate, ensure_default_admin, require_admin
 from app.routers import (accounts, activity, analytics, assistant, attachments, auth, campaigns, deleted_leads, emails,
                          home, lead_enrichment, lead_files, leads, opportunities, opportunity_files, saved_views,
                          tasks, transfer_requests, user_files)
 from app import campaigns as campaign_sender
 
-logging.basicConfig(level=logging.INFO, format="%(levelname)s:     %(name)s - %(message)s")
+logs.configure()  # one format, request IDs and redaction for every log line (app/logs.py, docs/logging.md)
+log = logging.getLogger("crm.startup")
 
 
 def upgrade_database() -> None:
@@ -297,31 +299,48 @@ def upgrade_database() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    started = time.monotonic()
+    backend = engine.url.get_backend_name()  # never the address or its password
+    log.info("startup database=%s log_level=%s", backend, logs.level())
     # With PostgreSQL the tables come from database/schema.sql. Only the local SQLite fallback creates them here.
-    if engine.url.get_backend_name() == "sqlite":
-        Base.metadata.create_all(bind=engine)
-    else:
-        upgrade_database()
-    with SessionLocal() as db:
-        ensure_default_admin(db)  # first start: the Admin who adds everyone else
+    step = "create_tables" if backend == "sqlite" else "database_upgrade"
+    try:
+        if backend == "sqlite":
+            Base.metadata.create_all(bind=engine)
+        else:
+            upgrade_database()
+        step = "default_admin"
+        with SessionLocal() as db:
+            ensure_default_admin(db)  # first start: the Admin who adds everyone else
+    except Exception:
+        log.exception("startup failed step=%s database=%s", step, backend)
+        raise
     # Task reminders and overdue alerts (set CHECK_INTERVAL_SECONDS=0 to turn off)
     # and the email campaign sender (both off with CHECK_INTERVAL_SECONDS=0)
     loops = []
-    if int(os.getenv("CHECK_INTERVAL_SECONDS", "60")) > 0:
+    interval = int(os.getenv("CHECK_INTERVAL_SECONDS", "60"))
+    if interval > 0:
         loops = [asyncio.create_task(scheduler.loop(SessionLocal)), asyncio.create_task(campaign_sender.loop(SessionLocal))]
+    log.info("startup complete duration_ms=%d background_jobs=%s", (time.monotonic() - started) * 1000,
+             "reminders,campaigns" if loops else "off")
     yield
+    log.info("shutdown")
     for task in loops:
         task.cancel()
 
 
 app = FastAPI(title="CRM API", version="1.0.0", lifespan=lifespan)
 
+# A request ID and one log line per request, and a safe answer to an unexpected error (app/logs.py). Added first, so
+# the CORS layer below also wraps that answer.
+app.add_middleware(logs.RequestLogMiddleware)
 # Allow the React app to call this API
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[os.getenv("FRONTEND_URL", "http://localhost:5173"), "http://localhost:3000", "http://localhost:5173"],
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Request-ID"],
 )
 
 # Login is open; every other API needs the token from login (see app/security.py)

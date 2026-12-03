@@ -252,6 +252,8 @@ def retry_seconds(response: httpx.Response) -> int:
 async def call_apollo(url: str) -> dict:
     # Apollo gets LinkedIn's own host (www.); the CRM saves https://linkedin.com/in/...
     body = {"linkedin_url": url.replace("://linkedin.com/", "://www.linkedin.com/", 1)}
+    started = time.monotonic()
+    elapsed = lambda: (time.monotonic() - started) * 1000  # noqa: E731
     try:
         async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=False) as client:
             response = await client.post(
@@ -259,10 +261,10 @@ async def call_apollo(url: str) -> dict:
                 headers={"x-api-key": api_key(), "Cache-Control": "no-cache", "accept": "application/json"},
             )
     except httpx.TimeoutException:
-        log.warning("Apollo lookup timed out")
+        log.warning("Apollo lookup timed out elapsed_ms=%d", elapsed())
         raise HTTPException(504, "Apollo took too long to answer. Try again.") from None
-    except httpx.HTTPError:
-        log.warning("Apollo could not be reached")
+    except httpx.HTTPError as exc:
+        log.warning("Apollo could not be reached elapsed_ms=%d error=%s", elapsed(), exc.__class__.__name__)
         raise HTTPException(502, "Apollo can't be reached right now. Try again later.") from None
     if response.status_code == 200:
         try:
@@ -274,7 +276,7 @@ async def call_apollo(url: str) -> dict:
             raise HTTPException(502, "Apollo returned an unexpected answer. Try again later.")
         return data
     code = error_code(response)
-    log.warning("Apollo lookup failed: HTTP %s %s", response.status_code, code)
+    log.warning("Apollo lookup failed: HTTP %s %s elapsed_ms=%d", response.status_code, code, elapsed())
     if response.status_code == 401:
         raise HTTPException(502, "Apollo rejected the server's API key. Ask your administrator to check APOLLO_API_KEY.")
     if response.status_code == 402 or "CREDIT" in code:
@@ -323,7 +325,8 @@ async def enrich(user_id: int, url: str) -> dict:
         if saved and time.monotonic() - saved[0] < CACHE_SECONDS:
             return {**saved[1], "cached": True}
         check_rate(user_id)
+        started = time.monotonic()
         result = outcome(await call_apollo(url), url)
-        log.info("Apollo lookup: %s", result["status"])
+        log.info("Apollo lookup: %s elapsed_ms=%d", result["status"], (time.monotonic() - started) * 1000)
         remember(key, result)
     return {**result, "cached": False}

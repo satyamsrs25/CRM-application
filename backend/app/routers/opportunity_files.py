@@ -8,6 +8,7 @@ account) are skipped. No automatic tasks, emails or per-row notifications.
 """
 import csv
 import io
+import logging
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 
@@ -16,6 +17,7 @@ from fastapi.responses import Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
+from app import logs
 from app.constants import CURRENCIES, DEFAULT_CURRENCY, OPPORTUNITY_OPEN_STAGES, OPPORTUNITY_STAGES, STAGE_PROBABILITY
 from app.database import get_db
 from app.models import Account, Contact, Opportunity, StageHistory, User
@@ -25,6 +27,7 @@ from app.security import owner_for_new, require, visible
 from app.services import log_activity, notify, notify_data_owners, website_host
 
 router = APIRouter(prefix="/api/opportunities", tags=["Opportunities: upload and download"])
+log = logging.getLogger("crm.files")
 
 COLUMNS = {
     "name": ("opportunityname", "opportunity", "dealname", "deal", "name"),
@@ -185,6 +188,7 @@ async def import_opportunities(
         "created": 0, "accounts_created": 0,
     }
     if dry_run or not keep:
+        logs.upload_summary(log, "opportunity_upload", result, dry_run)
         return result
     contacts = {c.email.lower(): c for c in db.scalars(select(Contact).where(Contact.email.is_not(None))).all()}
     note = f"Uploaded from {file.filename}"
@@ -226,6 +230,7 @@ async def import_opportunities(
                f"{me.full_name} uploaded {result['created']:,} opportunities and assigned them to you ({file.filename}).",
                link="/opportunities", category="assignment")
     db.commit()
+    logs.upload_summary(log, "opportunity_upload", result, dry_run)
     return result
 
 
@@ -310,6 +315,7 @@ def export_opportunities(
         book.save(out)
         body, media = out.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     what = f"{len(opps):,} {'opportunity' if len(opps) == 1 else 'opportunities'} ({label}{', mine only' if mine else ''})"
+    log.info("opportunity_download rows=%d mine_only=%s", len(opps), bool(mine))
     log_activity(db, me.id, "Opportunities downloaded", what, f"Reason: {reason} • {filename}")
     for admin_id in db.scalars(select(User.id).where(User.role == "Admin", User.is_active.is_(True), User.id != me.id)).all():
         notify(db, admin_id, "Opportunities downloaded", f"{me.full_name} downloaded {what}.\nReason: {reason}",

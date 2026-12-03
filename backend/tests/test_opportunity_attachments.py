@@ -449,9 +449,11 @@ def test_email_attachments_keep_their_own_rules(client):
     big = ("files", ("big.bin", b"0" * (10 * 1024 * 1024 + 1), "application/octet-stream"))
     assert client.post("/api/emails", data=base, files=[big]).status_code == 413  # and keep their 10 MB limit
     attachment = any_type.json()["attachments"][0]
+    download = client.get(f"/api/emails/attachments/{attachment['id']}")  # with the login header, as the app does
+    assert download.status_code == 200 and download.content == b"plain text"
     token = client.headers["Authorization"].split(" ", 1)[1]
     client.headers.pop("Authorization")
-    link = client.get(f"/api/emails/attachments/{attachment['id']}", params={"token": token})
-    assert link.status_code == 200 and link.content == b"plain text"  # email download links work as before
-    assert client.get(url(opp["id"]), params={"token": token}).status_code == 401  # attachments don't
+    # a login token in the address is never accepted (it would end up in browser history and server logs)
+    assert client.get(f"/api/emails/attachments/{attachment['id']}", params={"token": token}).status_code == 401
+    assert client.get(url(opp["id"]), params={"token": token}).status_code == 401
     assert stored_rows() == []

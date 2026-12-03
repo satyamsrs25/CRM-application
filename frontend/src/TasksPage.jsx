@@ -5,24 +5,12 @@ import { Icon, ObjectIcon, Pagination, usePaged } from "./ui";
 import { applyFilters, filterSummary, opts, ownerOptions, TASK_DUE_RANGES, Th, useFilters } from "./Filters";
 import { can } from "./permissions";
 import { PRIORITIES } from "./domain";
-import { isMyOpenTask, OVERDUE_SHORTCUT_FILTERS } from "./listHelpers";
+import { isMyOpenTask, OVERDUE_SHORTCUT_FILTERS, taskViews } from "./listHelpers";
 
 const todayKey = () => {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 };
-
-// The list view picker under the page title ("All Tasks ▾"), like the other list pages
-function taskViews(user, team) {
-  const mine = (t) => t.owner_id === user.id;
-  return [
-    ["All Tasks", () => true],
-    ["My Tasks", (t) => mine(t)],
-    ["Open Tasks", (t) => !t.completed],
-    ["Completed Tasks", (t) => t.completed],
-    ...(team ? [["My Open Tasks", (t) => mine(t) && !t.completed]] : []),
-  ];
-}
 
 // A select-all checkbox that also shows the "some selected" dash
 function Check({ checked, some = false, onChange, label }) {
@@ -42,7 +30,8 @@ export default function TasksPage({ data, user, toggleTask, openTask, setModal, 
     const task = data.tasks.find((t) => t.id === params.get("task"));
     if (task) setModal({ type: "task", record: task });
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
-  const views = taskViews(user, team);
+  // the list view picker under the page title ("All Tasks ▾"), like the other list pages (listHelpers.js taskViews)
+  const views = taskViews(user.id, team);
   const [view, setView] = useState("All Tasks");
   const [pickerOpen, setPickerOpen] = useState(false);
   const pickerRef = useRef(null);

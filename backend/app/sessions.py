@@ -27,6 +27,7 @@
 - A token made before sessions existed has no session id and is not accepted: everyone signs in again once.
 """
 import hashlib
+import logging
 import os
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -40,6 +41,8 @@ REPORT_EVERY_SECONDS = 15  # the app reports activity at most this often (fronte
 SYNC_MARGIN_SECONDS = 15  # time for a report to arrive
 SYNC_TOLERANCE_SECONDS = REPORT_EVERY_SECONDS + SYNC_MARGIN_SECONDS
 KEEP_ENDED_DAYS = 30  # ended and expired sessions are deleted this long after they expire
+
+log = logging.getLogger("crm.sessions")
 
 ENDED_IDLE = "idle"
 ENDED_LOGOUT = "logout"
@@ -102,10 +105,12 @@ def start(db: Session, user_id: int) -> str:
 
     now = now_utc()
     session_id = secrets.token_urlsafe(24)
-    db.add(UserSession(user_id=user_id, token_hash=_hash(session_id), created_at=now, last_active_at=now,
-                       expires_at=now + timedelta(hours=token_hours())))
+    row = UserSession(user_id=user_id, token_hash=_hash(session_id), created_at=now, last_active_at=now,
+                      expires_at=now + timedelta(hours=token_hours()))
+    db.add(row)
     db.execute(delete(UserSession).where(UserSession.expires_at < now - timedelta(days=KEEP_ENDED_DAYS)))
     db.flush()
+    log.info("session started user_id=%s session_id=%s", user_id, row.id)  # the row's number, never the token
     return make_token(user_id, session_id)
 
 
@@ -132,6 +137,7 @@ def ended_reason(row: UserSession | None, now: datetime | None = None) -> str | 
 def end(row: UserSession, reason: str) -> None:
     if row.ended_at is None:
         row.ended_at, row.end_reason = now_utc(), reason
+        log.info("session ended user_id=%s session_id=%s reason=%s", row.user_id, row.id, reason)
 
 
 def end_all(db: Session, user_id: int, reason: str, *, keep: int | None = None) -> int:
@@ -139,8 +145,11 @@ def end_all(db: Session, user_id: int, reason: str, *, keep: int | None = None) 
     query = update(UserSession).where(UserSession.user_id == user_id, UserSession.ended_at.is_(None))
     if keep is not None:
         query = query.where(UserSession.id != keep)
-    return db.execute(query.values(ended_at=now_utc(), end_reason=reason)
-                      .execution_options(synchronize_session=False)).rowcount or 0
+    ended = db.execute(query.values(ended_at=now_utc(), end_reason=reason)
+                       .execution_options(synchronize_session=False)).rowcount or 0
+    if ended:
+        log.info("sessions ended user_id=%s reason=%s count=%d", user_id, reason, ended)
+    return ended
 
 
 def touch(db: Session, row_id: int) -> bool:

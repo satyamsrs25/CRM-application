@@ -362,12 +362,33 @@ export function leadsEmptyMessage({ search, filtered, view, viewName }) {
   return { title: `No leads in ${viewName || "this list view"}`, text: "Choose another list view to see other leads." };
 }
 
+// Overdue, everywhere in the app: the server's one rule (backend/app/serializers.py task_out is_overdue, the same as
+// Home's overdue count and the daily overdue emails in app/scheduler.py): an Open task due before the start of today,
+// in the server's time zone. A task due today, whatever its time, isn't overdue yet; Done and Auto-closed tasks never
+// are. Every task has a due date (the database requires one); one without would never count.
+export const isOverdueTask = (task) => !task.completed && !!task.due_date && task.isOverdue === true;
+
 // Home > "You have N overdue tasks" and the Tasks page it opens use this one definition: your own tasks that are still
 // open and were due before today. The Tasks page shows them through a temporary view (Due Date: Overdue on your open
 // tasks) that is never saved, so the filters you chose yourself are still there afterwards.
 export const OVERDUE_SHORTCUT_FILTERS = { due: "overdue" };
 export const isMyOpenTask = (task, userId) => task.owner_id === userId && !task.completed;
 export const myOverdueTasks = (tasks, userId) => tasks.filter((t) => isMyOpenTask(t, userId) && t.isOverdue);
+
+// The Tasks page's list views (the "All Tasks" picker under the title), in order. Each only narrows the tasks this user
+// may already see (GET /api/tasks applies the role's access); the column filters, search and pages then apply to it.
+// team: the user sees the team's records (My Open Tasks is offered then).
+export function taskViews(userId, team) {
+  const mine = (t) => t.owner_id === userId;
+  return [
+    ["All Tasks", () => true],
+    ["My Tasks", (t) => mine(t)],
+    ["Open Tasks", (t) => !t.completed],
+    ["Completed Tasks", (t) => t.completed],
+    ...(team ? [["My Open Tasks", (t) => mine(t) && !t.completed]] : []),
+    ["Overdue Tasks", isOverdueTask],
+  ];
+}
 
 // Leads Kanban: every status column has its own page of cards (Previous / Next), all with the same cards-per-page
 // choice as the List page. Column pages belong to one board query (list view, filters, search, sort, cards per page):

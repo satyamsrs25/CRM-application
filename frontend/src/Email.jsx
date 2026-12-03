@@ -436,7 +436,17 @@ export function EmailItem({ email: initial }) {
   const [email, setEmail] = useState(initial);
   const [resending, setResending] = useState(false);
   const [resendError, setResendError] = useState("");
+  const [fileError, setFileError] = useState("");
   useEffect(() => setEmail(initial), [initial]);
+  // attachments are fetched with the login header and saved by the browser (no login token in a link)
+  const download = async (file) => {
+    setFileError("");
+    try {
+      await api.downloadEmailAttachment(file.id, file.filename);
+    } catch (err) {
+      setFileError(err.message);
+    }
+  };
   // An older entry saved when a draft was opened in Gmail / Outlook: the CRM never knew whether it was sent
   const handoff = ["Gmail", "Outlook"].includes(email.status);
   // A failed email can be sent again (same text and attachments), e.g. after the mail server is fixed
@@ -476,14 +486,15 @@ export function EmailItem({ email: initial }) {
                 {email.attachments.map((a) => (
                   <li key={a.id}>
                     <ObjectIcon type="note" size={20} />
-                    <a href={api.attachmentUrl(a.id)} download={a.filename}>
+                    <button type="button" className="link" onClick={() => download(a)}>
                       {a.filename}
-                    </a>
+                    </button>
                     <small>{size(a.size_bytes)}</small>
                   </li>
                 ))}
               </ul>
             )}
+            {fileError && <p className="form-error">{fileError}</p>}
           </div>
         )}
       </div>
