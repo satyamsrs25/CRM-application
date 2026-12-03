@@ -11,7 +11,7 @@ from app.models import Account, Contact, Lead, Note, Notification, Opportunity, 
 from app.scheduler import DEMO_TASKS
 from app.serializers import note_out
 from app.security import acting_user, acting_user_id, require_view, visible
-from app.services import get_or_404, touch_lead
+from app.services import get_or_404, log_activity, touch_lead
 
 router = APIRouter(prefix="/api", tags=["Notes, notifications and search"])
 
@@ -51,6 +51,9 @@ def add_note(data: schemas.NoteCreate, db: Session = Depends(get_db)):
     )
     db.add(note)
     touch_lead(db, note.lead_id)
+    # the note itself stays on the record: only that one was added
+    log_activity(db, acting_user_id(), "Note added", parent.name,
+                 record=("lead", note.lead_id) if note.lead_id else ("opportunity", note.opportunity_id))
     db.commit()
     db.refresh(note)
     return note_out(note)

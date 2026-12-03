@@ -14,6 +14,7 @@ from starlette.datastructures import UploadFile
 
 from app import schemas
 from app.constants import DEFAULT_CURRENCY, OPPORTUNITY_FLOW, OPPORTUNITY_OPEN_STAGES, OPPORTUNITY_STAGES, STAGE_PROBABILITY
+from app import audit
 from app.database import get_db
 from app.idle_reminders import idle_ids
 from app.security import (acting_user, acting_user_id, check_owner_change, owner_for_new,
@@ -166,7 +167,7 @@ def create_opportunity(data: schemas.OpportunityCreate, db: Session = Depends(ge
     stage_notice(db, kind="Opportunity", stage="Opportunity", record_name=opp.name, owner_id=owner_id, actor_id=me.id,
                  opportunity_id=opp.id, task=task, details=details,
                  title="Opportunity assigned to you" if owner_id != me.id else None)
-    log_activity(db, me.id, "Opportunity created", opp.name, " • ".join(details[:2]))
+    log_activity(db, me.id, "Opportunity created", opp.name, " • ".join(details[:2]), record=("opportunity", opp.id))
     db.commit()
     for record in (opp, account, contact):
         db.refresh(record)
@@ -202,6 +203,7 @@ def update_opportunity(opportunity_id: int, data: schemas.OpportunityUpdate, db:
         get_or_404(db, Contact, changes["primary_contact_id"], "Contact")
     if "owner_id" in changes:
         changes["owner_id"] = resolve_user_id(db, changes["owner_id"])
+    changed = audit.changed_fields(opp, changes)
     for field, value in changes.items():
         setattr(opp, field, value)
     if ("name" in changes or "primary_contact_id" in changes) and opp.stage in OPPORTUNITY_OPEN_STAGES:
@@ -218,9 +220,13 @@ def update_opportunity(opportunity_id: int, data: schemas.OpportunityUpdate, db:
                 f'{by.full_name if by else "Someone"} gave you opportunity "{opp.name}".',
                 *handover_lines(db, stage=opp.stage, tasks=tasks, opportunity_id=opp.id)]),
                 link=f"/opportunities/{opp.id}", category="assignment")
-        log_activity(db, actor, "Opportunity reassigned", opp.name, f"{len(tasks)} open task(s) moved")
+        log_activity(db, actor, "Opportunity reassigned", opp.name, f"{len(tasks)} open task(s) moved",
+                     record=("opportunity", opp.id))
     if "expected_close_date" in changes and opp.stage in OPPORTUNITY_OPEN_STAGES:
         schedule_close_date_task(db, opp)  # move the close-date reminder to the new date
+    if changed:
+        log_activity(db, actor, "Opportunity updated", opp.name, "Changed: " + ", ".join(changed),
+                     record=("opportunity", opp.id))
     db.commit()
     db.refresh(opp)
     return opportunity_out(opp)
@@ -254,6 +260,7 @@ def move_stage(db: Session, opp: Opportunity, data: schemas.OpportunityStageChan
     of the system follow-up), old follow-ups closed and the owner's notification (the caller saves). Moving forward
     can't skip a stage: a skipped one must be confirmed as already done (saved in the history)."""
     stage, note = data.stage, data.note
+    started_at = opp.stage
     check_stage_work(db, opp, stage, by)  # first: confirming skipped stages doesn't get round unfinished tasks
     if OPPORTUNITY_FLOW.index(stage) > OPPORTUNITY_FLOW.index(opp.stage):  # forward; going back is allowed
         opp.stage = confirm_skipped(db, flow=OPPORTUNITY_FLOW, current=opp.stage,
@@ -273,7 +280,10 @@ def move_stage(db: Session, opp: Opportunity, data: schemas.OpportunityStageChan
     opp.stage = stage
     opp.probability = STAGE_PROBABILITY[stage]
     record_stage_change(db, opportunity_id=opp.id, from_stage=old, to_stage=stage, changed_by_id=by, note=note)
-    auto_close_open_tasks(db, opportunity_id=opp.id, keep=(CLOSE_DATE_TASK,))  # the close-date reminder stays
+    closed = auto_close_open_tasks(db, opportunity_id=opp.id, keep=(CLOSE_DATE_TASK,))  # the close-date reminder stays
+    log_activity(db, by, "Opportunity stage changed", opp.name, " • ".join(x for x in (
+        f"{started_at} → {stage}" + (" (earlier stages confirmed as done)" if old != started_at else ""),
+        f"{closed} open task(s) closed automatically" if closed else None) if x), record=("opportunity", opp.id))
     task = add_stage_task(db, data.task, owner_id=task_owner, record_owner_id=opp.owner_id, actor_id=by,
                           opportunity_id=opp.id)
     stage_notice(
@@ -377,6 +387,10 @@ async def save_files(db: Session, opp: Opportunity, stage: str, checked: list, b
             opportunity_id=opp.id, stage=stage, filename=filename, content_type=content_type,
             size_bytes=len(content), data=content, uploaded_by_id=by,
         ))
+    if checked:
+        log_activity(db, by, "Files attached", opp.name,
+                     f"{len(checked)} file(s) with stage {stage}: " + audit.name_list([f for _, f, _ in checked]),
+                     record=("opportunity", opp.id))
 
 
 @router.post("/{opportunity_id}/stage-with-files", response_model=schemas.OpportunityDetail,
@@ -442,7 +456,10 @@ def close_won(db: Session, opp: Opportunity, data: schemas.MarkWon, final_value:
     opp.final_value = final_value
     opp.closed_at = now()
     record_stage_change(db, opportunity_id=opp.id, from_stage=old, to_stage="Won", changed_by_id=by, note=data.note)
-    auto_close_open_tasks(db, opportunity_id=opp.id)
+    closed = auto_close_open_tasks(db, opportunity_id=opp.id)
+    log_activity(db, by, "Opportunity won", opp.name,
+                 f"{old} → Won • Final amount: {opp.currency or DEFAULT_CURRENCY} {final_value:,.2f}"
+                 + (f" • {closed} open task(s) closed automatically" if closed else ""), record=("opportunity", opp.id))
     add_stage_task(db, data.task, owner_id=task_owner, record_owner_id=opp.owner_id, actor_id=by,
                    opportunity_id=opp.id)
     # in the deal's own currency (it was always written in dollars)
@@ -509,7 +526,10 @@ def close_lost(db: Session, opp: Opportunity, lost_reason: str, lost_notes: str,
     opp.lost_notes = lost_notes
     opp.closed_at = now()
     record_stage_change(db, opportunity_id=opp.id, from_stage=old, to_stage="Lost", changed_by_id=by, note=lost_notes)
-    auto_close_open_tasks(db, opportunity_id=opp.id)
+    closed = auto_close_open_tasks(db, opportunity_id=opp.id)
+    log_activity(db, by, "Opportunity lost", opp.name,
+                 f"{old} → Lost • Reason: {lost_reason}" + (f" • {closed} open task(s) closed automatically"
+                                                           if closed else ""), record=("opportunity", opp.id))
     details = [f"Lost at stage: {old}", f"Reason: {lost_reason}", f"Notes: {lost_notes}"]
     stage_notice(db, kind="Opportunity", stage="Lost", record_name=opp.name, owner_id=opp.owner_id,
                  actor_id=by, opportunity_id=opp.id, details=details)
@@ -568,7 +588,8 @@ def bulk_transfer(data: schemas.BulkOpportunityTransfer, db: Session = Depends(g
             db.flush()
             reassign_system_tasks(db, target.id, opportunity_id=opp.id, previous_owner_id=previous_owner)
             log_activity(db, me.id, "Opportunity reassigned", opp.name,
-                         f"New owner: {target.full_name} (bulk)" + (f" • Note: {data.note}" if data.note else ""))
+                         f"New owner: {target.full_name} (bulk)" + (f" • Note: {data.note}" if data.note else ""),
+                         record=("opportunity", opp.id))
             moved.append({"id": opp.id, "name": opp.name})
         except HTTPException as exc:
             skipped.append(_skipped(opp_id, opp, exc))
@@ -577,6 +598,9 @@ def bulk_transfer(data: schemas.BulkOpportunityTransfer, db: Session = Depends(g
         notify(db, target.id, "Opportunities assigned to you",
                f"{me.full_name} gave you {len(moved)} opportunit{'ies' if len(moved) != 1 else 'y'}: {names}."
                + (f"\nNote: {data.note}" if data.note else ""), link="/opportunities", category="assignment")
+    if moved:
+        log_activity(db, me.id, "Opportunities transferred", f"{len(moved)} of {len(moved) + len(skipped)} opportunities",
+                     audit.bulk_details([m["name"] for m in moved], skipped, f"To {target.full_name}"))
     db.commit()
     return {"transferred": len(moved), "to": target.full_name, "moved": moved, "skipped": skipped}
 
@@ -597,6 +621,9 @@ def bulk_lost(data: schemas.BulkOpportunityLost, db: Session = Depends(get_db)):
             closed.append({"id": opp.id, "name": opp.name})
         except HTTPException as exc:
             skipped.append(_skipped(opp_id, opp, exc))
+    if closed:
+        log_activity(db, by, "Opportunities marked Lost", f"{len(closed)} of {len(closed) + len(skipped)} opportunities",
+                     audit.bulk_details([c["name"] for c in closed], skipped, f"Reason: {data.lost_reason}"))
     db.commit()
     return {"closed": len(closed), "lost": closed, "skipped": skipped}
 

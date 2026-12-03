@@ -16,10 +16,10 @@ from time import monotonic
 
 import bcrypt
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session, selectinload
 
-from app import login_lockout, mailer, password_links, passwords, schemas, sessions
+from app import audit, login_lockout, mailer, password_links, passwords, schemas, sessions
 from app.constants import LEAD_OPEN_STAGES, OPPORTUNITY_OPEN_STAGES
 from app.database import get_db
 from app.models import Account, Contact, Lead, LeadTransfer, Opportunity, Task, User
@@ -565,102 +565,124 @@ def set_permission(data: schemas.PermissionChange, db: Session = Depends(get_db)
 # ---------- activity log (Admin) and Team Activity (Manager) ----------
 
 # Tabs of the Activity Log. An action's tab comes from its name (see category_of).
-ACTIVITY_CATEGORIES = {
-    "access": "Users & Access",
-    "data": "Uploads & Downloads",
-    "transfers": "Lead / Opportunity Transfers",
-    "ai": "AI Assistant",
-    "records": "Records & Emails",
-}
-ACCESS_ACTIONS = ("User added", "User details changed", "User activated", "User deactivated", "Role changed",
-                  "Password reset", "Permission changed", "Team access given", "Team access removed", "Users uploaded",
-                  "Manager changed")
-
-
-def category_of(action: str) -> str:
-    if action.startswith("AI Assistant"):
-        return "ai"
-    if action in ACCESS_ACTIONS:
-        return "access"
-    if action.endswith((" uploaded", " downloaded")):
-        return "data"
-    if action == "Records transferred" or action.endswith((" reassigned", " transferred")):
-        return "transfers"
-    return "records"
-
+# ---------- Activity Log (app/audit.py): the Admin and Managers only ----------
 
 def activity_scope(db: Session) -> set[int] | None:
-    """Whose activity the user may see: None = everyone (Admin); a Manager = themselves and their team."""
+    """Whose activity the user may see: None = everyone's; otherwise the actors whose lines are shown.
+    Only the Admin and Managers: a Salesperson is refused even with team visibility or Manage users.
+    The Admin (and a Manager the Admin has given Manage users) sees everyone's, System lines included. Other Managers
+    see their own and their team's activity (Salespeople reporting to them) when they may manage their team or see
+    team records, plus the automatic completion of their team's campaigns (audit.scope_condition); never the Admin's
+    lines or other System lines."""
     me = acting_user()
-    if me.can("manage_users"):
+    if me.role not in ("Admin", "Manager"):
+        raise HTTPException(status_code=403, detail="Only the Admin and Managers can see the Activity Log")
+    if me.role == "Admin" or me.can("manage_users"):
         return None
-    if me.role == "Manager" and (me.can("manage_team") or me.can("view_team_records")):
+    if me.can("manage_team") or me.can("view_team_records"):
         return team_ids(db, me.id) | {me.id}
-    raise HTTPException(status_code=403, detail="Only the Admin and Managers can see activity history")
+    raise HTTPException(status_code=403, detail="Only the Admin and Managers can see the Activity Log")
+
+
+def _day(value: str | None, label: str):
+    if not value:
+        return None
+    try:
+        return datetime.strptime(value, "%Y-%m-%d").date()
+    except ValueError:
+        raise HTTPException(status_code=422, detail=f"{label}: use a date like 2026-12-03") from None
+
+
+def _activity_filters(scope, *, actor_id=None, action=None, date_from=None, date_to=None, q=None) -> list:
+    """WHERE conditions (everything except the category), applied in SQL before counting and paging."""
+    conditions = []
+    if scope is not None:
+        conditions.append(audit.scope_condition(scope))
+    if actor_id is not None:
+        conditions.append(ActivityLog.actor_id.is_(None) if actor_id == 0 else ActivityLog.actor_id == actor_id)
+    if action:
+        conditions.append(ActivityLog.action == action)
+    start, end = audit.day_range(_day(date_from, "From"), _day(date_to, "To"))
+    if start is not None:
+        conditions.append(ActivityLog.created_at >= start)
+    if end is not None:
+        conditions.append(ActivityLog.created_at < end)
+    words = (q or "").strip()
+    if words:
+        like = "%" + words.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        actor_name = select(User.full_name).where(User.id == ActivityLog.actor_id).scalar_subquery()
+        matches = [ActivityLog.action.ilike(like, escape="\\"), ActivityLog.target.ilike(like, escape="\\"),
+                   ActivityLog.details.ilike(like, escape="\\"), actor_name.ilike(like, escape="\\")]
+        if "system".startswith(words.lower()):
+            matches.append(ActivityLog.actor_id.is_(None))
+        conditions.append(or_(*matches))
+    return conditions
+
+
+def _activity_row(row: ActivityLog, actor: str | None, links: dict) -> dict:
+    by = "System" if row.actor_id is None else (actor or "Former user")
+    return {"id": row.id, "at": audit.aware(row.created_at), "by": by, "by_id": row.actor_id, "action": row.action,
+            "category": audit.category_of(row.action), "target": row.target, "details": row.details,
+            "record_type": row.record_type,
+            "link": links.get((row.record_type, row.record_id)) if row.record_type else None}
 
 
 @protected.get("/activity")
 def activity_page(category: str | None = None, actor_id: int | None = None, action: str | None = None,
                   date_from: str | None = None, date_to: str | None = None, q: str | None = None,
                   page: int = 1, page_size: int = 25, db: Session = Depends(get_db)):
-    """Activity history with tabs, filters and pages.
-    Admin: everything (Manage Access > Activity Log). Manager: only their own and their team's activity
-    (Manage Access > Team Activity): the Admin's actions are never shown to Managers. Salespeople: no access."""
+    """The Activity Log page: newest first, with category tabs (and their counts), Done by (0 = System), action,
+    search and From / To days (in the business time zone, IST). Everything is filtered and counted in the database
+    before paging, so counts and pages cover every permitted line. Reading never changes anything."""
     scope = activity_scope(db)
-    query = select(ActivityLog).options(selectinload(ActivityLog.actor))
-    if scope is not None:
-        query = query.where(ActivityLog.actor_id.in_(scope))
-    rows = db.scalars(query.order_by(ActivityLog.created_at.desc(), ActivityLog.id.desc()).limit(5000)).all()
-    people = {}
-    for r in rows:
-        if r.actor:
-            people[r.actor.id] = r.actor.full_name
-    counts = {key: 0 for key in ACTIVITY_CATEGORIES}
-    for r in rows:
-        counts[category_of(r.action)] += 1
-
-    def keep(r) -> bool:
-        if category and category_of(r.action) != category:
-            return False
-        if actor_id and r.actor_id != actor_id:
-            return False
-        if action and r.action != action:
-            return False
-        day = r.created_at.date().isoformat() if r.created_at else ""
-        if date_from and day < date_from:
-            return False
-        if date_to and day > date_to:
-            return False
-        if q:
-            text_ = " ".join([r.actor.full_name if r.actor else "System", r.action, r.target, r.details or ""]).lower()
-            if q.strip().lower() not in text_:
-                return False
-        return True
-
-    shown = [r for r in rows if keep(r)]
+    if category and category not in audit.CATEGORIES:
+        raise HTTPException(status_code=422, detail="Unknown activity type")
+    conditions = _activity_filters(scope, actor_id=actor_id, action=action, date_from=date_from, date_to=date_to, q=q)
+    kind = audit.category_sql(ActivityLog.action)
+    counts = {key: 0 for key in audit.CATEGORIES}
+    for key, n in db.execute(select(kind, func.count()).where(*conditions).group_by(kind)).all():
+        counts[key] = n
+    total = counts[category] if category else sum(counts.values())
+    if category:
+        conditions.append(kind == category)
     page_size = min(max(page_size, 5), 100)
-    pages = max(1, -(-len(shown) // page_size))
+    pages = max(1, -(-total // page_size))
     page = min(max(page, 1), pages)
-    chunk = shown[(page - 1) * page_size: page * page_size]
-    actions = sorted({r.action for r in rows if not category or category_of(r.action) == category})
+    actor_name = select(User.full_name).where(User.id == ActivityLog.actor_id).scalar_subquery()
+    found = db.execute(select(ActivityLog, actor_name.label("actor")).where(*conditions)
+                       .order_by(ActivityLog.created_at.desc(), ActivityLog.id.desc())
+                       .offset((page - 1) * page_size).limit(page_size)).all()
+    links = audit.record_links(db, [(r.record_type, r.record_id) for r, _ in found if r.record_type], scope)
+    scoped = [audit.scope_condition(scope)] if scope is not None else []
+    action_query = select(ActivityLog.action).where(*scoped).distinct()
+    if category:
+        action_query = action_query.where(kind == category)
+    actor_ids = select(ActivityLog.actor_id).where(*scoped).distinct()
+    people = [{"id": i, "name": n} for i, n in db.execute(select(User.id, User.full_name).where(User.id.in_(actor_ids))
+                                                           .order_by(User.full_name)).all()]
+    if db.scalar(select(ActivityLog.id).where(ActivityLog.actor_id.is_(None), *scoped).limit(1)):  # System lines seen
+        people.append({"id": 0, "name": "System"})
+    zone_label = audit.display_zone()[1]
     return {
-        "rows": [{"id": r.id, "at": r.created_at, "by": r.actor.full_name if r.actor else "System", "by_id": r.actor_id,
-                  "action": r.action, "category": category_of(r.action), "target": r.target, "details": r.details}
-                 for r in chunk],
-        "total": len(shown), "page": page, "pages": pages, "page_size": page_size,
-        "counts": counts, "all": len(rows),
-        "categories": [{"key": k, "label": v} for k, v in ACTIVITY_CATEGORIES.items()],
-        "actions": actions,
-        "people": [{"id": i, "name": n} for i, n in sorted(people.items(), key=lambda x: x[1])],
+        "rows": [_activity_row(r, actor, links) for r, actor in found],
+        "total": total, "page": page, "pages": pages, "page_size": page_size,
+        "counts": counts, "all": sum(counts.values()),
+        "categories": [{"key": k, "label": v} for k, v in audit.CATEGORIES.items()],
+        "actions": sorted(db.scalars(action_query).all()),
+        "people": people,
         "scope": "all" if scope is None else "team",
+        "timezone": {"label": zone_label, "name": str(audit.display_zone()[0])},
     }
 
 
 @protected.get("/activity-log")
 def activity_log(limit: int = 300, db: Session = Depends(get_db)):
-    """Manage Access > Activity Log: who added or changed users, permissions and record owners. Newest first."""
-    require("manage_users")
-    rows = db.scalars(select(ActivityLog).order_by(ActivityLog.created_at.desc(), ActivityLog.id.desc())
-                      .limit(min(max(limit, 1), 1000))).all()
-    return [{"id": r.id, "at": r.created_at, "by": r.actor.full_name if r.actor else "System", "action": r.action,
-             "target": r.target, "details": r.details} for r in rows]
+    """The newest lines of the whole log (older screens and tools): as before, only for those who see everyone's
+    activity (the Admin, or a Manager given Manage users); never a Salesperson."""
+    if activity_scope(db) is not None:
+        raise HTTPException(status_code=403, detail="Only the Admin can see the whole Activity Log")
+    actor_name = select(User.full_name).where(User.id == ActivityLog.actor_id).scalar_subquery()
+    query = select(ActivityLog, actor_name.label("actor"))
+    found = db.execute(query.order_by(ActivityLog.created_at.desc(), ActivityLog.id.desc())
+                       .limit(min(max(limit, 1), 1000))).all()
+    return [_activity_row(r, actor, {}) for r, actor in found]

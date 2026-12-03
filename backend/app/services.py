@@ -673,9 +673,18 @@ def touch_lead(db: Session, lead_id: int | None) -> None:
         db.execute(update(Lead).where(Lead.id == lead_id, Lead.untouched.is_(True)).values(untouched=False))
 
 
-def log_activity(db: Session, actor_id: int | None, action: str, target: str, details: str | None = None) -> None:
-    """Adds a line to the Admin's Activity Log (saved with the rest of the request)."""
-    db.add(ActivityLog(actor_id=actor_id, action=action, target=target[:200], details=details))
+def log_activity(db: Session, actor_id: int | None, action: str, target: str, details: str | None = None, *,
+                 record: tuple[str, int] | None = None) -> None:
+    """Adds a line to the Activity Log (app/audit.py), saved with the rest of the request: a rolled-back change leaves
+    no line. actor_id None = System. record = ("lead", id) etc. links the line to the record where the viewer may
+    open it. Done through the AI Assistant: the details say so."""
+    from app.audit import mark_ai
+    record_type, record_id = record if record else (None, None)
+    details = mark_ai(details)
+    # created_at from the server clock like the other business timestamps (whole seconds, server-local time)
+    db.add(ActivityLog(actor_id=actor_id, action=action[:60], target=(target or "")[:200],
+                       details=details or None, record_type=record_type, record_id=record_id,
+                       created_at=now()))
 
 
 def notify_data_owners(db: Session, actor, owner_ids, title: str, what: str, reason: str) -> None:

@@ -78,9 +78,12 @@ CREATE TABLE activity_log (
   action     VARCHAR(60)  NOT NULL,
   target     VARCHAR(200) NOT NULL,
   details    TEXT,
-  created_at TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP
+  created_at TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  record_type VARCHAR(20),  -- the record the line is about (lead, opportunity, account, contact, task, campaign)
+  record_id   INT
 );
 CREATE INDEX idx_activity_log_created ON activity_log (created_at DESC);
+CREATE INDEX idx_activity_log_actor_created ON activity_log (actor_id, created_at DESC);
 
 -- 2. ACCOUNTS: customer companies
 CREATE TABLE accounts (

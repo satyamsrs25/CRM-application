@@ -748,156 +748,13 @@ function PeopleTab({ user, data, reload, notify, onSelfChanged }) {
   );
 }
 
-// Activity history in tabs (Users & Access, Uploads & Downloads, Transfers, AI Assistant, Records & Emails), with
-// filters and pages. Admin: everyone's (Activity Log). Manager: only their own team's (Team Activity).
-function ActivityTab({ team }) {
-  const [result, setResult] = useState(null);
-  const [error, setError] = useState("");
-  const [category, setCategory] = useState("");
-  const [person, setPerson] = useState("");
-  const [action, setAction] = useState("");
-  const [from, setFrom] = useState("");
-  const [to, setTo] = useState("");
-  const [query, setQuery] = useState("");
-  const [search, setSearch] = useState(""); // the query, applied a moment after typing stops
-  const [page, setPage] = useState(1);
-  const [size, setSize] = useState(25);
-  useEffect(() => {
-    const t = setTimeout(() => setSearch(query.trim()), 300);
-    return () => clearTimeout(t);
-  }, [query]);
-  useEffect(() => setPage(1), [category, person, action, from, to, search, size]);
-  useEffect(() => {
-    let stale = false;
-    api
-      .activity({ category, actor_id: person, action, date_from: from, date_to: to, q: search, page, page_size: size })
-      .then((r) => !stale && (setResult(r), setError("")))
-      .catch((err) => !stale && setError(err.message));
-    return () => {
-      stale = true;
-    };
-  }, [category, person, action, from, to, search, page, size]);
-  const counts = result?.counts || {};
-  const tabs = [{ key: "", label: "All", n: result?.all }, ...(result?.categories || []).map((c) => ({ ...c, n: counts[c.key] }))];
-  const filtered = person || action || from || to || search;
-  const clear = () => (setPerson(""), setAction(""), setFrom(""), setTo(""), setQuery(""));
-  const rows = result?.rows || [];
-  return (
-    <>
-      {team && (
-        <p className="field-hint activity-scope">
-          Activity of the Salespeople in your team (and your own). The Admin's actions are kept in the Admin's Activity Log.
-        </p>
-      )}
-      <div className="log-tabs" role="tablist" aria-label="Activity type">
-        {tabs.map((t) => (
-          <button
-            key={t.key || "all"}
-            role="tab"
-            aria-selected={category === t.key}
-            className={`log-tab ${category === t.key ? "on" : ""}`}
-            onClick={() => (setCategory(t.key), setAction(""))}
-          >
-            {t.label}
-            <b>{t.n ?? "–"}</b>
-          </button>
-        ))}
-      </div>
-      <div className="people-toolbar activity-filters">
-        <label className="search-field">
-          <Icon name="search" size={15} />
-          <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search by user, action or record" aria-label="Search activity" />
-        </label>
-        <select value={person} onChange={(e) => setPerson(e.target.value)} aria-label="Done by">
-          <option value="">Anyone</option>
-          {(result?.people || []).map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.name}
-            </option>
-          ))}
-        </select>
-        <select value={action} onChange={(e) => setAction(e.target.value)} aria-label="Action">
-          <option value="">Any action</option>
-          {(result?.actions || []).map((a) => (
-            <option key={a}>{a}</option>
-          ))}
-        </select>
-        <label className="date-range">
-          From <input type="date" value={from} max={to || undefined} onChange={(e) => setFrom(e.target.value)} aria-label="From date" />
-        </label>
-        <label className="date-range">
-          To <input type="date" value={to} min={from || undefined} onChange={(e) => setTo(e.target.value)} aria-label="To date" />
-        </label>
-        {filtered && (
-          <button className="sf-button small" onClick={clear}>
-            Clear filters
-          </button>
-        )}
-      </div>
-      {error && (
-        <div className="alert" role="alert">
-          <Icon name="warn" size={16} />
-          <span>{error}</span>
-        </div>
-      )}
-      <div className="table-scroll">
-        <table className="sf-table users-table activity-table">
-          <thead>
-            <tr>
-              <th>Date</th>
-              <th>Done By</th>
-              <th>Type</th>
-              <th>Action</th>
-              <th>Record</th>
-              <th>Details</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((r) => (
-              <tr key={r.id}>
-                <td className="nowrap">{dateTime(r.at)}</td>
-                <td>{r.by}</td>
-                <td>
-                  <span className={`activity-kind ${r.category}`}>
-                    {(result.categories.find((c) => c.key === r.category) || {}).label}
-                  </span>
-                </td>
-                <td>
-                  <b>{r.action}</b>
-                </td>
-                <td>{r.target}</td>
-                <td className="muted activity-details">{r.details || "—"}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-        {result === null && !error && <p className="table-empty">Loading…</p>}
-        {result && !rows.length && <p className="table-empty">{result.all ? "No activity matches." : "No activity yet."}</p>}
-      </div>
-      {result && (
-        <Pagination
-          page={result.page}
-          pages={result.pages}
-          size={size}
-          total={result.total}
-          start={(result.page - 1) * size}
-          setPage={setPage}
-          setSize={setSize}
-        />
-      )}
-    </>
-  );
-}
-
-// Manage Access page: People, Permissions, Activity Log (Admin) and Team Activity (Manager)
-// (#/users, #/permissions, #/activity, #/team-activity)
+// Manage Access page: People and Permissions (#/users, #/permissions). The Activity Log, for the Admin and for
+// Managers' team activity, is its own page (ActivityLogPage.jsx, #/activity-log).
 export default function ManageAccess({ tab = "people", user, data, reload, notify, onSelfChanged }) {
   const admin = can(user, "manage_users");
   const tabs = [
     ["people", "People", "#/users", true],
     ["permissions", "Permissions", "#/permissions", can(user, "manage_permissions")],
-    ["activity", "Activity Log", "#/activity", admin],
-    ["team-activity", "Team Activity", "#/team-activity", !admin && user.role === "Manager"],
   ].filter((t) => t[3]);
   const current = tabs.some((t) => t[0] === tab) ? tab : "people";
   return (
@@ -908,7 +765,7 @@ export default function ManageAccess({ tab = "people", user, data, reload, notif
           <p>
             {admin
               ? "Add users, set their record access, and choose what each role can do."
-              : "Add Salespeople to your team, set their record access, and see your team's activity."}
+              : "Add Salespeople to your team and set their record access. Your team's activity is in the Activity Log."}
           </p>
         </header>
         {tabs.length > 1 && (
@@ -922,8 +779,6 @@ export default function ManageAccess({ tab = "people", user, data, reload, notif
         )}
         {current === "people" && <PeopleTab user={user} data={data} reload={reload} notify={notify} onSelfChanged={onSelfChanged} />}
         {current === "permissions" && <PermissionsTab notify={notify} />}
-        {current === "activity" && <ActivityTab key="all" />}
-        {current === "team-activity" && <ActivityTab key="team" team />}
       </section>
     </div>
   );

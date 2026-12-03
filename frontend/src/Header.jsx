@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { BrandMark } from "./Login";
 import { can, canManageAccess } from "./permissions";
+import { canSeeActivityLog } from "./activityLog.js";
 import { Avatar, Icon, ObjectIcon } from "./ui";
 import { notificationTime, notificationTimeFull, shortNotification } from "./notificationText";
 
@@ -375,13 +376,14 @@ export function Sidebar({ section, data, user, collapsed }) {
           ...TABS,
           ...(can(user, "send_campaigns") || user.role === "Admin" ? [["campaigns", "Email Campaigns", "/campaigns", "campaign"]] : []),
           ...(canManageAccess(user) ? [["users", "Manage Access", "/users", "contact"]] : []),
+          ...(canSeeActivityLog(user) ? [["activity-log", "Activity Log", "/activity-log", "activity"]] : []),
         ].map(([key, label, path, icon]) => (
           <li key={key}>
             <a
               href={`#${path}`}
               className={
                 section === key ||
-                (key === "users" && ["permissions", "activity", "team-activity"].includes(section)) ||
+                (key === "users" && section === "permissions") ||
                 (key === "leads" && section === "transfer-requests") ||
                 (key === "home" && section === "analytics")
                   ? "active"

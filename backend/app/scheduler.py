@@ -22,7 +22,7 @@ from app import logs
 from app.constants import AUTO_TASKS, DEMO_PREP_TASK
 from app.models import Notification, Task
 from app.routers.deleted_leads import purge_expired
-from app.services import notify, now, record_link, start_of_today
+from app.services import log_activity, notify, now, record_link, start_of_today
 
 log = logging.getLogger("crm.scheduler")
 DEMO_TASKS = (AUTO_TASKS["Demo"][0], DEMO_PREP_TASK)  # reminded before the demo, silent once it has passed
@@ -61,6 +61,8 @@ def run_checks(db: Session) -> dict:
                task_id=task.id, link=record_link(lead_id=task.lead_id, opportunity_id=task.opportunity_id), kind="reminder")
         count += 1
     expired = purge_expired(db)
+    if expired:  # automatic: System
+        log_activity(db, None, "Deleted leads removed for good", f"{expired} lead(s)", "Kept 90 days in Deleted Leads")
     db.commit()
     if expired:
         log.info("Deleted Leads older than 90 days removed for good: %s", expired)

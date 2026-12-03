@@ -14,7 +14,8 @@ from app.constants import LEAD_OPEN_STAGES
 from app.models import Account, Contact, Email, Lead, Opportunity, Task
 from app.serializers import account_detail, account_out, contact_out
 from app.routers.lead_files import company_key
-from app.services import activity_of, get_or_404, resolve_user_id, website_host
+from app.security import acting_user_id
+from app.services import activity_of, get_or_404, log_activity, resolve_user_id, website_host
 
 router = APIRouter(prefix="/api", tags=["Accounts and contacts"])
 
@@ -104,6 +105,9 @@ def create_account(data: schemas.AccountCreate, db: Session = Depends(get_db)):
     matches.ensure_new_account(db, data.name, data.website, confirmed=data.confirm_new_company)
     account = Account(**data.model_dump(exclude={"owner_id", "confirm_new_company"}), owner_id=resolve_user_id(db, owner_for_new(data.owner_id)))
     db.add(account)
+    db.flush()
+    log_activity(db, acting_user_id(), "Account created", account.name,
+                 f"Industry: {account.industry}" if account.industry else None, record=("account", account.id))
     db.commit()
     db.refresh(account)
     return account_out(account)
@@ -228,6 +232,10 @@ def create_contact(data: schemas.ContactCreate, db: Session = Depends(get_db)):
     # contact's Region, saved as chosen (None when none was)
     contact = Contact(**data.model_dump(exclude={"owner_id"}), owner_id=resolve_user_id(db, owner_for_new(data.owner_id)))
     db.add(contact)
+    db.flush()
+    account = db.get(Account, contact.account_id) if contact.account_id else None
+    log_activity(db, acting_user_id(), "Contact created", contact.full_name,
+                 f"Account: {account.name}" if account else None, record=("contact", contact.id))
     db.commit()
     db.refresh(contact)
     return contact_out(contact)

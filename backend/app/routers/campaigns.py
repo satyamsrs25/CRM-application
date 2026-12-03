@@ -358,7 +358,7 @@ def create_campaign(data: CampaignIn, db: Session = Depends(get_db)):
     tracked = " and ".join(w for w, on in (("opens", data.track_opens), ("clicks", data.track_clicks)) if on)
     log_activity(db, me.id, "Campaign created", campaign.name,
                  f"{len(ok):,} people, sending {when} • {len(left_out):,} left out (unsubscribed, invalid or no email)"
-                 + (f" • tracking {tracked}" if tracked else ""))
+                 + (f" • tracking {tracked}" if tracked else ""), record=("campaign", campaign.id))
     db.commit()
     if due:
         engine.start_soon(SessionLocal)
@@ -505,7 +505,8 @@ def change(campaign_id: int, action: Literal["pause", "resume", "cancel"], db: S
         db.query(CampaignRecipient).filter(CampaignRecipient.campaign_id == campaign.id,
                                            CampaignRecipient.status == "Queued").update(
             {"status": "Cancelled"}, synchronize_session=False)
-    log_activity(db, me.id, f"Campaign {action}d", campaign.name)
+    log_activity(db, me.id, {"pause": "Campaign paused", "resume": "Campaign resumed", "cancel": "Campaign cancelled"}[action],
+                 campaign.name, record=("campaign", campaign.id))
     db.commit()
     return campaign_out(campaign, counts_of(db, [campaign.id])[campaign.id])
 

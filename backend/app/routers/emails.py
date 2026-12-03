@@ -20,7 +20,7 @@ from app import ai_email, draft_execution, email_options, mailer, schemas
 from app.database import get_db
 from app.models import Account, Contact, Email, EmailAttachment, Lead, Opportunity, User
 from app.security import acting_user, require, require_view
-from app.services import get_or_404, touch_lead
+from app.services import get_or_404, log_activity, touch_lead
 
 router = APIRouter(prefix="/api/emails", tags=["Emails"])
 
@@ -57,6 +57,15 @@ def email_out(e: Email) -> schemas.EmailOut:
     return schemas.EmailOut.model_validate(e).model_copy(
         update={"sent_by_name": e.sent_by.full_name if e.sent_by else None}
     )
+
+
+def email_record(email: Email) -> tuple[str, int] | None:
+    """The record an email belongs to, for its Activity Log line."""
+    for kind, value in (("lead", email.lead_id), ("opportunity", email.opportunity_id), ("contact", email.contact_id),
+                        ("account", email.account_id)):
+        if value:
+            return kind, value
+    return None
 
 
 @router.post("", response_model=schemas.EmailOut, status_code=status.HTTP_201_CREATED)
@@ -120,6 +129,10 @@ async def send_email(
     )
     db.add(email)
     touch_lead(db, email.lead_id)
+    db.flush()
+    log_activity(db, sender.id, "Email sent" if state == "Sent" else "Email not sent",
+                 f"{len(to_list) + len(cc_list)} recipient(s)",
+                 f"{len(attachments)} attachment(s)" if attachments else None, record=email_record(email))
     db.commit()
     db.refresh(email)
     return email_out(email)
@@ -189,6 +202,8 @@ def resend_email(email_id: int, db: Session = Depends(get_db)):
     email.status, email.error = ("Failed", error) if error else ("Sent", None)
     if not error:
         email.sent_at = func.now()
+    log_activity(db, acting_user().id, "Email resent" if not error else "Email resend failed", "Email", None,
+                 record=email_record(email))
     db.commit()
     db.refresh(email)
     return email_out(email)
