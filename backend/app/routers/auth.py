@@ -6,13 +6,16 @@ Passwords are stored as bcrypt hashes and must meet the password rule when set (
 server-side session (app/sessions.py) and returns a token the app sends on every request; after 3 incorrect passwords
 in a row, signing in with that address is paused for 5 minutes (app/login_lockout.py).
 """
+import asyncio
+import logging
 import os
 import re
 import secrets
 from datetime import datetime
+from time import monotonic
 
 import bcrypt
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, selectinload
 
@@ -25,6 +28,7 @@ from app.security import (PERMISSION_GROUPS, PERMISSIONS, ROLES, acting_user, de
                           role_permissions, user_permissions)
 from app.services import get_or_404, log_activity, notify
 
+log = logging.getLogger("crm.auth")
 router = APIRouter(prefix="/api", tags=["Login and users"])
 protected = APIRouter(prefix="/api", tags=["Login and users"], dependencies=[Depends(authenticate)])
 
@@ -75,20 +79,54 @@ NO_ACCOUNT_HASH = hash_password(secrets.token_urlsafe(16))
 
 # ---------- password links (no login needed): new user's "set your password", and Forgot password ----------
 
-FORGOT_SENT = ("A reset link is on its way to the email address registered to your account. "
-               "Check your inbox (and spam folder).")
+# The one answer for every valid address: it never says whether an account exists or that an email was sent.
+FORGOT_ANSWER = ("If this email address belongs to an active SalesTrack account, a link to reset the password will be "
+                 "sent to it. Check your inbox and spam folder in a few minutes.")
+
+
+def forgot_min_seconds() -> float:
+    """Every Forgot password answer waits this long (FORGOT_PASSWORD_MIN_SECONDS, default 0.5, at most 5): the same
+    short delay for every valid address. The account lookup, the link and the email run after the answer is sent
+    (forgot_password), so their duration never shows in the answer's timing; the delay only keeps answers uniform."""
+    try:
+        return min(max(float(os.getenv("FORGOT_PASSWORD_MIN_SECONDS", "0.5")), 0.0), 5.0)
+    except ValueError:
+        return 0.5
+
+
+async def _pause(seconds: float) -> None:
+    await asyncio.sleep(seconds)
+
+
+def _request_reset(db: Session, email: str) -> None:
+    """The work behind Forgot password, run after the answer has been sent: find the account, save a new link and
+    email it (MAIL_ASYNC=false sends it inside the commit, otherwise a mail thread does). A failure is logged with its
+    traceback; the person already has the same answer as everyone. Closes the session itself, whenever the request's
+    own dependency closes it."""
+    try:
+        outcome = password_links.request_reset(db, email)
+        db.commit()  # the email goes out after the commit (mailer outbox)
+        log.info("Password reset request: outcome=%s", outcome)  # never the address
+    except Exception:
+        db.rollback()
+        log.exception("Password reset request failed")
+    finally:
+        db.close()
 
 
 @router.post("/auth/forgot-password")
-def forgot_password(data: schemas.ForgotPassword, db: Session = Depends(get_db)):
-    """Emails a one-time reset link to an active user's registered address, or reports that no account was found."""
+async def forgot_password(data: schemas.ForgotPassword, background: BackgroundTasks, db: Session = Depends(get_db)):
+    """Emails a one-time reset link to an active user's registered address. A registered, unknown or deactivated
+    address gets the same answer (status, words and the same delay); only a malformed address is refused.
+    The answer is sent before the account is even looked up (a background task does the lookup, the link and the
+    email), so a slow database or mail server can't make an address with an account answer later."""
+    started = monotonic()
     email = data.email.strip().lower()
     if not EMAIL_RE.match(email):
         raise HTTPException(status_code=422, detail="Enter a valid email address")
-    if not password_links.request_reset(db, email):
-        raise HTTPException(status_code=404, detail="No active account is registered with this email address.")
-    db.commit()  # the email goes out after the commit (mailer outbox)
-    return {"message": FORGOT_SENT}
+    await _pause(max(0.0, forgot_min_seconds() - (monotonic() - started)))
+    background.add_task(_request_reset, db, email)  # runs once the answer has been sent
+    return {"message": FORGOT_ANSWER}
 
 
 @router.get("/auth/password-link/{token}")
@@ -96,6 +134,7 @@ def check_password_link(token: str, db: Session = Depends(get_db)):
     """The set-password page checks its link first, so an expired or used link says so before anything is typed."""
     row, problem = password_links.find(db, token)
     if problem:
+        log.info("password link refused reason=%s", password_links.problem_code(problem))
         raise HTTPException(status_code=410 if row is not None else 404, detail=problem)
     user = db.get(User, row.user_id)
     return {"purpose": row.purpose, "email": user.email, "full_name": user.full_name, "expires_at": row.expires_at}
@@ -107,11 +146,14 @@ def set_password(data: schemas.SetPassword, db: Session = Depends(get_db)):
     moment (only one is accepted); the user's other links stop working, and so does every session they had."""
     row, problem = password_links.find(db, data.token)
     if problem:
+        log.info("password link refused reason=%s", password_links.problem_code(problem))
         raise HTTPException(status_code=410 if row is not None else 404, detail=problem)
     strong_enough(data.password)  # a password that doesn't meet the rule leaves the link usable
     if not password_links.consume(db, row):  # another submission got it first, or it expired a moment ago
         db.rollback()
         _, problem = password_links.find(db, data.token)
+        log.info("password link refused reason=%s (used at the same moment)",
+                 password_links.problem_code(problem or password_links.LINK_USED))
         raise HTTPException(status_code=410, detail=problem or password_links.LINK_USED)
     user = db.get(User, row.user_id)
     user.password_hash = hash_password(data.password)
@@ -120,6 +162,7 @@ def set_password(data: schemas.SetPassword, db: Session = Depends(get_db)):
     log_activity(db, user.id, "Password set" if row.purpose == password_links.SETUP else "Password reset by user",
                  user.full_name, "from the emailed link" + (f"; {signed_out} signed-in session(s) ended" if signed_out else ""))
     db.commit()
+    log.info("password set from link purpose=%s user_id=%s sessions_ended=%d", row.purpose, user.id, signed_out)
     return {"message": "Your password was set. Sign in with your email and new password.", "email": user.email}
 
 
@@ -138,14 +181,18 @@ def login(data: schemas.LoginRequest, db: Session = Depends(get_db)):
     key = login_lockout.key(email)
     until = login_lockout.paused_until(db, key)
     if until:
+        log.info("sign-in refused reason=paused")
         raise _paused(until)
     user = db.scalar(select(User).where(func.lower(User.email) == email).order_by(User.id).limit(1))
     correct = check_password(data.password, user.password_hash if user else NO_ACCOUNT_HASH) and user is not None
     if not correct:
         failures, until = login_lockout.record_failure(db, key)
         db.commit()
+        account = f"user_id={user.id}" if user is not None else "account=none"  # never the address typed
         if until:
+            log.warning("sign-in paused after incorrect passwords %s failures=%d", account, failures)
             raise _paused(until)
+        log.info("sign-in refused reason=wrong_password %s failures=%d", account, failures)
         pause = int(login_lockout.PAUSE.total_seconds() // 60)
         last = (f" One more incorrect attempt will pause signing in to this account for {pause} minutes."
                 if failures == login_lockout.MAX_FAILURES - 1 else "")
@@ -153,10 +200,12 @@ def login(data: schemas.LoginRequest, db: Session = Depends(get_db)):
     until = login_lockout.paused_until(db, key, lock=True)  # paused by a parallel attempt while this was checked
     if until:
         db.rollback()
+        log.info("sign-in refused reason=paused user_id=%s", user.id)
         raise _paused(until)
     login_lockout.clear(db, key)
     if not user.is_active:
         db.commit()
+        log.info("sign-in refused reason=inactive user_id=%s", user.id)
         raise HTTPException(status_code=403, detail="This account is deactivated. Contact your Admin.")
     token = sessions.start(db, user.id)
     db.commit()
@@ -223,11 +272,13 @@ def change_my_password(data: schemas.PasswordChange, db: Session = Depends(get_d
     me = acting_user()
     user = db.get(User, me.id)
     if not check_password(data.current_password, user.password_hash):
+        log.info("password change refused reason=wrong_current_password user_id=%s", user.id)
         raise HTTPException(status_code=400, detail="Current password is wrong")
     user.password_hash = hash_password(strong_enough(data.new_password))
     password_links.cancel_unused(db, user.id)
     signed_out = sessions.end_all(db, user.id, sessions.ENDED_PASSWORD, keep=me.session_id)
     db.commit()
+    log.info("password changed user_id=%s other_sessions_ended=%d", user.id, signed_out)
     return {"message": "Password changed", "other_sessions_signed_out": signed_out}
 
 
@@ -390,6 +441,7 @@ def send_password_link(user_id: int, db: Session = Depends(get_db)):
     message = password_links.send_link_for(db, user)
     log_activity(db, me.id, "Password reset link sent" if reset else "Password setup link sent", user.full_name, user.email)
     db.commit()
+    log.info("password link sent purpose=%s user_id=%s by_user_id=%s", "reset" if reset else "setup", user.id, me.id)
     return {"message": message}
 
 

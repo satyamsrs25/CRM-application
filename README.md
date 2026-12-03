@@ -176,7 +176,7 @@ An open signal means an image request, and a click signal means a tracked-link r
 - Server-side sessions support logout and revocation. Resetting a password ends all sessions; Change Password keeps the current session and ends other sessions. Deactivation also revokes sessions.
 - Default inactivity behavior is a warning after 30 minutes, then a 60-second Continue Session countdown before sign-out. Tabs share activity; background polling does not count. The server also enforces expiry, with a short reporting tolerance and a default 12-hour maximum session lifetime.
 
-Forgot Password uses the address entered at sign-in. The current implementation reports when no active account matches; a generic-response policy remains a separate security-review item. This README does not claim that account existence is hidden.
+Forgot Password uses the address entered at sign-in. Every validly formatted address (registered, unknown or deactivated) gets the same answer, and only an active account's registered address receives a reset email, at most once a minute. The answer is sent before the account is looked up: the lookup, the new link and the email happen afterwards, so a slow database or mail server can't make an address with an account answer later. Every answer also waits the same short delay (`FORGOT_PASSWORD_MIN_SECONDS`, default 0.5 seconds).
 
 ## Getting started
 
@@ -228,6 +228,7 @@ See [.env.example](.env.example) for supported settings and [DEPLOY.md](DEPLOY.m
 | `ALLOWED_EMAIL_DOMAINS` | Domains permitted for new user accounts; separate from lead-email validation. |
 | `PASSWORD_SETUP_HOURS`, `PASSWORD_RESET_MINUTES` | Default setup lifetime 72 hours; reset lifetime capped at 60 minutes. |
 | `SESSION_IDLE_MINUTES`, `SESSION_WARNING_SECONDS` | Defaults 30 minutes and 60 seconds. `0` idle minutes disables the inactivity policy. |
+| `LOG_LEVEL`, `LOG_SLOW_REQUEST_MS` | Server log detail (default `INFO`) and the slow-request warning threshold (default 5000 ms). See [docs/logging.md](docs/logging.md) for viewing logs, request IDs and redaction. |
 | `CAMPAIGN_PER_MINUTE`, `CAMPAIGN_PER_DAY`, `CAMPAIGN_CHECK_DOMAINS` | Campaign pacing and mail-domain checks. |
 | `APOLLO_API_KEY` | Optional backend enrichment; matching lookups can consume Apollo credits. |
 | `OPENAI_*`, `OLLAMA_*`, `LLM_*`, `ASSISTANT_PROVIDER`, `EMAIL_DRAFT_MODE` | Optional AI providers; examples below. |
@@ -310,6 +311,7 @@ frontend/src/         React pages, UI helpers and frontend tests
 frontend/nginx.conf   Frontend serving and API proxy routes
 database/             PostgreSQL schema, views and optional seed scripts
 docs/screenshots/     Current README images using fictional scratch data
+docs/logging.md       Server logs: how to view them, request IDs, settings and known gaps
 docker-compose.yml    Database, API, frontend and test-mail services
 .env.example          Configuration template; keep real .env untracked
 DEPLOY.md             Deployment, transport, backup and HTTPS guidance

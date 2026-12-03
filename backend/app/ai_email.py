@@ -861,11 +861,15 @@ async def compatible_text(payload: dict, purpose: str) -> str:
                 response = await client.post(url, headers=headers, json={**body, "temperature": 0})
     except httpx.TimeoutException as exc:
         connect = isinstance(exc, httpx.ConnectTimeout)
+        log.warning("draft_provider provider=openai_compatible purpose=%s outcome=%s elapsed_ms=%d", purpose,
+                    "connect_timeout" if connect else "timeout", int((time.monotonic() - started) * 1000))
         detail = ("Cannot reach the model server (no answer in 10 seconds). Check that it is running and LLM_BASE_URL. "
                   "Your email is unchanged." if connect else
                   "AI drafting took too long. Your email is unchanged; please try again.")
         raise HTTPException(502 if connect else 504, detail) from None
-    except httpx.RequestError:
+    except httpx.RequestError as exc:
+        log.warning("draft_provider provider=openai_compatible purpose=%s outcome=unreachable error=%s elapsed_ms=%d",
+                    purpose, exc.__class__.__name__, int((time.monotonic() - started) * 1000))
         raise HTTPException(502, f"Cannot reach the model server at {base}. Check that it is running and LLM_BASE_URL. "
                                  "Your email is unchanged.") from None
     log.info("draft_provider provider=openai_compatible purpose=%s status=%s elapsed_ms=%d", purpose,
@@ -908,12 +912,19 @@ async def provider_text(endpoint: str, payload: dict, key: str, local: bool, pur
                 payload = {**payload, "options": {**payload.get("options", {}), "temperature": 0}}
                 response = await client.post(endpoint, json=payload)
     except httpx.ConnectTimeout:
+        log.warning("draft_provider provider=%s purpose=%s outcome=connect_timeout elapsed_ms=%d",
+                    "ollama" if local else "openai", purpose, int((time.monotonic() - started) * 1000))
         raise HTTPException(502, "Cannot reach the AI service (no answer in 10 seconds). Check that Ollama is running and "
                                  "OLLAMA_BASE_URL. Your email is unchanged." if local else
                                  "Cannot reach the AI service. Your email is unchanged; please try again.") from None
     except httpx.TimeoutException:
+        log.warning("draft_provider provider=%s purpose=%s outcome=timeout elapsed_ms=%d",
+                    "ollama" if local else "openai", purpose, int((time.monotonic() - started) * 1000))
         raise HTTPException(504, "AI drafting took too long. Your email is unchanged; please try again.") from None
-    except httpx.RequestError:
+    except httpx.RequestError as exc:
+        log.warning("draft_provider provider=%s purpose=%s outcome=unreachable error=%s elapsed_ms=%d",
+                    "ollama" if local else "openai", purpose, exc.__class__.__name__,
+                    int((time.monotonic() - started) * 1000))
         raise HTTPException(502, "Cannot reach the AI service. Your email is unchanged; please try again.") from None
     log.info("draft_provider provider=%s purpose=%s status=%s elapsed_ms=%d", "ollama" if local else "openai", purpose,
              response.status_code, int((time.monotonic() - started) * 1000))

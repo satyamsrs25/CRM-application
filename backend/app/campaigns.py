@@ -50,7 +50,7 @@ from html import escape
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app import mailer, tracking
+from app import logs, mailer, tracking
 from app.models import Campaign, CampaignRecipient, EmailAddress, Lead, User
 from app.security import may_campaign_to, user_permissions
 from app.services import log_activity, notify, now
@@ -488,8 +488,9 @@ def start_soon(session_factory) -> None:
             with session_factory() as db:
                 run(db)
         except Exception:  # the minute's round tries again
-            log.exception("Campaign round failed")
-    threading.Thread(target=work, daemon=True, name="crm-campaign-now").start()
+            log.exception("campaign round failed trigger=now")
+    # the request that made the campaign due shares its ID with this round (app/logs.py)
+    threading.Thread(target=logs.in_context(work), daemon=True, name="crm-campaign-now").start()
 
 
 def sent_last_24h(db: Session) -> int:
@@ -530,6 +531,7 @@ def run(db: Session, budget: int | None = None, pause_seconds: float | None = No
 
 
 def _run(db: Session, budget: int | None, pause_seconds: float | None) -> dict:
+    started = time.monotonic()
     current = now()
     for campaign in db.scalars(select(Campaign).where(Campaign.status == "Scheduled", Campaign.send_at <= current)).all():
         campaign.status, campaign.started_at = "Sending", current
@@ -609,7 +611,7 @@ def _run(db: Session, budget: int | None, pause_seconds: float | None) -> dict:
             row.attempts -= 1  # not this recipient's fault
             _pause_all(db, result.detail)
             db.commit()
-            log.warning("Campaigns paused: %s", result.detail)
+            log.warning("campaigns paused reason=%s", logs.redact(" ".join(str(result.detail).split()))[:200])
             return done | {"paused": result.detail}
         elif result.outcome == "retry" and row.attempts <= len(RETRY_AFTER):
             wait = max(RETRY_AFTER[row.attempts - 1], timedelta(seconds=result.wait))
@@ -627,7 +629,10 @@ def _run(db: Session, budget: int | None, pause_seconds: float | None) -> dict:
         _finish(db, db.get(Campaign, campaign_id))
     db.commit()
     if any(done.values()):
-        log.info("Campaign round: %s", done)
+        trouble = done["failed"] or done["retry"]
+        log.log(logging.WARNING if trouble else logging.INFO,
+                "campaign round sent=%d invalid=%d retry=%d failed=%d skipped=%d duration_ms=%d", done["sent"],
+                done["invalid"], done["retry"], done["failed"], done["skipped"], (time.monotonic() - started) * 1000)
     return done
 
 
@@ -653,13 +658,16 @@ async def loop(session_factory) -> None:
     """Runs a round every minute while the API is up (CAMPAIGN_INTERVAL_SECONDS)."""
     import asyncio
     interval = int(os.getenv("CAMPAIGN_INTERVAL_SECONDS", "60"))
+    failures = logs.FailureLog(log, "campaign_sender")
     while True:
-        try:
-            def work():
-                with session_factory() as db:
-                    tracking.purge(db)  # signals older than TRACKING_RETENTION_DAYS (at most once an hour)
-                    return run(db)
-            await asyncio.to_thread(work)
-        except Exception:  # keep the loop alive; the next round tries again
-            log.exception("Campaign round failed")
+        with logs.job_id("camp"):  # each round's lines share one ID
+            try:
+                def work():
+                    with session_factory() as db:
+                        tracking.purge(db)  # signals older than TRACKING_RETENTION_DAYS (at most once an hour)
+                        return run(db)
+                await asyncio.to_thread(work)
+                failures.succeeded()
+            except Exception as exc:  # keep the loop alive; the next round tries again
+                failures.failed(exc)
         await asyncio.sleep(interval)

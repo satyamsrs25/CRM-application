@@ -177,12 +177,12 @@ function ForgotPassword({ initialEmail = "", onBack }) {
       {sent ? (
         <>
           <p className="signin-password-help" role="status">{sent}</p>
-          <p className="signin-intro">The link works once and expires in 1 hour. Didn&apos;t get it? Wait a minute and try again.</p>
+          <p className="signin-intro">A reset link works once and expires in 1 hour. If nothing arrives, check the address and your spam folder, wait a minute and try again, or contact your administrator.</p>
           <button className="signin-submit" type="button" onClick={onBack}>Back to sign in</button>
         </>
       ) : (
         <>
-          <p className="signin-intro">{lockToSignInAddress ? "This reset is for the email address you entered on the sign-in page. To reset a different account, go back and enter that account's email first." : "Enter the exact email address registered to your account. We send a reset link only to that account's saved email. If you don't receive one, double-check the address and your spam folder."}</p>
+          <p className="signin-intro">{lockToSignInAddress ? "This reset is for the email address you entered on the sign-in page. To reset a different account, go back and enter that account's email first." : "Enter the email address you sign in with. If it belongs to an active account, a reset link is emailed to that account's registered address."}</p>
           <form className="signin-form" onSubmit={submit} aria-busy={busy} noValidate>
             {error && <div id="forgot-error" className="signin-error" role="alert">{error}</div>}
             <div className="signin-control">

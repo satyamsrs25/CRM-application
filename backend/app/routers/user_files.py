@@ -5,6 +5,7 @@ role of Salesperson, Manager or Admin (Salesperson when the column is empty). Ea
 email with a one-time link to set their own password (app/password_links.py). A Password column, if the file has one,
 is still saved but never emailed. Logged in the Activity Log.
 """
+import logging
 import secrets
 import string
 
@@ -12,7 +13,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app import password_links, passwords
+from app import logs, password_links, passwords
 from app.database import get_db
 from app.models import User
 from app.routers.auth import EMAIL_RE, allowed_domains, hash_password
@@ -21,6 +22,7 @@ from app.security import require_admin
 from app.services import log_activity
 
 router = APIRouter(prefix="/api/users", tags=["Login and users"])
+log = logging.getLogger("crm.files")
 
 MAX_FILE_BYTES = 5 * 1024 * 1024
 MAX_ROWS = 500
@@ -111,6 +113,7 @@ async def import_users(file: UploadFile = File(...), dry_run: bool = Form(True),
         "created": 0,
     }
     if dry_run or not ready:
+        logs.upload_summary(log, "user_upload", result, dry_run)
         return result
     for person in ready:
         password = person["password"]
@@ -125,4 +128,5 @@ async def import_users(file: UploadFile = File(...), dry_run: bool = Form(True),
                  f"{result['created']} created ({counts}) • {duplicates} already had an account or repeated"
                  f" • {result['invalid']} invalid rows")
     db.commit()
+    logs.upload_summary(log, "user_upload", result, dry_run)
     return result
