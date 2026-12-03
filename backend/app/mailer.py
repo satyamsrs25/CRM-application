@@ -38,6 +38,8 @@ from email.utils import formataddr
 from sqlalchemy import event
 from sqlalchemy.orm import Session
 
+from app import logs
+
 log = logging.getLogger("crm.mail")
 
 
@@ -122,8 +124,9 @@ def send(to: list[str], subject: str, body: str, *, cc: list[str] | None = None,
         return send_graph(to, subject, body, cc=cc or [], sender_name=sender_name, reply_to=reply_to,
                           attachments=attachments, html=html)
     if not cfg["host"]:
-        log.info("SMTP_HOST not set; email not sent: %s", subject)
+        log.info("email not sent: SMTP_HOST is not set recipients=%d", len(to) + len(cc or []))
         return None
+    started = time.monotonic()
     msg = EmailMessage()
     msg["From"] = formataddr((sender_name, cfg["sender"]))
     msg["To"] = ", ".join(to)
@@ -147,9 +150,12 @@ def send(to: list[str], subject: str, body: str, *, cc: list[str] | None = None,
             if cfg["user"]:
                 smtp.login(cfg["user"], cfg["password"])
             smtp.send_message(msg, to_addrs=envelope(to, cc))  # To and Cc: in the headers and the envelope
+        log.info("email sent transport=smtp recipients=%d duration_ms=%d", len(to) + len(cc or []),
+                 (time.monotonic() - started) * 1000)
         return None
     except (OSError, smtplib.SMTPException) as exc:
-        log.warning("Email not sent (%s): %s", subject, exc)
+        log.warning("email not sent transport=smtp recipients=%d duration_ms=%d error=%s", len(to) + len(cc or []),
+                    (time.monotonic() - started) * 1000, logs.error_text(exc))
         return str(exc) or exc.__class__.__name__
 
 
@@ -200,17 +206,20 @@ def send_graph(to: list[str], subject: str, body: str, *, cc: list[str], sender_
         "attachments": [{"@odata.type": "#microsoft.graph.fileAttachment", "name": n, "contentType": t,
                          "contentBytes": base64.b64encode(d).decode()} for n, t, d in attachments],
     }
+    started, count = time.monotonic(), len(to) + len(cc)
     try:
         _post_json(f"https://graph.microsoft.com/v1.0/users/{urllib.parse.quote(sender)}/sendMail",
                    json.dumps({"message": message, "saveToSentItems": True}).encode(),
                    {"Authorization": f"Bearer {graph_token()}", "Content-Type": "application/json"})
+        log.info("email sent transport=graph recipients=%d duration_ms=%d", count, (time.monotonic() - started) * 1000)
         return None
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode(errors="replace")[:300]
-        log.warning("Email not sent through Graph (%s): %s %s", subject, exc.code, detail)
+        log.warning("email not sent transport=graph recipients=%d status=%s detail=%s", count, exc.code,
+                    logs.redact(" ".join(detail.split()))[:200])
         return f"Outlook refused the email ({exc.code}): {detail}"
     except (OSError, KeyError, ValueError) as exc:
-        log.warning("Email not sent through Graph (%s): %s", subject, exc)
+        log.warning("email not sent transport=graph recipients=%d error=%s", count, logs.error_text(exc))
         return str(exc) or exc.__class__.__name__
 
 
@@ -343,7 +352,8 @@ def _send_outbox(session: Session) -> None:
     # Real mail servers can take a few seconds per email; send in the background so a click
     # (e.g. Mark Stage as Complete) returns at once. MAIL_ASYNC=false sends before returning (tests).
     if os.getenv("MAIL_ASYNC", "true").lower() == "true":
-        threading.Thread(target=_deliver, args=(messages,), daemon=True, name="crm-mail").start()
+        # the request's ID goes with the emails it sends (app/logs.py)
+        threading.Thread(target=logs.in_context(_deliver), args=(messages,), daemon=True, name="crm-mail").start()
     else:
         _deliver(messages)
 

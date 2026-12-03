@@ -1,0 +1,2 @@
+# shell scripts run inside Linux containers (frontend/tests/nginx-token-logging.sh): always LF
+*.sh text eol=lf

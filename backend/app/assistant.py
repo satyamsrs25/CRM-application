@@ -34,6 +34,7 @@ import json
 import logging
 import os
 import re
+import time
 from datetime import datetime
 from decimal import Decimal
 
@@ -866,10 +867,24 @@ def suggestions_for(model_items: list[str], tools_used: list[str], links: list[d
 
 
 def call_model(messages: list[dict]) -> dict:
-    """One Chat Completions call. Returns the assistant message (may contain tool_calls)."""
+    """One model call (Chat Completions, or Ollama's /api/chat). Returns the assistant message (may contain tool_calls).
+    Logs the provider, the outcome and the time taken; never the messages (prompts) or the reply."""
     cfg = settings()
-    if cfg["provider"] == "ollama":
-        return call_ollama(cfg, messages)
+    started = time.monotonic()
+    try:
+        reply = call_ollama(cfg, messages) if cfg["provider"] == "ollama" else call_chat(cfg, messages)
+    except HTTPException as exc:
+        cause = exc.__cause__.__class__.__name__ if exc.__cause__ is not None else "-"
+        log.warning("ai_call provider=%s purpose=assistant outcome=failed status=%s error=%s elapsed_ms=%d",
+                    cfg["provider"], exc.status_code, cause, (time.monotonic() - started) * 1000)
+        raise
+    log.info("ai_call provider=%s purpose=assistant outcome=ok tool_calls=%d elapsed_ms=%d", cfg["provider"],
+             len(reply.get("tool_calls") or []), (time.monotonic() - started) * 1000)
+    return reply
+
+
+def call_chat(cfg: dict, messages: list[dict]) -> dict:
+    """One Chat Completions call (OpenAI, or an OpenAI-compatible server)."""
     compatible = cfg["provider"] == "openai_compatible"
     tools = tools_for(acting_user())
     body = {"model": cfg["model"], "messages": messages, "temperature": 0.1}

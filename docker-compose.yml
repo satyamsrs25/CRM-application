@@ -81,9 +81,14 @@ services:
       # emailed password links (new users, Forgot password): how long each works. Links use APP_URL above.
       PASSWORD_SETUP_HOURS: ${PASSWORD_SETUP_HOURS:-72}
       PASSWORD_RESET_MINUTES: ${PASSWORD_RESET_MINUTES:-60}
+      # the same short delay (seconds) before every Forgot password answer; the account lookup and email run after it
+      FORGOT_PASSWORD_MIN_SECONDS: ${FORGOT_PASSWORD_MIN_SECONDS:-0.5}
       # automatic sign-out: a warning after this many minutes without activity (0 = off), then a countdown (seconds)
       SESSION_IDLE_MINUTES: ${SESSION_IDLE_MINUTES:-30}
       SESSION_WARNING_SECONDS: ${SESSION_WARNING_SECONDS:-60}
+      # server log detail: DEBUG, INFO (default), WARNING or ERROR (docs/logging.md)
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_SLOW_REQUEST_MS: ${LOG_SLOW_REQUEST_MS:-5000}
       # sample, openai, ollama or openai_compatible. Empty: with no OpenAI key, ollama if an Ollama model is set,
       # otherwise openai_compatible if LLM_BASE_URL is set; otherwise openai
       EMAIL_DRAFT_MODE: ${EMAIL_DRAFT_MODE:-}

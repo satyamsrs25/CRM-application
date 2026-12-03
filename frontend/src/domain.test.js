@@ -3,6 +3,7 @@ import "./notificationText.test.js"; // the bell: short text and the right "time
 import "./currencyConvert.test.js"; // Home > Dashboard: one currency for every amount
 import "./idleView.test.js"; // Leads and Opportunities > No Activity (3+ Days)
 import "./passwordLinks.test.js"; // Set your password and Forgot password
+import "./requestLogging.test.js"; // failed API requests in the browser console
 import "./idleSession.test.js"; // automatic sign-out after inactivity
 import "./campaignRefresh.test.js"; // a campaign page that refreshes itself
 import "./campaignSample.test.js"; // campaign starting example = backend copy

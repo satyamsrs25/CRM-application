@@ -11,6 +11,25 @@ export const setToken = (value) => {
   token = value || "";
 };
 const authHeaders = () => (token ? { Authorization: `Bearer ${token}` } : {});
+
+// A request that got no answer, or a server error (5xx), is written to the browser console only (never sent anywhere):
+// the method, the path without its query string or tokens, the status and the API's request ID (the X-Request-ID
+// header), which is also on the API's own log line for it (docs/logging.md). 4xx answers are normal outcomes the screen
+// already shows, so they are not logged.
+export function consolePath(path) {
+  return String(path)
+    .split(/[?#]/)[0]
+    .replace(/\/(password-link|set-password|t\/[oc])\/.*/, "/$1/[redacted]");
+}
+export function logFailure(method, path, response, error) {
+  if (response && response.status < 500) return;
+  const reference = response?.headers?.get?.("X-Request-ID");
+  console.error(
+    `API request failed: ${method} ${consolePath(path)}`,
+    response ? `status ${response.status}` : `no answer (${error?.name || "network error"})`,
+    reference ? `reference ${reference}` : "",
+  );
+}
 function checkLogin(response, detail) {
   if (response.status === 401 && token)
     window.dispatchEvent(new CustomEvent("crm-logout", { detail: typeof detail === "string" ? detail : "" }));
@@ -26,6 +45,7 @@ export async function apiRequest(path, { method = "GET", body, signal } = {}) {
       signal: signal || AbortSignal.timeout(15000),
     });
   } catch (error) {
+    if (error.name !== "AbortError") logFailure(method, path, null, error); // a closed screen's request isn't a failure
     // no answer at all (offline, refused, timed out): "unreachable", never mistaken for an access problem
     throw Object.assign(
       new Error(
@@ -39,6 +59,7 @@ export async function apiRequest(path, { method = "GET", body, signal } = {}) {
   const result = await response.json().catch(() => null);
   checkLogin(response, result?.detail);
   if (!response.ok) {
+    logFailure(method, path, response);
     const detail = result?.detail;
     // a gateway in front of the API answered for it (502/503/504 without the API's own message): the API is
     // unreachable. The API's own 502/503 (an AI or mail service it calls) keep their message and aren't "unreachable".
@@ -163,6 +184,7 @@ async function upload(
       signal: AbortSignal.timeout(timeout),
     });
   } catch (error) {
+    logFailure("POST", path, null, error);
     throw new Error(
       error.name === "TimeoutError" && timedOut
         ? timedOut
@@ -172,6 +194,7 @@ async function upload(
   const result = await response.json().catch(() => null);
   checkLogin(response, result?.detail);
   if (!response.ok) {
+    logFailure("POST", path, response);
     const detail = result?.detail;
     throw new Error(
       typeof detail === "string"
@@ -204,6 +227,7 @@ async function fileRequest(path) {
   }
   checkLogin(response);
   if (!response.ok) {
+    logFailure("GET", path, response);
     const detail = (await response.json().catch(() => null))?.detail;
     throw new Error(typeof detail === "string" ? detail : "The file could not be opened.");
   }
@@ -554,6 +578,7 @@ export const api = {
     }
     checkLogin(response);
     if (!response.ok) {
+      logFailure("GET", path, response);
       const result = await response.json().catch(() => null);
       const detail = result?.detail;
       throw new Error(typeof detail === "string" ? detail : Array.isArray(detail) ? detail[0]?.msg : "The download failed.");
@@ -569,8 +594,8 @@ export const api = {
   },
   resendEmail: (id) => apiRequest(`/emails/${id}/resend`, { method: "POST", signal: AbortSignal.timeout(60000) }),
   emails: (field, id) => apiRequest(`/emails?${field}=${encodeURIComponent(id)}`),
-  // plain links can't send headers, so the download passes the login token in the address
-  attachmentUrl: (id) => `${BASE}/emails/attachments/${id}?token=${encodeURIComponent(token)}`,
+  // An email attachment, downloaded with the login header like every other file (never a token in the address)
+  downloadEmailAttachment: (id, filename) => api.downloadFile(`/emails/attachments/${id}`, filename),
   // Opportunity attachments: one file per upload. Files are fetched with the login header (see fileRequest).
   attachments: (opportunityId) => apiRequest(`/opportunities/${opportunityId}/attachments`),
   uploadAttachment: (opportunityId, file) => {

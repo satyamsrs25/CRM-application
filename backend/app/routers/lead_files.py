@@ -7,6 +7,7 @@ Uploaded leads start at New. They get no welcome email, no notification each and
 """
 import csv
 import io
+import logging
 import re
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
@@ -16,7 +17,7 @@ from fastapi.responses import Response
 from sqlalchemy import and_, case, false, func, insert, or_, select
 from sqlalchemy.orm import Session, aliased, selectinload
 
-from app import schemas
+from app import logs, schemas
 from app.constants import (CURRENCIES, DEFAULT_CURRENCY, LEAD_OPEN_STAGES, LEAD_SOURCE_DETAIL_MAX, LEAD_SOURCES,
                            LEAD_STAGES, LEAD_START)
 from app.database import get_db
@@ -33,6 +34,7 @@ from app.services import (activity_condition, email_matches_website, is_personal
                           notify_data_owners, now, website_host)
 
 router = APIRouter(prefix="/api/leads", tags=["Leads: upload and download"])
+log = logging.getLogger("crm.files")
 
 MAX_FILE_BYTES = 50 * 1024 * 1024
 MAX_ROWS = 100_000
@@ -430,6 +432,7 @@ async def import_leads(
         "created": 0,
     }
     if dry_run or not leads:
+        logs.upload_summary(log, "lead_upload", result, dry_run)
         return result
     note = f"Uploaded from {file.filename}"
     for i in range(0, len(leads), CHUNK):
@@ -445,6 +448,7 @@ async def import_leads(
                  f"{result['created']:,} created ({len(warnings):,} with notes) • {skipped:,} duplicates skipped"
                  f" • {result['invalid']:,} invalid rows • Owner: {POOL_NAME}")
     db.commit()
+    logs.upload_summary(log, "lead_upload", result, dry_run)
     return result
 
 
@@ -880,6 +884,7 @@ def export_leads(
                link="/activity")
     notify_data_owners(db, me, {lead.owner_id for lead in leads}, "Leads downloaded", what, reason)
     db.commit()
+    log.info("lead_download rows=%d mine_only=%s", len(leads), bool(mine))
     return Response(content=body, media_type=media,
                     headers={"Content-Disposition": f'attachment; filename="{filename}"',
                              "Access-Control-Expose-Headers": "Content-Disposition"})

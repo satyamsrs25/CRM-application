@@ -11,7 +11,8 @@ load_dotenv()
 DATABASE_URL = os.getenv("DATABASE_URL") or "sqlite:///./crm_local.db"
 
 connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
-engine = create_engine(DATABASE_URL, pool_pre_ping=True, connect_args=connect_args)
+# hide_parameters: a database error (and its log line) shows the SQL but never the values (customer data, hashes)
+engine = create_engine(DATABASE_URL, pool_pre_ping=True, connect_args=connect_args, hide_parameters=True)
 SessionLocal = sessionmaker(bind=engine, autoflush=False)
 
 

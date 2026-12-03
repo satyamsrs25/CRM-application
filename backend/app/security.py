@@ -2,7 +2,8 @@
 
 - After login the API returns a signed token. The app sends it on every request:
       Authorization: Bearer <token>
-  (file downloads may pass it as ?token=... because a plain link can't send headers).
+  Only that header is accepted, never ?token=... in a web address (addresses end up in browser history and server
+  logs); file downloads fetch the file with the header too.
 - The token names a server-side session (app/sessions.py), checked on every request: Log Out, the automatic sign-out
   after inactivity, a password change or reset, and deactivation end it, so the token stops working at once.
 - Permissions (see PERMISSIONS): each role has a set of permissions, which the Admin can change on the
@@ -187,7 +188,7 @@ async def authenticate(request: Request, credentials: HTTPAuthorizationCredentia
                        db: Session = Depends(get_db)) -> Acting:
     """Dependency on every protected API: checks the token and its session, and remembers the user for this request.
     (async on purpose: the user is then visible to the sync endpoint that runs after it.)"""
-    token = credentials.credentials if credentials else request.query_params.get("token", "")
+    token = credentials.credentials if credentials else ""  # never from the address (?token=...)
     claims = read_claims(token) if token else None
     user = db.get(User, claims[0]) if claims else None
     session = sessions.find(db, user.id, claims[1]) if user is not None and claims[1] else None
@@ -200,6 +201,7 @@ async def authenticate(request: Request, credentials: HTTPAuthorizationCredentia
     acting = Acting(id=user.id, role=user.role, full_name=user.full_name, email=user.email,
                     permissions=frozenset(user_permissions(db, user)), session_id=session.id)
     _acting.set(acting)
+    request.state.user_id = user.id  # for the request's log line (app/logs.py)
     return acting
 
 
@@ -362,5 +364,5 @@ def ensure_default_admin(db: Session) -> User | None:
         db.add(user)
     user.role, user.is_active = "Admin", True
     db.commit()
-    log.info("Default Admin ready: %s (change the password after the first login)", email)
+    log.info("Default Admin ready user_id=%s (change the password after the first login)", user.id)
     return user

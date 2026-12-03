@@ -13,11 +13,12 @@ No reminder or email is sent because a lead or opportunity has stayed at its sta
 import asyncio
 import logging
 import os
-from datetime import datetime
+import time
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app import logs
 from app.constants import AUTO_TASKS, DEMO_PREP_TASK
 from app.models import Notification, Task
 from app.routers.deleted_leads import purge_expired
@@ -68,14 +69,19 @@ def run_checks(db: Session) -> dict:
 
 async def loop(session_factory) -> None:
     interval = int(os.getenv("CHECK_INTERVAL_SECONDS", "60"))
+    failures = logs.FailureLog(log, "reminder_check")
     while True:
-        try:
-            def work():
-                with session_factory() as db:
-                    return run_checks(db)
-            result = await asyncio.to_thread(work)
-            if any(result.values()):
-                log.info("Notifications sent at %s: %s", datetime.now(), result)
-        except Exception:  # keep the loop alive; the next run tries again
-            log.exception("Reminder check failed")
+        with logs.job_id("sched"):  # each round's lines share one ID
+            try:
+                def work():
+                    with session_factory() as db:
+                        return run_checks(db)
+                started = time.monotonic()
+                result = await asyncio.to_thread(work)
+                failures.succeeded()
+                if any(result.values()):
+                    log.info("reminder check reminders=%d overdue=%d duration_ms=%d", result["reminders"],
+                             result["overdue"], (time.monotonic() - started) * 1000)
+            except Exception as exc:  # keep the loop alive; the next run tries again
+                failures.failed(exc)
         await asyncio.sleep(interval)

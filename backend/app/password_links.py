@@ -10,8 +10,11 @@
 - Using a link ends every session the user had (app/sessions.py): a reset signs out a browser someone else may have.
 - The token is in the page address after the # (APP_URL/#/set-password/<token>), so the browser never sends it to the
   server in a request line or a Referer header; the app posts it to the API itself.
-- Forgot password always answers the same way, whether or not the email belongs to a user, so it can't be used to find
-  out who has an account. At most one reset email per user per RESET_COOLDOWN_SECONDS.
+- Forgot password always answers the same way (status, words and delay, routers/auth.py), whether the address
+  belongs to an active user, a deactivated one or nobody, so it can't be used to find out who has an account. The
+  answer is sent before this module looks the address up, so the lookup, the new link and the email never change
+  when it arrives. The email goes only to the active user's registered address. At most one reset email per user per
+  RESET_COOLDOWN_SECONDS; a request inside that minute sends nothing and the earlier link keeps working.
 """
 import hashlib
 import os
@@ -139,18 +142,28 @@ def send_link_for(db: Session, user: User) -> str:
     return f"A new link to set their password was emailed to {user.email}. It expires in {_lifetime_text(SETUP)}."
 
 
-def request_reset(db: Session, email: str) -> bool:
-    """Forgot password: return whether the address belongs to an active user and email a reset link when allowed."""
+def request_reset(db: Session, email: str) -> str:
+    """Forgot password: emails a reset link to an active user's registered address when allowed. Returns what happened,
+    for the server log only (never shown to the person asking): "sent user_id=N", "cooldown user_id=N",
+    "inactive user_id=N" or "no_account". The address itself is not in it."""
     address = (email or "").strip().lower()
     user = db.scalar(select(User).where(func.lower(User.email) == address).order_by(User.id).limit(1))
-    if user is None or not user.is_active:
-        return False
+    if user is None:
+        return "no_account"
+    if not user.is_active:
+        return f"inactive user_id={user.id}"
     last = db.scalar(select(PasswordToken.created_at).where(PasswordToken.user_id == user.id, PasswordToken.purpose == RESET)
                      .order_by(PasswordToken.created_at.desc()).limit(1))
     if last is not None and (now_utc() - last).total_seconds() < RESET_COOLDOWN_SECONDS:
-        return True  # one email a minute is enough; a repeated click doesn't flood the inbox
+        return f"cooldown user_id={user.id}"  # one email a minute is enough; a repeated click doesn't flood the inbox
     send_reset_link(db, user)
-    return True
+    return f"sent user_id={user.id}"
+
+
+def problem_code(problem: str) -> str:
+    """A refused link's reason as one word, for the server log."""
+    return {LINK_INVALID: "invalid", LINK_USED: "used", LINK_EXPIRED: "expired", LINK_REPLACED: "replaced",
+            ACCOUNT_INACTIVE: "inactive"}.get(problem, "other")
 
 
 def find(db: Session, token: str) -> tuple[PasswordToken | None, str]:
