@@ -8977,3 +8977,288 @@ button.engagement-tile:disabled {
 .recipients-signal-note {
   flex-basis: 100%;
 }
+
+/* =====================================================================================================================
+   UI consistency (Admin review): fixed top bar, one search width, dropdowns, list headers, buttons, profile page
+   ===================================================================================================================== */
+
+/* the top bar stays fixed while the page scrolls, on every page; the scrollbar's space is always kept, so the bar
+   and the search box don't shift between pages with and without a scrollbar */
+html {
+  scrollbar-gutter: stable;
+}
+/* the side panel and the top bar never move: no "bounce" when a touchpad or mouse scrolls past the top or bottom of
+   the page (Chrome and Edge on Windows pull the whole page, fixed panels included, a little way with it) */
+html,
+body {
+  overscroll-behavior: none;
+}
+.sidebar {
+  position: fixed;
+  top: 57px;
+  bottom: 0;
+  left: 0;
+  overscroll-behavior: contain; /* scrolling inside the side panel never scrolls or bounces the page */
+}
+.app-main {
+  overscroll-behavior: none;
+}
+.global-header {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+}
+.app {
+  padding-top: 57px; /* the fixed top bar's height (56px and its 1px line) */
+}
+/* the global search: the same width on every page (it fills its column; the scrollbar's space no longer changes it) */
+.global-search {
+  width: 100%;
+}
+
+/* every dropdown (select): its own arrow, inset from the right edge with even padding (not at the far edge) */
+select:not([multiple]):not([size]) {
+  -webkit-appearance: none;
+  appearance: none;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23444' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") !important;
+  background-repeat: no-repeat !important;
+  background-position: right 12px center !important;
+  background-size: 12px 12px !important;
+  padding-right: 34px !important;
+}
+select:not([multiple]):not([size]):disabled {
+  opacity: 0.6;
+}
+
+/* a pill with one dropdown in it (Home's period and currency, Opportunities' currency): the whole pill is the field,
+   so its list opens as wide as the pill and the whole pill is highlighted when it has focus */
+.pill-select {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  height: 40px;
+  padding: 0 !important;
+  gap: 0;
+}
+.pill-select > svg {
+  position: absolute;
+  left: 14px;
+  top: 50%;
+  transform: translateY(-50%);
+  pointer-events: none;
+  color: var(--brand);
+}
+.pill-select select {
+  height: 100%;
+  margin: 0;
+  padding-left: 16px;
+  border: 0 !important;
+  border-radius: 999px;
+  background-color: transparent !important;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.pill-select > svg + label + select,
+.pill-select > svg ~ select {
+  padding-left: 40px;
+}
+.pill-select select:focus,
+.pill-select select:focus-visible {
+  outline: 0;
+}
+.pill-select:focus-within {
+  border-color: var(--brand) !important;
+  box-shadow: 0 0 0 1px var(--brand) !important;
+}
+.home-period-row.pill-select,
+.home-currency.pill-select {
+  border-radius: 999px;
+}
+/* Opportunities' currency filter: the same height as the other filter pills */
+.opp-currency.pill-select {
+  height: 32px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--white);
+}
+.opp-currency.pill-select select {
+  font-size: 13px;
+  font-weight: 400;
+  padding-left: 14px;
+}
+.opp-currency.pill-select.on {
+  border-color: var(--brand);
+  background: var(--brand-light);
+}
+.opp-currency.pill-select.on select {
+  color: var(--brand-dark);
+  font-weight: 600;
+}
+/* the list view menu (Leads, Opportunities, Tasks...): a compact list as wide as its longest name, not the header */
+.view-picker {
+  position: relative;
+  width: max-content;
+}
+.view-picker .menu-pop {
+  width: max-content;
+  min-width: 240px;
+  max-width: 320px;
+  max-height: min(440px, calc(100vh - 220px));
+  overflow-y: auto;
+}
+
+/* ---------- list pages (Leads, Opportunities, Accounts, Contacts, Tasks): one header structure ----------
+   row 1: icon, object name, list view (heading ▾), count  |  List / Kanban, More actions, + New (the main action)
+   row 2: search, filters, Clear All  |  Save as View */
+.list-header.leads-header .list-title > .list-buttons {
+  margin-left: auto;
+}
+.list-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.list-controls > .list-search {
+  flex: 0 1 340px;
+  min-width: 220px;
+  height: 34px;
+  border-color: #939393;
+  border-radius: 8px;
+}
+.list-controls > .list-search:focus-within {
+  border-color: var(--brand);
+  box-shadow: 0 0 0 1px var(--brand);
+}
+.list-controls > .list-search input {
+  flex: 1;
+  width: auto;
+  min-width: 0;
+}
+/* the filter row sits on the search's line (its own top line and spacing are the row's now) */
+.list-controls > .opp-filter-row {
+  flex: 1 1 auto;
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+}
+.list-controls > .filter-line {
+  margin: 0;
+  color: var(--text-weak);
+  font-size: 12px;
+}
+.list-header .list-buttons .sf-button,
+.list-header .list-buttons .action-menu-button {
+  height: 34px;
+}
+.list-header .list-buttons .sf-button.brand {
+  padding: 0 16px 0 12px;
+  font-weight: 600;
+}
+.list-header .list-buttons .toggle-group.view-toggle button {
+  height: 32px;
+}
+.list-count .filter-clear {
+  font-size: inherit;
+}
+/* the main action of a page (New Lead, New Opportunity, New Task, New Account, New Contact): filled, the same everywhere.
+   Every other button is the outlined one. */
+.sf-button.brand:disabled {
+  opacity: 0.55;
+}
+
+/* Manage Access: every column of the People table is left-aligned (Open Leads too) */
+.users-table th.num,
+.users-table td.num {
+  text-align: left;
+}
+
+/* Activity Log: one entry per row, each detail on its own line */
+.activity-table td,
+.activity-table th {
+  vertical-align: top;
+}
+.activity-table .detail-lines {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.activity-table .detail-lines li {
+  line-height: 1.45;
+}
+.activity-details {
+  max-width: 420px;
+}
+
+/* ---------- My Profile: its own page ---------- */
+.profile-page {
+  max-width: 960px;
+}
+.profile-header .list-title h1 {
+  font-size: 22px;
+  line-height: 30px;
+}
+.profile-body {
+  display: grid;
+  gap: 0;
+  margin-top: 12px;
+  padding: 0;
+  border-radius: 12px;
+}
+.profile-section {
+  margin: 0;
+  padding: 20px 24px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+}
+.profile-section.email-settings {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 20px 24px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+}
+.profile-section.email-settings h2 {
+  margin-bottom: 2px;
+}
+.list-header.profile-header {
+  border-radius: 12px;
+  border-bottom: 1px solid var(--border);
+}
+.profile-section h2 {
+  margin-bottom: 12px;
+  font-size: 15px;
+  font-weight: 700;
+}
+.profile-fields {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px 16px;
+}
+.profile-body .form-error {
+  margin: 12px 24px 0;
+}
+.profile-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 14px 24px;
+}
+@media (max-width: 760px) {
+  .profile-fields {
+    grid-template-columns: 1fr;
+  }
+  .list-controls > .list-search {
+    flex: 1 1 100%;
+  }
+}

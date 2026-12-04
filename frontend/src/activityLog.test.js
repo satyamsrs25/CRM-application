@@ -51,3 +51,18 @@ test("the Activity Log is its own page below Manage Access, and old addresses le
   assert.doesNotMatch(page, /setInterval/); // no timer: reading never keeps a session awake
   assert.doesNotMatch(page, /reportActivity/);
 });
+
+test("an entry's details show one fact per line", async () => {
+  const { detailLines } = await import("./activityLog.js");
+  assert.deepEqual(detailLines("Account: Umbrella Labs (existing account) • Contact: Priya Test (existing contact)"), [
+    "Account: Umbrella Labs (existing account)",
+    "Contact: Priya Test (existing contact)",
+  ]);
+  assert.deepEqual(detailLines("Assigned to: Administrator • Due: 06 Dec 2026\nNote: call back"), [
+    "Assigned to: Administrator",
+    "Due: 06 Dec 2026",
+    "Note: call back",
+  ]);
+  assert.deepEqual(detailLines(""), []);
+  assert.deepEqual(detailLines(null), []);
+});

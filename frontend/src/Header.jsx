@@ -282,7 +282,7 @@ function Bell({ data, open, setOpen, notify }) {
   );
 }
 
-export default function Header({ section, user, data, onLogout, openNew, notify, openPassword, openProfile, toggleSidebar, navCollapsed = false }) {
+export default function Header({ section, user, data, onLogout, openNew, notify, toggleSidebar, navCollapsed = false }) {
   const [menu, setMenu] = useState(null); // "apps" (App Launcher, hidden for now) | "bell" | "user"
   const toggle = (name) => setMenu((m) => (m === name ? null : name));
   const ref = useDismiss(!!menu, () => setMenu(null));
@@ -343,17 +343,11 @@ export default function Header({ section, user, data, onLogout, openNew, notify,
                     <small>{user.role}</small>
                   </div>
                 </div>
-                <button onClick={() => (setMenu(null), openProfile())}>
+                {/* My Profile opens as its own page, not a pop-up */}
+                <a href="#/profile" onClick={() => setMenu(null)}>
                   <Icon name="user" size={16} /> My Profile
-                </button>
-                {canManageAccess(user) && (
-                  <a href="#/users" onClick={() => setMenu(null)}>
-                    <Icon name="settings" size={16} /> Manage Access
-                  </a>
-                )}
-                <button onClick={() => (setMenu(null), openPassword())}>
-                  <Icon name="lock" size={16} /> Change Password
-                </button>
+                </a>
+                {/* Manage Access is in the side panel and Change Password on My Profile, so the menu stays short */}
                 <button onClick={onLogout}>
                   <Icon name="logout" size={16} /> Log Out
                 </button>

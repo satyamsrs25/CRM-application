@@ -82,6 +82,13 @@ const LEAD_VIEWS = {
 
 const DELETED_LEADS = "Deleted Leads";
 
+// The list view menu stays short: these views still open from links (Home, notifications, saved views) and show in the
+// menu while they are the open view, but aren't listed otherwise.
+const MENU_HIDDEN = {
+  leads: ["Uploaded Leads", "My Uploaded Leads", "Invalid Emails", "Unsubscribed Leads", "Working Emails", "No Email"],
+  opportunities: ["My Open Opportunities", "My Won Opportunities", "My Lost Opportunities"],
+};
+
 // List views per object, like the Salesforce "list view" picker
 function views(collection, user) {
   const mine = (r) => r.owner_id === user.id;
@@ -292,6 +299,9 @@ function validFilters(defs, values) {
 
 const LABEL = { leads: "Leads", opportunities: "Opportunities", accounts: "Accounts", contacts: "Contacts" };
 const NEW_TYPE = { leads: "lead", opportunities: "newOpportunity", accounts: "account", contacts: "contact" };
+// "28 opportunities", "1 account"
+const NOUNS = { opportunities: ["opportunity", "opportunities"], accounts: ["account", "accounts"], contacts: ["contact", "contacts"] };
+const countText = (collection, n) => `${n.toLocaleString()} ${(NOUNS[collection] || ["item", "items"])[n === 1 ? 0 : 1]}`;
 const NEW_LABEL = { leads: "New Lead", opportunities: "New Opportunity", accounts: "New Account", contacts: "New Contact" };
 
 const CARD_BATCH = 50; // cards drawn per column at first (Show more draws the next ones); counts and totals cover all
@@ -493,6 +503,7 @@ export default function ListView({ collection, data, user, openNew, setModal, qu
   // or Clear All sets them there (leadPreset)
   const [leadState, setLeadState] = useState({ search: "", sort: { col: "created", dir: "desc" } });
   const [leadPreset, setLeadPreset] = useState(null);
+  const [leadSearch, setLeadSearch] = useState(""); // Leads: the search box in the header (LeadsTable runs it)
   const [uploads, setUploads] = useState(0); // reloads the Leads list after an upload
   const params = new URLSearchParams(query);
   const stageFilter = params.get("stage");
@@ -701,16 +712,55 @@ export default function ListView({ collection, data, user, openNew, setModal, qu
     onDelete: () => setViewDialog("delete"),
   };
 
-  const pickerViews = stageFilter ? [[`${stageFilter} ${LABEL[collection]}`], ...allViews] : allViews;
+  // "More actions" (top right): the page's other actions in one menu, so the header stays one tidy row
+  const go = (hash) => () => (window.location.hash = hash);
+  const convertLeads = collection === "opportunities" && canCreateSales(user); // opportunities come from converting leads
+  const moreActions = [
+    dataList && can(user, "import_leads") && { label: "Upload", onClick: () => setFiles("upload") },
+    dataList && can(user, "export_data") && { label: "Download", onClick: () => setFiles("download") },
+    leads && { label: "Transfer Requests", title: "Ask for someone else's lead, or approve requests for yours", onClick: go("/transfer-requests") },
+    dataList && (user.role === "Admin" || user.role === "Manager") && {
+      label: "History",
+      title: "Who uploaded or downloaded, when and why",
+      onClick: () => setFiles("history"),
+    },
+    convertLeads && canCreateOpportunity(user) && {
+      label: "Convert a Lead",
+      title: "Opportunities are created by converting a lead",
+      onClick: go("/leads"),
+    },
+    collection === "accounts" && canCreateOpportunity(user) && { label: "New Opportunity", onClick: () => openNew("newOpportunity") },
+  ];
+  // the page's main action: the same filled button with a + on every list page
+  const primary =
+    opps && !canCreateOpportunity(user) ? (
+      convertLeads ? (
+        <a className="sf-button brand" href="#/leads" title="Opportunities are created by converting a lead">
+          Convert a Lead
+        </a>
+      ) : null
+    ) : (
+      <button
+        className="sf-button brand"
+        onClick={() => openNew(NEW_TYPE[collection])}
+        title={opps ? "Add an opportunity directly (no lead)" : undefined}
+      >
+        <Icon name="plus" size={14} />
+        {NEW_LABEL[collection]}
+      </button>
+    );
+
+  const menuViews = allViews.filter(([name]) => !(MENU_HIDDEN[collection] || []).includes(name) || name === viewName);
+  const pickerViews = stageFilter ? [[`${stageFilter} ${LABEL[collection]}`], ...menuViews] : menuViews;
 
   return (
     <div className="page">
-      <section className={`list-header card ${collection === "leads" ? "leads-header" : ""}`}>
+      <section className="list-header card leads-header">
         <div className="list-title">
           <ObjectIcon type={collection} size={36} />
           <div>
-            {/* Leads: the object above the list view's name, and the count and sort order under it */}
-            {collection === "leads" && <p className="list-eyebrow">Leads</p>}
+            {/* the object above the list view's name, and the count and sort order under it */}
+            <p className="list-eyebrow">{LABEL[collection]}</p>
             <div className="view-picker" ref={pickerRef}>
               <h1>
                 <button
@@ -772,9 +822,10 @@ export default function ListView({ collection, data, user, openNew, setModal, qu
                 </ul>
               )}
             </div>
-            {collection === "leads" && (
-              <p className="list-count" aria-live="polite">
-                {leadSummary?.loaded ? (
+            {/* the count and the sort order under the list view's name (every list page the same) */}
+            <p className="list-count" aria-live="polite">
+              {leads ? (
+                leadSummary?.loaded ? (
                   <>
                     <b>
                       {leadSummary.total.toLocaleString()} lead{leadSummary.total === 1 ? "" : "s"}
@@ -785,12 +836,37 @@ export default function ListView({ collection, data, user, openNew, setModal, qu
                   "The count isn't available"
                 ) : (
                   "Loading leads…"
-                )}
-              </p>
-            )}
+                )
+              ) : (
+                <>
+                  <b>{countText(collection, rows.length)}</b>
+                  <span>Sorted by {cols[sort.col][0]}</span>
+                  {!opps && filterSummary(defs, active) && (
+                    <span>
+                      <b className="filter-note">{filterSummary(defs, active)}</b>{" "}
+                      <button className="link filter-clear" onClick={() => setFilterValues({})}>
+                        Clear filters
+                      </button>
+                    </span>
+                  )}
+                </>
+              )}
+            </p>
           </div>
+          {/* right: List / Kanban, Actions (ticked opportunities), More actions, then the page's main action */}
           <div className="list-buttons">
-            {/* Opportunities: Actions appears once at least one opportunity is ticked */}
+            {(leads || opps) && viewName !== DELETED_LEADS && (
+              <div className="toggle-group view-toggle" role="group" aria-label="Display as">
+                <button type="button" className={mode === "kanban" ? "" : "on"} onClick={() => setMode("table")} aria-pressed={mode !== "kanban"}>
+                  <Icon name="list" size={15} />
+                  <span>List</span>
+                </button>
+                <button type="button" className={mode === "kanban" ? "on" : ""} onClick={() => setMode("kanban")} aria-pressed={mode === "kanban"}>
+                  <Icon name="kanban" size={15} />
+                  <span>Kanban</span>
+                </button>
+              </div>
+            )}
             {ticks && mode !== "kanban" && picked.size > 0 && (
               <ActionMenu
                 label="Actions"
@@ -812,116 +888,63 @@ export default function ListView({ collection, data, user, openNew, setModal, qu
                 ]}
               />
             )}
-            {dataList && can(user, "import_leads") && (
-              <button className="sf-button" onClick={() => setFiles("upload")}>
-                Upload
-              </button>
-            )}
-            {dataList && can(user, "export_data") && (
-              <button className="sf-button" onClick={() => setFiles("download")}>
-                Download
-              </button>
-            )}
-            {collection === "leads" && (
-              <a className="sf-button" href="#/transfer-requests" title="Ask for someone else's lead, or approve requests for yours">
-                Transfer Requests
-              </a>
-            )}
-            {dataList && (user.role === "Admin" || user.role === "Manager") && (
-              <button className="sf-button" onClick={() => setFiles("history")} title="Who uploaded or downloaded, when and why">
-                History
-              </button>
-            )}
-            {collection === "accounts" && canCreateOpportunity(user) && (
-              <button className="sf-button" onClick={() => openNew("newOpportunity")}>
-                New Opportunity
-              </button>
-            )}
-            {collection === "opportunities" && canCreateSales(user) && (
-              <a className="sf-button" href="#/leads" title="Opportunities are created by converting a lead">
-                Convert a Lead
-              </a>
-            )}
-            {collection === "leads" ? (
-              // the page's main action
-              <button className="sf-button brand" onClick={() => openNew("lead")}>
-                <Icon name="plus" size={14} />
-                New Lead
-              </button>
-            ) : collection === "opportunities" && !canCreateOpportunity(user) ? null : NEW_TYPE[collection] ? (
-              <button
-                className="sf-button"
-                onClick={() => openNew(NEW_TYPE[collection])}
-                title={collection === "opportunities" ? "Add an opportunity directly (no lead)" : undefined}
-              >
-                {NEW_LABEL[collection]}
-              </button>
-            ) : (
-              <a className="sf-button" href="#/leads" title="Opportunities are created by converting a lead">
-                Convert a Lead
-              </a>
-            )}
+            <ActionMenu label="More actions" items={moreActions} />
+            {primary}
           </div>
         </div>
-        {collection !== "leads" && (
-        <div className="list-meta">
-          <span>
-            {rows.length} item{rows.length === 1 ? "" : "s"} • Sorted by {cols[sort.col][0]}
-            {search.trim() ? " • Filtered by search" : ""}
-            {filterSummary(defs, active) && (
-              <>
-                {" • "}
-                <b className="filter-note">{filterSummary(defs, active)}</b>{" "}
-                <button className="link filter-clear" onClick={() => setFilterValues({})}>
-                  Clear filters
-                </button>
-              </>
-            )}
-          </span>
-          <div className="list-tools">
+        {/* second row: the search, then the filters, Clear All and Save as View */}
+        <div className="list-controls">
+          {leads ? (
+            viewName !== DELETED_LEADS && (
+              <label className="list-search leads-search">
+                <Icon name="search" size={14} />
+                <input
+                  value={leadSearch}
+                  onChange={(e) => setLeadSearch(e.target.value)}
+                  onKeyDown={(e) => e.key === "Escape" && leadSearch && (e.stopPropagation(), setLeadSearch(""))}
+                  placeholder="Search name, company, email, phone…"
+                  aria-label="Search this list"
+                />
+                {leadSearch && (
+                  <button type="button" className="search-clear" onClick={() => setLeadSearch("")} aria-label="Clear search" title="Clear search">
+                    <Icon name="close" size={14} />
+                  </button>
+                )}
+              </label>
+            )
+          ) : (
             <label className="list-search">
               <Icon name="search" size={14} />
               <input placeholder="Search this list..." value={search} onChange={(e) => setSearch(e.target.value)} aria-label="Search this list" />
             </label>
-            {collection === "opportunities" && (
-              <div className="toggle-group" role="group" aria-label="Display as">
-                <button className={mode === "table" ? "on" : ""} onClick={() => setMode("table")} aria-label="Table" title="Table">
-                  <Icon name="list" size={15} />
-                </button>
-                <button className={mode === "kanban" ? "on" : ""} onClick={() => setMode("kanban")} aria-label="Kanban" title="Kanban">
-                  <Icon name="kanban" size={15} />
-                </button>
-              </div>
-            )}
-          </div>
+          )}
+          {opps && (
+            <OpportunityFilterRow
+              defs={defs}
+              values={active}
+              onChange={setFilterValues}
+              overdueStuck={flagCount}
+              canClear={canClearAll}
+              onClearAll={clearAll}
+              views={viewControls}
+            />
+          )}
+          {leads && viewName !== DELETED_LEADS && (
+            <LeadFilterRow
+              defs={defs}
+              values={active}
+              onChange={setFilterValues}
+              stalled={leadSummary?.stalled}
+              canClear={Object.keys(active).length > 0 || !!leadSearch}
+              onClearAll={() => {
+                // the filters and the search; the list view (its scope) stays
+                setFilterValues({});
+                setLeadSearch("");
+              }}
+              views={viewControls}
+            />
+          )}
         </div>
-        )}
-        {opps && (
-          <OpportunityFilterRow
-            defs={defs}
-            values={active}
-            onChange={setFilterValues}
-            overdueStuck={flagCount}
-            canClear={canClearAll}
-            onClearAll={clearAll}
-            views={viewControls}
-          />
-        )}
-        {leads && viewName !== DELETED_LEADS && (
-          <LeadFilterRow
-            defs={defs}
-            values={active}
-            onChange={setFilterValues}
-            stalled={leadSummary?.stalled}
-            canClear={Object.keys(active).length > 0 || !!leadState.search}
-            onClearAll={() => {
-              // the filters and the search; the list view (its scope) stays
-              setFilterValues({});
-              setLeadPreset({ search: "", nonce: Date.now() });
-            }}
-            views={viewControls}
-          />
-        )}
       </section>
 
       {collection === "leads" && viewName === DELETED_LEADS ? (
@@ -940,7 +963,8 @@ export default function ListView({ collection, data, user, openNew, setModal, qu
           onSummary={setLeadSummary}
           refresh={uploads + saved}
           mode={mode}
-          onMode={setMode}
+          search={leadSearch}
+          onSearch={setLeadSearch}
           user={user}
           setModal={setModal}
           users={data.users || []}

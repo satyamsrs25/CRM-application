@@ -541,8 +541,8 @@ export default function SellerHome({
         </div>
         <div className="home-controls">
           <PeriodPicker period={period} setPeriod={setPeriod} shown={shown} />
-          <label className="home-currency" title={ratesNote(currency)}>
-            <span>Currency</span>
+          {/* one field: the whole pill is the list (no separate "Currency" label); the list is as wide as the pill */}
+          <label className="home-currency pill-select" title={ratesNote(currency)}>
             <select value={currency} onChange={(e) => setCurrency(e.target.value)} aria-label="Show amounts in">
               {DISPLAY_CURRENCIES.map((c) => (
                 <option key={c} value={c}>

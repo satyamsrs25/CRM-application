@@ -1219,7 +1219,7 @@ export default function Modal({ modal, close, data, run, notify, user }) {
             <>
               <p className="modal-subtitle">
                 {modal.status === "invalid"
-                  ? `${record.email} will be listed under Leads > Invalid Emails and left out of every email campaign.`
+                  ? `${record.email} will be marked invalid and left out of every email campaign.`
                   : modal.status === "valid"
                     ? `${record.email} will get campaign emails again. Check the address is correct first (Edit the lead to fix it).`
                     : `${record.name} unsubscribed${record.unsubscribed_at ? ` on ${new Date(record.unsubscribed_at).toLocaleDateString()}` : ""}. Subscribe them again only if they asked for it (they can also do it from the link in any campaign email).`}

@@ -369,7 +369,7 @@ export function ActionMenu({ items, label = "Actions", badge }) {
   // on a narrow screen the list may not fit to the left of its button: keep it inside the window
   React.useLayoutEffect(() => {
     const box = list.current?.getBoundingClientRect();
-    if (open && box && box.left < 8 && open.left === undefined) setOpen({ top: open.top, left: 8 });
+    if (open && box && box.left < 8 && open.left === undefined) setOpen({ top: open.top, left: 8, minWidth: open.minWidth });
   }, [open]);
   React.useEffect(() => {
     if (!open) return;
@@ -409,7 +409,7 @@ export function ActionMenu({ items, label = "Actions", badge }) {
         onClick={(e) => {
           if (open) return setOpen(null);
           const r = e.currentTarget.getBoundingClientRect();
-          setOpen({ top: r.bottom + 6, right: Math.max(8, window.innerWidth - r.right) });
+          setOpen({ top: r.bottom + 6, right: Math.max(8, window.innerWidth - r.right), minWidth: r.width }); // at least as wide as its button
         }}
       >
         {label}
