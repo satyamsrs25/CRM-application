@@ -247,8 +247,13 @@ export default function LeadsTable({
   tasks = [], // the tasks this user can see (the board cards' next task; nothing is asked for per card)
   openTask,
   openEmail,
+  // the search box is in the page header (ListView.jsx): its text and setter. Without them the table keeps its own.
+  search: headerSearch,
+  onSearch,
 }) {
-  const [search, setSearch] = useState("");
+  const [ownSearch, setOwnSearch] = useState("");
+  const search = onSearch ? headerSearch || "" : ownSearch;
+  const setSearch = onSearch || setOwnSearch;
   const [term, setTerm] = useState("");
   const [sort, setSort] = useState({ col: "created", dir: "desc" });
   const [page, setPage] = useState(0);
@@ -566,7 +571,9 @@ export default function LeadsTable({
               ))}
           </div>
         ) : (
+          (!onSearch || chips.length > 0) && (
           <div className="leads-toolbar">
+            {!onSearch && (
             <div className="list-search leads-search">
               <Icon name="search" size={14} />
               <input
@@ -582,6 +589,7 @@ export default function LeadsTable({
                 </button>
               )}
             </div>
+            )}
             {chips.length > 0 && (
               <div className="filter-chips" role="group" aria-label="Applied filters">
                 {chips.map((c) => (
@@ -612,6 +620,7 @@ export default function LeadsTable({
               )}
             </div>
           </div>
+          )
         )}
         {error && (
           <div className="alert leads-alert" role="alert">

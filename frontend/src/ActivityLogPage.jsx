@@ -5,7 +5,7 @@
 // minute); reading it never counts as activity for the inactivity timer and changes nothing.
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api";
-import { activityParams, formatActivityTime, hasFilters, NO_FILTERS } from "./activityLog.js";
+import { activityParams, detailLines, formatActivityTime, hasFilters, NO_FILTERS } from "./activityLog.js";
 import { Icon, Pagination } from "./ui";
 
 const RETURN_REFRESH_MS = 60000;
@@ -162,11 +162,21 @@ export default function ActivityLogPage({ user }) {
                   <td>
                     <span className={`activity-kind ${r.category}`}>{label(r.category)}</span>
                   </td>
-                  <td>
+                  <td className="nowrap">
                     <b>{r.action}</b>
                   </td>
                   <td>{r.link ? <a href={`#${r.link}`}>{r.target}</a> : r.target}</td>
-                  <td className="muted activity-details">{r.details || "—"}</td>
+                  <td className="muted activity-details">
+                    {detailLines(r.details).length ? (
+                      <ul className="detail-lines">
+                        {detailLines(r.details).map((line, i) => (
+                          <li key={i}>{line}</li>
+                        ))}
+                      </ul>
+                    ) : (
+                      "—"
+                    )}
+                  </td>
                 </tr>
               ))}
             </tbody>

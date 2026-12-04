@@ -20,7 +20,7 @@ import { loadPeriod, savePeriod } from "./homePeriod";
 import TasksPage from "./TasksPage";
 import TransferRequestsPage from "./TransferRequests";
 import AnalyticsPage from "./Analytics";
-import ManageAccess, { ChangePassword, MyProfile } from "./UsersPage";
+import ManageAccess, { ChangePassword, ProfilePage } from "./UsersPage";
 import ActivityLogPage from "./ActivityLogPage";
 import { ACTIVITY_LOG_PATH, canSeeActivityLog, OLD_ACTIVITY_ROUTES } from "./activityLog.js";
 import { can, canManageAccess } from "./permissions";
@@ -255,7 +255,6 @@ function Workspace({ user, onLogout, onSwitchAccount, onUserChanged }) {
   const [toast, setToast] = useState("");
   const [composer, setComposer] = useState(null);
   const [passwordOpen, setPasswordOpen] = useState(false);
-  const [profileOpen, setProfileOpen] = useState(false);
   const [emailVersion, setEmailVersion] = useState(0);
   const [collapsed, setCollapsed] = useState(() => {
     try {
@@ -291,7 +290,7 @@ function Workspace({ user, onLogout, onSwitchAccount, onUserChanged }) {
     return () => clearTimeout(t);
   }, [toast]);
   useEffect(() => {
-    const titles = { home: "Home", leads: "Leads", opportunities: "Opportunities", tasks: "Tasks", accounts: "Accounts", contacts: "Contacts", campaigns: "Email Campaigns", users: "Manage Access", permissions: "Manage Access", "activity-log": "Activity Log", assistant: "AI Assistant" };
+    const titles = { home: "Home", leads: "Leads", opportunities: "Opportunities", tasks: "Tasks", accounts: "Accounts", contacts: "Contacts", campaigns: "Email Campaigns", users: "Manage Access", permissions: "Manage Access", "activity-log": "Activity Log", assistant: "AI Assistant", profile: "My Profile" };
     document.title = `${titles[section] || "SalesTrack"} | SalesTrack`;
   }, [section]);
 
@@ -401,6 +400,19 @@ function Workspace({ user, onLogout, onSwitchAccount, onUserChanged }) {
         </section>
       </div>
     );
+  else if (section === "profile")
+    page = (
+      <ProfilePage
+        key={user.id}
+        user={user}
+        notify={notify}
+        openPassword={() => setPasswordOpen(true)}
+        onSaved={(updated) => {
+          onUserChanged(updated);
+          reload().catch(() => {});
+        }}
+      />
+    );
   else if (section === "assistant") page = <AssistantPage user={user} reload={reload} />;
   else if (section === "transfer-requests") page = <TransferRequestsPage key={query} user={user} reload={reload} query={query} />;
   else if (section === "analytics") page = <AnalyticsPage user={user} query={query} />;
@@ -430,8 +442,6 @@ function Workspace({ user, onLogout, onSwitchAccount, onUserChanged }) {
         run={run}
         notify={notify}
         reload={reload}
-        openPassword={() => setPasswordOpen(true)}
-        openProfile={() => setProfileOpen(true)}
         toggleSidebar={() => setNav(!collapsed)}
         navCollapsed={collapsed}
       />
@@ -474,17 +484,6 @@ function Workspace({ user, onLogout, onSwitchAccount, onUserChanged }) {
         </div>
       )}
       {passwordOpen && <ChangePassword close={() => setPasswordOpen(false)} notify={notify} />}
-      {profileOpen && (
-        <MyProfile
-          user={user}
-          close={() => setProfileOpen(false)}
-          notify={notify}
-          onSaved={(updated) => {
-            onUserChanged(updated);
-            reload().catch(() => {});
-          }}
-        />
-      )}
       {modal && <Modal modal={modal} close={() => setModal(null)} data={data} run={run} notify={notify} user={user} />}
       {composer && (
         <EmailComposer

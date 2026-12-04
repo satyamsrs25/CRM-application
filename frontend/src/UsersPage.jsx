@@ -1,7 +1,7 @@
 // Manage Access: People (add users, reset passwords, transfer leads, record access, deactivate)
 // and Permissions (what each role can do). The Admin can change a user's role later; role and access changes
 // are saved with the date and time in the Activity Log.
-// Also the "Change password" and "My Profile" dialogs every user can open from their profile menu.
+// Also the "Change password" dialog and the My Profile page every user can open from their profile menu.
 import React, { useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { UploadUsers } from "./LeadFiles";
@@ -172,60 +172,115 @@ const EMAIL_SETTINGS = [
   ["email_reminders", "Reminders", "Upcoming tasks, demos and close dates, and overdue items"],
 ];
 
-// My Profile: everyone can change their own name and email settings; email (username) and role are changed by the Admin
-export function MyProfile({ user, close, notify, onSaved }) {
-  const { busy, error, save } = useSave(close, notify);
+// My Profile: its own page (#/profile), opened from the profile menu at the top right. Everyone can change their own
+// name and email settings; email (username) and role are changed by the Admin. Change Password opens from here too.
+export function ProfilePage({ user, notify, onSaved, openPassword }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [changed, setChanged] = useState(false);
+  const formRef = useRef(null);
+  const submit = async (e) => {
+    e.preventDefault();
+    const form = new FormData(e.currentTarget);
+    setBusy(true);
+    setError("");
+    try {
+      const updated = await api.updateProfile({
+        full_name: form.get("full_name").trim(),
+        ...Object.fromEntries(EMAIL_SETTINGS.map(([name]) => [name, form.get(name) === "on"])),
+      });
+      onSaved(updated);
+      setChanged(false);
+      notify("Your profile was saved.");
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
-    <Dialog
-      title="My Profile"
-      onClose={() => close()}
-      busy={busy}
-      error={error}
-      submitLabel="Save"
-      onSubmit={(form) =>
-        save(async () => {
-          const updated = await api.updateProfile({
-            full_name: form.get("full_name").trim(),
-            ...Object.fromEntries(EMAIL_SETTINGS.map(([name]) => [name, form.get(name) === "on"])),
-          });
-          onSaved(updated);
-          return updated;
-        }, "Your profile was saved.")
-      }
-    >
-      <label className="field">
-        <span>
-          Full Name <i>*</i>
-        </span>
-        <input name="full_name" defaultValue={user.full_name} required minLength={2} maxLength={100} autoFocus />
-      </label>
-      <label className="field">
-        <span>Email (username)</span>
-        <input value={user.email} readOnly />
-      </label>
-      <label className="field">
-        <span>Role</span>
-        <input value={user.role} readOnly />
-      </label>
-      <fieldset className="email-settings">
-        <legend>Email Notifications</legend>
-        {EMAIL_SETTINGS.map(([name, label, hint]) => (
-          <label key={name} className="check-field">
-            <input type="checkbox" name={name} defaultChecked={user[name] ?? name !== "email_stage_updates"} />
-            <span>
-              {label}
-              <small>{hint}</small>
-            </span>
-          </label>
-        ))}
-        <p className="field-hint">All notifications appear in the notification bell.</p>
-      </fieldset>
-      <p className="login-hint">
-        {user.role === "Admin"
-          ? "To change your email, open Manage Access and edit your user."
-          : "To change your email or role, contact your Admin."}
-      </p>
-    </Dialog>
+    <div className="page profile-page">
+      <section className="list-header card leads-header profile-header">
+        <div className="list-title">
+          <Avatar name={user.full_name} size={56} />
+          <div>
+            <p className="list-eyebrow">My Profile</p>
+            <h1>{user.full_name}</h1>
+            <p className="list-count">
+              <b>{user.role}</b>
+              <span>{user.email}</span>
+            </p>
+          </div>
+          <div className="list-buttons">
+            <button type="button" className="sf-button" onClick={openPassword}>
+              <Icon name="lock" size={14} />
+              Change Password
+            </button>
+          </div>
+        </div>
+      </section>
+      <form ref={formRef} className="card profile-body" onSubmit={submit} onChange={() => setChanged(true)}>
+        <div className="profile-section">
+          <h2>Personal details</h2>
+          <div className="profile-fields">
+            <label className="field">
+              <span>
+                Full Name <i>*</i>
+              </span>
+              <input name="full_name" defaultValue={user.full_name} required minLength={2} maxLength={100} />
+            </label>
+            <label className="field">
+              <span>Email (username)</span>
+              <input value={user.email} readOnly />
+            </label>
+            <label className="field">
+              <span>Role</span>
+              <input value={user.role} readOnly />
+            </label>
+          </div>
+          <p className="field-hint">
+            {user.role === "Admin"
+              ? "To change your email, open Manage Access and edit your user."
+              : "To change your email or role, contact your Admin."}
+          </p>
+        </div>
+        <div className="profile-section email-settings" role="group" aria-labelledby="profile-email-heading">
+          <h2 id="profile-email-heading">Email notifications</h2>
+          {EMAIL_SETTINGS.map(([name, label, hint]) => (
+            <label key={name} className="check-field">
+              <input type="checkbox" name={name} defaultChecked={user[name] ?? name !== "email_stage_updates"} />
+              <span>
+                {label}
+                <small>{hint}</small>
+              </span>
+            </label>
+          ))}
+          <p className="field-hint">All notifications appear in the notification bell.</p>
+        </div>
+        {error && (
+          <p className="form-error" role="alert">
+            {error}
+          </p>
+        )}
+        <div className="profile-footer">
+          <button
+            type="button"
+            className="sf-button"
+            disabled={busy || !changed}
+            onClick={() => {
+              formRef.current?.reset();
+              setChanged(false);
+              setError("");
+            }}
+          >
+            Cancel
+          </button>
+          <button type="submit" className="sf-button brand" disabled={busy || !changed} aria-busy={busy}>
+            {busy ? "Saving…" : "Save"}
+          </button>
+        </div>
+      </form>
+    </div>
   );
 }
 

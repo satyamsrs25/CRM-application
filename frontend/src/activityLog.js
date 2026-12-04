@@ -48,3 +48,13 @@ export function activityParams(filters, search, page, size) {
     page_size: size,
   };
 }
+
+// An entry's Details as separate lines: "Account: Acme (existing account) • Contact: Ravi" is two lines. Line breaks
+// already in the text are kept; empty parts are dropped.
+export function detailLines(details) {
+  if (!details) return [];
+  return String(details)
+    .split(/\s+•\s+|\n/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+}

@@ -1452,8 +1452,10 @@ test("direct opportunity creation and lead conversion: the Admin, Managers and S
   assert.ok(uses.find((u) => u.startsWith("./RecordPage.jsx") && /const canConvert = canEdit && canCreateSales\(user\)/.test(u)));
   assert.ok(uses.find((u) => u.startsWith("./LeadsKanban.jsx") && /canConvert: canEdit && canCreateSales\(user\)/.test(u)));
   assert.ok(uses.find((u) => u.startsWith("./LeadsTable.jsx") && /canCreateSales: canCreateSales\(user\)/.test(u)));
-  assert.ok(uses.find((u) => u.startsWith("./ListView.jsx") && /collection === "opportunities" && canCreateSales\(user\)/.test(u)));
-  assert.match(source("./ListView.jsx"), /canCreateSales\(user\) && \(\s*<a className="sf-button" href="#\/leads" title="Opportunities are created by converting a lead">\s*Convert a Lead/);
+  assert.ok(uses.find((u) => u.startsWith("./ListView.jsx") && /const convertLeads = collection === "opportunities" && canCreateSales\(user\)/.test(u)));
+  // Opportunities: Convert a Lead is in More actions, or the main button for someone who can't add opportunities directly
+  assert.match(source("./ListView.jsx"), /convertLeads && canCreateOpportunity\(user\) && \{\s*label: "Convert a Lead"/);
+  assert.match(source("./ListView.jsx"), /convertLeads \? \(\s*<a className="sf-button brand" href="#\/leads" title="Opportunities are created by converting a lead">\s*Convert a Lead/);
 });
 
 

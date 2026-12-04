@@ -25,7 +25,7 @@ export default function PeriodPicker({ period, setPeriod, shown, id = "home-peri
   const range = periodLabel(shown.start, shown.end, period.preset === "custom");
   return (
     <div className="home-period">
-      <div className="home-period-row">
+      <div className="home-period-row pill-select">
         <Icon name="calendar" size={16} />
         <label className="sr-only" htmlFor={id}>
           Period

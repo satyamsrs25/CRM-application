@@ -30,7 +30,7 @@ export default function TasksPage({ data, user, toggleTask, openTask, setModal, 
     const task = data.tasks.find((t) => t.id === params.get("task"));
     if (task) setModal({ type: "task", record: task });
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
-  // the list view picker under the page title ("All Tasks ▾"), like the other list pages (listHelpers.js taskViews)
+  // the list view picker is the page heading ("All Tasks ▾"), like the other list pages (listHelpers.js taskViews)
   const views = taskViews(user.id, team);
   const [view, setView] = useState("All Tasks");
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -140,11 +140,56 @@ export default function TasksPage({ data, user, toggleTask, openTask, setModal, 
 
   return (
     <div className="page">
-      <section className="list-header card">
+      <section className="list-header card leads-header">
         <div className="list-title">
           <ObjectIcon type="task" size={36} />
           <div>
-            <h1>Tasks</h1>
+            {/* like the other list pages: the object, the list view picker as the heading, then the count */}
+            <p className="list-eyebrow">Tasks</p>
+            <div className="view-picker task-view-picker" ref={pickerRef}>
+              <h1>
+                <button
+                  type="button"
+                  className="view-button"
+                  onClick={() => setPickerOpen((o) => !o)}
+                  aria-haspopup="listbox"
+                  aria-expanded={pickerOpen}
+                  title="Choose a list view"
+                >
+                  {shortcut ? "My Overdue Tasks" : view}
+                  <Icon name="down" size={14} />
+                </button>
+              </h1>
+              {pickerOpen && (
+                <ul className="menu-pop" role="listbox" aria-label="List views">
+                  <li className="menu-label" role="presentation" aria-hidden="true">
+                    LIST VIEWS
+                  </li>
+                  {views.map(([name]) => (
+                    <li key={name} role="none">
+                      <button
+                        type="button"
+                        role="option"
+                        aria-selected={!shortcut && name === view}
+                        onClick={() => {
+                          if (shortcut) leaveShortcut(name);
+                          else setView(name);
+                          setPickerOpen(false);
+                        }}
+                      >
+                        {!shortcut && name === view && <Icon name="check" size={13} />} {name}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+            <p className="list-count" aria-live="polite">
+              <b>
+                {rows.length.toLocaleString()} task{rows.length === 1 ? "" : "s"}
+              </b>
+              <span>Sorted by Due Date</span>
+            </p>
           </div>
           <div className="list-buttons task-actions">
             {count > 0 && (
@@ -177,53 +222,28 @@ export default function TasksPage({ data, user, toggleTask, openTask, setModal, 
                 )}
               </>
             )}
+            {/* Mark as Done works on the ticked tasks: a secondary action. New Task is the page's main action. */}
             <button
-              className="sf-button brand"
+              className="sf-button"
               disabled={busy || !count}
               onClick={() => runBulk("complete")}
               title={count ? `Mark the ${count} selected task${count === 1 ? "" : "s"} as done` : "Tick tasks in the list first"}
             >
+              <Icon name="check" size={14} />
               Mark as Done
             </button>
-            <button className="sf-button" onClick={() => openTask()}>
+            <button className="sf-button brand" onClick={() => openTask()}>
+              <Icon name="plus" size={14} />
               New Task
             </button>
           </div>
         </div>
-        <div className="list-meta">
-          <div className="task-view-row">
-            <div className="view-picker task-view-picker" ref={pickerRef}>
-              <button
-                className="task-view-button"
-                onClick={() => setPickerOpen((o) => !o)}
-                aria-haspopup="listbox"
-                aria-expanded={pickerOpen}
-                title="Choose a list view"
-              >
-                {shortcut ? "My Overdue Tasks" : view}
-                <Icon name="down" size={13} />
-              </button>
-              {pickerOpen && (
-                <ul className="menu-pop" role="listbox">
-                  <li className="menu-label">LIST VIEWS</li>
-                  {views.map(([name]) => (
-                    <li key={name}>
-                      <button
-                        role="option"
-                        aria-selected={!shortcut && name === view}
-                        onClick={() => {
-                          if (shortcut) leaveShortcut(name);
-                          else setView(name);
-                          setPickerOpen(false);
-                        }}
-                      >
-                        {!shortcut && name === view && <Icon name="check" size={13} />} {name}
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
+        {/* second row: the search, then what the list is filtered by */}
+        <div className="list-controls">
+          <label className="list-search">
+            <Icon name="search" size={14} />
+            <input placeholder="Search this list..." value={search} onChange={(e) => setSearch(e.target.value)} aria-label="Search tasks" />
+          </label>
           {shortcut ? (
             <p className="filter-line shortcut-line" role="status">
               From Home: your open tasks that are overdue. Your saved filters aren&apos;t changed.{" "}
@@ -241,11 +261,6 @@ export default function TasksPage({ data, user, toggleTask, openTask, setModal, 
               </p>
             )
           )}
-          </div>
-          <label className="list-search">
-            <Icon name="search" size={14} />
-            <input placeholder="Search this list..." value={search} onChange={(e) => setSearch(e.target.value)} aria-label="Search tasks" />
-          </label>
         </div>
       </section>
       <section className="card table-card">

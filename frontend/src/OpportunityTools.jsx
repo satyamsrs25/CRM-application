@@ -123,10 +123,11 @@ export function OpportunityFilterRow({ defs, values, onChange, overdueStuck, can
     <div className="opp-filter-row" role="group" aria-label="Opportunity filters">
       {owner && <OwnerPicker def={owner} values={values} onChange={onChange} />}
       {currency && (
-        <label className="opp-currency">
-          <span>Currency</span>
+        // one pill: the whole field opens the list (no separate "Currency" label)
+        <label className={`opp-currency pill-select ${values.currency ? "on" : ""}`} title="Currency">
+          <span className="sr-only">Currency</span>
           <select value={values.currency || ""} onChange={(e) => set("currency", e.target.value)}>
-            <option value="">All</option>
+            <option value="">All currencies</option>
             {currency.options.map(([v, text]) => (
               <option key={v} value={v}>
                 {text}
