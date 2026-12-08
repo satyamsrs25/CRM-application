@@ -91,3 +91,28 @@ def test_nothing_is_saved_when_every_row_is_invalid(client):
     body = upload(client, [["A", "B", "Zen", "a@zen,com", "0", ""]], dry_run=False)
     assert body["created"] == 0 and body["invalid"] == 1
     assert login_as(client, 1).get("/api/leads/page", params={"view": "unassigned"}).json()["total"] == 0
+
+
+def test_a_phone_without_a_region_takes_the_rows_country_not_india(client):
+    """No Region (Country) value: a phone without its own +code is read for the row's country from its Country,
+    Location or State column; a number with a +code is that country's; India only when nothing in the row says.
+    The saved Region still comes only from the Region (Country) column."""
+    header = ["First Name", "Last Name", "Company", "Email", "Phone", "City", "State", "Country", "Region (Country)"]
+    rows = [
+        ["Uma", "Country", "Acme", "uma@acme-example.com", "512 555 0100", "Austin", "Texas", "United States", ""],
+        ["Ola", "State", "Acme", "ola@acme-example.com", "(415) 555-0100", "San Francisco", "California", "", ""],
+        ["Gus", "Code", "Acme", "gus@acme-example.com", "+44 20 7946 0958", "", "", "", ""],
+        ["Ira", "Nothing", "Acme", "ira@acme-example.com", "98765 43210", "", "", "", ""],
+        ["Kim", "Override", "Acme", "kim@acme-example.com", "+91 98765 43211", "Austin", "Texas", "USA", ""],
+        ["Raj", "Column", "Acme", "raj@acme-example.com", "98765 43212", "Austin", "Texas", "USA", "India"],
+    ]
+    body = upload(client, rows, dry_run=False, header=header)
+    assert body["created"] == 6, body
+    items = login_as(client, 3).get("/api/leads/page", params={"view": "all", "limit": 500}).json()["items"]
+    got = {l["last_name"]: (l["phone"], l["phone_country"]) for l in items}
+    assert got["Country"] == ("+1 512-555-0100", None)  # Country column
+    assert got["State"] == ("+1 415-555-0100", None)  # California: only the US has it
+    assert got["Code"] == ("+44 20 7946 0958", None)  # its own +code
+    assert got["Nothing"] == ("+91 98765 43210", None)  # nothing says: India, as before
+    assert got["Override"] == ("+91 98765 43211", None)  # written with +91: India, wherever the office is
+    assert got["Column"] == ("+91 98765 43212", "IN")  # the Region (Country) column decides (and is saved)

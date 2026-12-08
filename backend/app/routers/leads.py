@@ -30,6 +30,7 @@ from app.serializers import account_out, contact_out, history_out, lead_detail, 
 from app.opportunity_matches import (default_name, ensure_email_free_for_contact, ensure_no_duplicate, find_account,
                                      find_contact)
 from app.services import (
+    assigned_text, assigned_title,
     add_stage_task,
     assignment_notice,
     auto_close_open_tasks,
@@ -582,13 +583,16 @@ def assign_from_pool(db: Session, lead: Lead, target: User, actor_id: int, note:
                    link="/transfer-requests", category="assignment")
     # quiet (Assign for several selected leads): the new owner gets one summary from the caller instead of one per lead
     if target.id != actor_id and not quiet:
-        how = "approved your request for a lead" if request else "assigned you a lead"
-        lines = [f'{actor.full_name if actor else "Someone"} {how} from the Unassigned Pool.', *lead_details(lead),
+        # the same wording however the lead came in (upload, pool): who assigned it, or that the request was approved
+        who = actor.full_name if actor else "Someone"
+        said = (f"{who} approved your request for assignment: the lead is assigned to you." if request
+                else f"{who} has assigned a new lead to you.")
+        lines = [said, *lead_details(lead),
                  f'Assigned by: {actor.full_name if actor else "Someone"}', "",
                  *handover_lines(db, stage=lead.stage, tasks=tasks, lead_id=lead.id)]
         if record.note:
             lines.append(f"Note: {record.note}")
-        notify(db, target.id, "Lead assigned to you", "\n".join(lines), link=f"/leads/{lead.id}",
+        notify(db, target.id, "New lead assigned to you", "\n".join(lines), link=f"/leads/{lead.id}",
                category="assignment")
     log_activity(db, actor_id, "Lead assigned", lead.name,
                  f"From the Unassigned Pool to {target.full_name}" + (f" • Request #{request.id}" if request else "")
@@ -662,10 +666,10 @@ def bulk_assign(data: schemas.BulkAssign, db: Session = Depends(get_db)):
     if done:
         count = len(done)
         names = ", ".join(d["name"] for d in done[:10]) + (f" and {count - 10} more" if count > 10 else "")
-        lines = [f"{me.full_name} assigned you {count} lead{'s' if count != 1 else ''} from the Unassigned Pool: {names}."]
+        lines = [assigned_text(me.full_name, count)]
         if note:
             lines.append(f"Note: {note}")
-        notify(db, target.id, "Leads assigned to you" if count != 1 else "Lead assigned to you", "\n".join(lines)[:500],
+        notify(db, target.id, assigned_title(count), "\n".join(lines)[:500],
                link="/leads" if count != 1 else f"/leads/{done[0]['id']}", category="assignment")
         log_activity(db, me.id, "Leads assigned", f"{count} lead{'s' if count != 1 else ''}",
                      f"From the Unassigned Pool to {target.full_name}: {names}"

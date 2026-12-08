@@ -42,7 +42,7 @@ def button(mail):
     return href, text
 
 
-def to(mails, address, subject="Lead assigned to you"):
+def to(mails, address, subject="New lead assigned to you"):
     return [m for m in mails if m["to"] == [address] and m["subject"] == title_case(f"[SalesTrack] {subject}")]
 
 
@@ -69,7 +69,8 @@ def test_an_approved_request_email_opens_the_lead(client, team, mails):
     [mail] = to(mails, "ravi@crm.test")
     assert mail["owners"][lead_id] == RAVI
     assert button(mail) == (f"{PUBLIC}/#/leads/{lead_id}",) * 2
-    assert "approved your request" in mail["body"]
+    assert "approved your request for assignment: the lead is assigned to you" in mail["body"]
+    assert "Unassigned Pool" not in mail["body"] and "Uploaded from" not in mail["body"]
 
 
 def test_assign_for_selected_leads_sends_one_summary_that_opens_the_lead_or_the_list(client, team, mails):
@@ -77,7 +78,8 @@ def test_assign_for_selected_leads_sends_one_summary_that_opens_the_lead_or_the_
     one, *two = pooled_ids(client)
     admin = login_as(client, ASHA)
     assert admin.post("/api/leads/bulk-assign", json={"lead_ids": two, "to_user_id": RAVI}).json()["assigned"] == 2
-    [summary] = to(mails, "ravi@crm.test", "Leads assigned to you")
+    [summary] = to(mails, "ravi@crm.test", "New leads assigned to you")
+    assert "Priya Sharma has assigned 2 new leads to you." in summary["body"] or "has assigned 2 new leads to you." in summary["body"]
     assert all(summary["owners"][i] == RAVI for i in two)
     assert button(summary) == (f"{PUBLIC}/#/leads",) * 2  # several leads: the Leads list
     assert admin.post("/api/leads/bulk-assign", json={"lead_ids": [one], "to_user_id": RAVI}).json()["assigned"] == 1

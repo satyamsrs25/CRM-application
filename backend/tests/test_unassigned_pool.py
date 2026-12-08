@@ -111,8 +111,9 @@ def own_lead(client, user_id, last="Owned", email="owned@pool-synthetic.example"
 
 def test_every_role_uploads_into_the_pool_and_existing_owners_stay(client, team, outbox):
     mine = own_lead(client, RAVI)
+    # rows without a Lead Owner (an owner in the file is tested in test_upload_assignment.py); the form's owner isn't used
     for user, prefix in ((RAVI, "Seller"), (PRIYA, "Manager"), (ASHA, "Admin")):
-        done = upload(login_as(client, user), pool_rows(2, prefix, owner="ravi@crm.test"), owner_id=str(RAVI))
+        done = upload(login_as(client, user), pool_rows(2, prefix, owner=""), owner_id=str(RAVI))
         assert done["created"] == 2 and done["owner"] == "Unassigned Pool"
     items = login_as(client, ASHA).get("/api/leads/page", params={"view": "unassigned"}).json()["items"]
     assert len(items) == 6 and {l["owner_id"] for l in items} == {None}
@@ -206,7 +207,7 @@ def test_assigning_one_lead_changes_only_the_owner_and_records_it(client, team, 
     [move] = lead["transfers"]
     assert (move["from_user_id"], move["to_user_id"], move["transferred_by_id"], move["note"], move["request_id"]) == \
         (None, team["tara"], PRIYA, "Synthetic territory", None)
-    assert [t for t, _ in bell(team["tara"])] == ["Lead assigned to you"]
+    assert [t for t, _ in bell(team["tara"])] == ["New lead assigned to you"]
     assert bell(RAVI) == []  # the uploader has nothing to do with it
     assert [m["to"] for m in outbox] == [["tara@crm.test"]]
     # assigning again: a conflict, the owner stays
@@ -283,7 +284,7 @@ def test_request_approval_by_the_requesters_manager_assigns_the_lead(client, tea
         [move] = s.query(LeadTransfer).filter_by(lead_id=lead_id).all()
         assert (move.from_user_id, move.to_user_id, move.transferred_by_id, move.request_id) == \
             (None, RAVI, PRIYA, request["id"])
-    assert [t for t, _ in bell(RAVI)] == ["Lead assigned to you"]  # one notice, not two
+    assert [t for t, _ in bell(RAVI)] == ["New lead assigned to you"]  # one notice, not two
     assert sum(1 for m in outbox if m["to"] == ["ravi@crm.test"]) == 1
     # approving again is a conflict
     assert login_as(client, ASHA).post(f"/api/transfer-requests/{request['id']}/approve", json={}).status_code == 409
@@ -508,7 +509,7 @@ def test_a_salesperson_requests_several_pooled_leads_with_one_reason(client, tea
     assert login_as(client, PRIYA).post(f"/api/transfer-requests/{ids[c]}/approve", json={}).status_code == 409
     assert (lead_row(b).owner_id, lead_row(c).owner_id, lead_row(d).owner_id) == (RAVI, None, None)
     titles = [t for t, _ in bell(RAVI)]
-    assert titles.count("Lead assigned to you") == 1 and titles.count("Lead request rejected") == 1
+    assert titles.count("New lead assigned to you") == 1 and titles.count("Lead request rejected") == 1
     assert ("Lead request rejected", f"/transfer-requests?request={ids[c]}") in links(RAVI)
 
 

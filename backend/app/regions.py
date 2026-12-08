@@ -119,3 +119,63 @@ def region_from_text(value: str | None) -> tuple[str | None, str]:
             return None, f"+{digits} is shared by several countries ({', '.join(sorted(regions)[:5])}...)"
         return None, ""
     return _by_name().get(text.casefold()), ""
+
+
+# ---------- the country of a row in an upload (lead_files.parse): from its location when no Region is given ----------
+# States and provinces whose name says the country (a file may give "Austin, Texas" with no country). Only names that
+# belong to one country; anything else is left to the Country column or the number's own +code.
+_STATES = {
+    "US": ("alabama al alaska ak arizona az arkansas ar california ca colorado co connecticut ct delaware de florida fl "
+           "georgia ga hawaii hi idaho id illinois il indiana in iowa ia kansas ks kentucky ky louisiana la maine me "
+           "maryland md massachusetts ma michigan mi minnesota mn mississippi ms missouri mo montana mt nebraska ne "
+           "nevada nv ohio oh oklahoma ok oregon or pennsylvania pa tennessee tn texas tx utah ut vermont vt virginia "
+           "va washington wa wisconsin wi wyoming wy"),
+    "US_MULTI": ("new hampshire|nh|new jersey|nj|new mexico|nm|new york|ny|north carolina|nc|north dakota|nd|"
+                 "rhode island|ri|south carolina|sc|south dakota|sd|west virginia|wv|district of columbia|dc|"
+                 "washington dc|washington d.c."),
+    "IN": ("andhra pradesh|arunachal pradesh|assam|bihar|chhattisgarh|goa|gujarat|haryana|himachal pradesh|jharkhand|"
+           "karnataka|kerala|madhya pradesh|maharashtra|manipur|meghalaya|mizoram|nagaland|odisha|orissa|punjab|"
+           "rajasthan|sikkim|tamil nadu|telangana|tripura|uttar pradesh|uttarakhand|west bengal|delhi|new delhi|"
+           "jammu and kashmir|ladakh|puducherry|chandigarh"),
+    "CA": "ontario|quebec|british columbia|alberta|manitoba|saskatchewan|nova scotia|new brunswick|newfoundland and labrador",
+    "GB": "england|scotland|wales|northern ireland",
+    "AU": "new south wales|victoria|queensland|western australia|south australia|tasmania",
+}
+
+
+def _state_names() -> dict[str, str]:
+    names = {}
+    us = _STATES["US"].split()
+    for i in range(0, len(us), 2):  # "alabama al": the name and its two-letter code
+        names[us[i]] = "US"
+        names[us[i + 1]] = "US"
+    for key, text in _STATES.items():
+        if key != "US":
+            for name in text.split("|"):
+                names[name] = "US" if key == "US_MULTI" else key
+    # two-letter state codes that are also country codes or common words are only trusted in a State column
+    return names
+
+
+STATE_COUNTRY = _state_names()
+
+
+def region_from_location(*, country: str | None = None, location: str | None = None,
+                         state: str | None = None) -> str | None:
+    """The country of an uploaded row from where it is: the Country column, then the country at the end of a Location
+    ("Austin, Texas, United States"), then a state or province only one country has (Texas -> US, Karnataka -> IN).
+    None when nothing says (then the phone's own +code, or India, decides)."""
+    for text in (country, *reversed([p for p in (location or "").split(",") if p.strip()])):
+        code, _ = region_from_text(text)
+        if code:
+            return code
+        name = " ".join((text or "").split()).casefold()
+        if name in ("usa", "u.s.", "u.s.a.", "us", "united states of america", "america"):
+            return "US"
+        if name in ("uk", "u.k.", "great britain", "britain"):
+            return "GB"
+        if text is not country and len(name) > 2 and name in STATE_COUNTRY:
+            return STATE_COUNTRY[name]
+    name = " ".join((state or "").split()).casefold()
+    return STATE_COUNTRY.get(name)
+

@@ -30,7 +30,7 @@ from app.database import get_db
 from app.models import Lead, LeadTransferRequest, User
 from app.routers.leads import assign_from_pool, pool_conflict, pool_recipient, transfer_lead
 from app.security import acting_user, can_view, manages_pool, team_ids, user_permissions
-from app.services import get_for_update, get_or_404, log_activity, notify
+from app.services import assigned_text, assigned_title, get_for_update, get_or_404, log_activity, notify
 
 router = APIRouter(prefix="/api", tags=["Lead transfer requests"])
 
@@ -353,7 +353,7 @@ def close(request: LeadTransferRequest, status_: str, note: str | None) -> None:
 
 # ---------- deciding: one request, or the ones ticked in To Approve (the same rules for both) ----------
 
-def approve_one(db: Session, request_id: int, note: str | None) -> LeadTransferRequest:
+def approve_one(db: Session, request_id: int, note: str | None, quiet: bool = False) -> LeadTransferRequest:
     """Approves one request (not committed): the lead moves to the requester, or a pooled lead is assigned to them.
     Raises HTTPException (nothing changed) when it can't: 404 not found, 403 not yours to decide, 409 decided or
     changed meanwhile (decided by someone else, the pooled lead assigned, or the lead's owner changed since it was
@@ -361,7 +361,7 @@ def approve_one(db: Session, request_id: int, note: str | None) -> LeadTransferR
     me = acting_user()
     request, lead = decided(db, request_id)
     if is_pool_request(request):
-        approve_pool_request(db, request, lead, note)
+        approve_pool_request(db, request, lead, note, quiet=quiet)
         return request
     if not can_decide(db, lead):
         raise HTTPException(status_code=403, detail="Only the lead's owner, their Manager or the Admin can approve this")
@@ -392,8 +392,10 @@ def approve_one(db: Session, request_id: int, note: str | None) -> LeadTransferR
     return request
 
 
-def approve_pool_request(db: Session, request: LeadTransferRequest, lead: Lead, note: str | None) -> None:
-    """The Admin or the requester's Manager approves a request for a pooled lead: it is assigned to the requester."""
+def approve_pool_request(db: Session, request: LeadTransferRequest, lead: Lead, note: str | None,
+                         quiet: bool = False) -> None:
+    """The Admin or the requester's Manager approves a request for a pooled lead: it is assigned to the requester.
+    quiet (several approved at once): the requester gets one email for all of them from the caller."""
     me = acting_user()
     if not can_decide(db, lead, request):
         raise HTTPException(status_code=403, detail="Only the Admin, or the Manager the requester reports to (with "
@@ -409,7 +411,7 @@ def approve_pool_request(db: Session, request: LeadTransferRequest, lead: Lead, 
     text = f"Request approved by {me.full_name}. Reason: {request.reason}"
     if request.decision_note:
         text += f" • {request.decision_note}"
-    assign_from_pool(db, lead, target, me.id, text[:300], request=request)
+    assign_from_pool(db, lead, target, me.id, text[:300], request=request, quiet=quiet)
     log_activity(db, me.id, "Lead request approved", lead.name, f"From the Unassigned Pool to {target.full_name}",
                  record=("lead", lead.id))
 
@@ -460,8 +462,10 @@ def decide_many(data: schemas.TransferRequestBulkDecision, db: Session = Depends
     Manager. Only the ids sent are decided (up to 100), never a whole filter. Each one goes through the same checks
     as deciding it alone (approve_one / reject_one: who may decide it, still pending, lead still open and with the
     same owner, a pooled lead still unassigned), under its own locks and its own save, so one that can't be decided
-    changes nothing and doesn't stop the others. Each decided request keeps its own history, Activity Log line and
-    the requester's notification, exactly as a single decision; nothing is sent for one that wasn't decided.
+    changes nothing and doesn't stop the others. Each decided request keeps its own history and Activity Log line.
+    Requests for pooled leads approved together: each requester gets one email with the count ("approved your request
+    for assignment: 10 new leads are assigned to you"); other decisions tell the requester one by one, as a single
+    decision does. Nothing is sent for one that wasn't decided.
     Results: done (approved or rejected), conflicts (decided or changed by someone else meanwhile: nothing was
     overwritten) and skipped (not allowed, or not possible now), each with the reason. Sending the same ids twice
     decides nothing the second time: they are no longer pending (conflicts)."""
@@ -472,21 +476,30 @@ def decide_many(data: schemas.TransferRequestBulkDecision, db: Session = Depends
     note = (data.note or "").strip() or None
     if data.decision == "reject" and not note:
         raise HTTPException(status_code=422, detail=REJECT_REASON_REQUIRED)
-    decide = approve_one if data.decision == "approve" else reject_one
+    approving = data.decision == "approve"
     done, conflicts, skipped = [], [], []
+    granted: dict[int, int] = {}  # requester -> pooled leads approved for them now (one email each, after the loop)
     for request_id in sorted(set(data.request_ids)):  # one at a time, in id order (each locks its lead, then itself)
         found = db.get(LeadTransferRequest, request_id)
         row = {"id": request_id, "lead_id": found.lead_id if found else None,
                "lead_name": found.lead.name if found and found.lead else f"Request {request_id}",
                "requested_by_name": found.requested_by.full_name if found and found.requested_by else None}
         try:
-            request = decide(db, request_id, note)
+            pooled = approving and found is not None and is_pool_request(found)
+            request = approve_one(db, request_id, note, quiet=pooled) if approving else reject_one(db, request_id, note)
             db.commit()  # this request's decision, history, notifications and emails (sent once it is saved)
+            if pooled:
+                granted[request.requested_by_id] = granted.get(request.requested_by_id, 0) + 1
         except HTTPException as exc:
             db.rollback()  # nothing of this one is kept or sent
             (conflicts if exc.status_code == 409 else skipped).append(row | {"reason": str(exc.detail)})
             continue
         done.append(row | {"status": request.status})
+    if granted:  # pooled leads approved together: one email per requester ("approved ... 10 new leads")
+        for user_id, n in granted.items():
+            notify(db, user_id, assigned_title(n), assigned_text(me.full_name, n, approved=True), link="/leads",
+                   category="assignment")
+        db.commit()
     count = len(done)
     return {"decision": data.decision, "approved" if data.decision == "approve" else "rejected": count,
             "done": done, "conflicts": conflicts, "skipped": skipped}

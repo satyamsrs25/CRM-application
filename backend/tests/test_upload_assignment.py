@@ -1,5 +1,6 @@
-"""Bulk upload: unique emails, the company-domain rule, and who owns the uploaded leads (one person, the file's
-Lead Owner column, or shared evenly), like Salesforce's Data Import Wizard. All data is made up."""
+"""Bulk upload: unique emails, the company-domain rule, and who owns the uploaded leads (the file's Lead Owner /
+Lead Owner Email columns, else the Unassigned Pool). Users: 1 Priya (Manager), 2 Ravi (Salesperson), 3 Asha (Admin).
+All data is made up."""
 import csv
 import io
 
@@ -26,8 +27,8 @@ def add_salesperson(client, name, email):
     return res.json()["id"]
 
 
-def owners_of(client, *last_names):
-    items = login_as(client, 1).get("/api/leads/page", params={"view": "all", "limit": 500}).json()["items"]
+def owners_of(client, *last_names, as_user=1):
+    items = login_as(client, as_user).get("/api/leads/page", params={"view": "all", "limit": 500}).json()["items"]
     return {l["last_name"]: l["owner_id"] for l in items if l["last_name"] in last_names}
 
 
@@ -60,9 +61,9 @@ def test_emails_already_in_the_crm_are_skipped_whatever_the_stage(client):
     assert "old@acme-example.com is already in the CRM" in body["errors"][0]["reason"]
 
 
-def test_uploads_go_to_the_unassigned_pool_whatever_owner_is_sent(client):
-    """Every uploaded lead starts with no owner (the Unassigned Pool), whoever uploads it. An owner sent with the
-    upload (the old one / even / counts choices) is not used: the result says so, and the uploader is Created By."""
+def test_rows_without_an_owner_go_to_the_unassigned_pool_whatever_owner_is_sent(client):
+    """A row with no Lead Owner goes to the Unassigned Pool, whoever uploads it. An owner sent with the upload form
+    (the old one / even / counts choices) is not used, and the uploader is Created By."""
     tara = add_salesperson(client, "Tara Nair", "tara@crm.test")
     ravi = login_as(client, 2)
     for form in ({}, {"owner_id": "1"}, {"assign": "even", "owner_ids": [2, tara]},
@@ -70,10 +71,9 @@ def test_uploads_go_to_the_unassigned_pool_whatever_owner_is_sent(client):
         res = upload(ravi, rows(2), dry_run=True, **form)
         assert res.status_code == 200, (form, res.text)
         body = res.json()
-        assert (body["owner"], body["owners"], body["pool"]) == ("Unassigned Pool", [], True)
+        assert (body["owner"], body["pool"], body["pooled"]) == ("Unassigned Pool", True, 2)
+        assert body["owners"] == [{"id": 0, "name": "Unassigned Pool", "count": 2}]
         assert all(p["owner_name"] == "Unassigned Pool" for p in body["preview"])
-        assert "Unassigned Pool" in body["assign_note"]
-        assert ("owner chosen for this upload was not used" in body["assign_note"]) == bool(form)
     done = upload(ravi, rows(3), owner_id=str(tara), assign="one").json()
     assert done["created"] == 3
     got = owners_of(client, "RowA", "RowB", "RowC")
@@ -86,24 +86,77 @@ def test_uploads_go_to_the_unassigned_pool_whatever_owner_is_sent(client):
         assert not any(n["title"] in ("Leads assigned to you", "Leads created for your team") for n in bell)
 
 
-def test_a_lead_owner_column_is_not_used(client):
+def test_the_admin_assigns_each_lead_to_the_owner_in_the_file(client):
+    """The Admin's upload: a Lead Owner (name, any case and spacing) or Lead Owner Email goes straight to that user,
+    Salesperson, Manager or Admin, as an assignment from the pool. Other rows go to the pool with the reason."""
     tara = add_salesperson(client, "Tara Nair", "tara@crm.test")
-    data = [["Ana", "ByEmail", "Acme", "byemail@acme-example.com", "acme-example.com", "TARA@crm.test"],
-            ["Ana", "ByName", "Acme", "byname@acme-example.com", "acme-example.com", "ravi kumar"],
-            ["Ana", "Blank", "Acme", "blank@acme-example.com", "acme-example.com", ""]]
-    res = upload(login_as(client, 3), data, assign="column", owner_id=str(tara))  # the Admin: the same pool
+    out = io.StringIO()
+    csv.writer(out).writerows([
+        ["First Name", "Last Name", "Company", "Email", "Website", "Lead Owner", "Lead Owner Email"],
+        ["Ana", "ByEmail", "Acme", "byemail@acme-example.com", "acme-example.com", "", "TARA@crm.test"],
+        ["Ana", "ByName", "Acme", "byname@acme-example.com", "acme-example.com", "  ravi   KUMAR ", ""],
+        ["Ana", "Manager", "Acme", "manager@acme-example.com", "acme-example.com", "Priya Sharma", ""],
+        ["Ana", "Admin", "Acme", "admin@acme-example.com", "acme-example.com", "", "asha@crm.test"],
+        ["Ana", "Blank", "Acme", "blank@acme-example.com", "acme-example.com", "", ""],
+        ["Ana", "Nobody", "Acme", "nobody@acme-example.com", "acme-example.com", "No Such Person", ""],
+    ])
+    send = lambda dry: login_as(client, 3).post(  # login_as switches the one test client
+        "/api/leads/import", data={"dry_run": str(dry).lower(), "owner_id": str(tara)},
+        files={"file": ("owners.csv", out.getvalue().encode(), "text/csv")})
+    check = send(True)
+    assert check.status_code == 200, check.text
+    body = check.json()
+    assert body["pool"] is False and body["pooled"] == 2 and body["created"] == 0
+    assert [(o["name"], o["count"]) for o in body["owners"]] == [
+        ("Asha Rao", 1), ("Priya Sharma", 1), ("Ravi Kumar", 1), ("Tara Nair", 1), ("Unassigned Pool", 2)]
+    assert {"Lead Owner", "Lead Owner Email"} <= set(body["columns_used"])
+    assert [p["owner_name"] for p in body["preview"]] == ["Tara Nair", "Ravi Kumar", "Priya Sharma", "Asha Rao",
+                                                         "Unassigned Pool"]
+    reasons = {w["name"]: w["reason"] for w in body["warnings"]}
+    assert reasons["Ana Nobody"] == "Owner not used (no user is called No Such Person): added to the Unassigned Pool"
+    assert owners_of(client, "ByEmail", as_user=3) == {}  # a check saves nothing
+
+    done = send(False).json()
+    assert done["created"] == 6
+    assert owners_of(client, "ByEmail", "ByName", "Manager", "Admin", "Blank", "Nobody", as_user=3) == {
+        "ByEmail": tara, "ByName": 2, "Manager": 1, "Admin": 3, "Blank": None, "Nobody": None}
+    # the assigned lead: in its owner's list, assignment time and Transfer History saved, owner told once
+    mine = login_as(client, 2).get("/api/leads/page", params={"view": "my"}).json()["items"]
+    lead = next(l for l in mine if l["last_name"] == "ByName")
+    assert lead["assigned_at"] and not lead["in_pool"] and lead["created_by_id"] == 3
+    detail = login_as(client, 2).get(f"/api/leads/{lead['id']}").json()
+    assert [(t["from_user_id"], t["to_user_id"], t["transferred_by_id"]) for t in detail["transfers"]] == [(None, 2, 3)]
+    told = [n for n in login_as(client, 2).get("/api/notifications").json() if n["title"] == "New lead assigned to you"]
+    # the email doesn't say the lead came from an upload
+    assert len(told) == 1 and told[0]["message"] == "Asha Rao has assigned 1 new lead to you."
+    # the uploader isn't told about leads they gave themselves
+    assert not any("assigned to you" in n["title"] for n in login_as(client, 3).get("/api/notifications").json())
+
+
+def test_a_manager_assigns_to_their_team_and_a_salesperson_only_to_themselves(client):
+    tara = add_salesperson(client, "Tara Nair", "tara@crm.test")
+    res = login_as(client, 3).put("/api/users/2", json={"reports_to_id": 1})  # Ravi reports to Priya
     assert res.status_code == 200, res.text
-    body = res.json()
-    assert body["created"] == 3 and body["owner"] == "Unassigned Pool"
-    assert "Lead Owner" in body["columns_ignored"] and "Lead Owner" not in body["columns_used"]
-    assert '"Lead Owner" column was not used' in body["assign_note"]
-    assert body["owner_ignored"].startswith("The file's \"Lead Owner\" column was not used")
-    assert not any("Owner" in w["reason"] for w in body["warnings"])
-    assert owners_of(client, "ByEmail", "ByName", "Blank") == {"ByEmail": None, "ByName": None, "Blank": None}
-    # an upload without that column still works (it was required for the old "column" choice)
+    data = [["Ana", "Team", "Acme", "team@acme-example.com", "acme-example.com", "Ravi Kumar"],
+            ["Ana", "Self", "Acme", "self@acme-example.com", "acme-example.com", "Priya Sharma"],
+            ["Ana", "Other", "Acme", "other@acme-example.com", "acme-example.com", "Tara Nair"]]
+    body = upload(login_as(client, 1), data).json()  # Priya, a Manager
+    assert owners_of(client, "Team", "Self", "Other", as_user=3) == {"Team": 2, "Self": 1, "Other": None}
+    assert body["warnings"][0]["reason"] == ("Owner not used (you can't assign leads to Tara Nair): "
+                                             "added to the Unassigned Pool")
+    data = [["Ana", "Mine", "Acme", "mine@acme-example.com", "acme-example.com", "ravi@crm.test"],
+            ["Ana", "Boss", "Acme", "boss@acme-example.com", "acme-example.com", "Priya Sharma"]]
+    upload(login_as(client, 2), data)  # Ravi, a Salesperson
+    assert owners_of(client, "Mine", "Boss", as_user=3) == {"Mine": 2, "Boss": None}
+    # an inactive user isn't given leads
+    assert login_as(client, 3).put(f"/api/users/{tara}", json={"is_active": False}).status_code == 200
+    body = upload(login_as(client, 3), [["Ana", "Gone", "Acme", "gone@acme-example.com", "acme-example.com",
+                                         "Tara Nair"]]).json()
+    assert owners_of(client, "Gone", as_user=3) == {"Gone": None} and "Tara Nair is inactive" in body["warnings"][0]["reason"]
+    # an upload without owner columns still works
     out = io.StringIO()
     csv.writer(out).writerows([["First Name", "Last Name", "Company"], ["Nia", "NoOwner", "Acme"]])
-    res = login_as(client, 1).post("/api/leads/import", data={"assign": "column", "dry_run": "true"},
+    res = login_as(client, 1).post("/api/leads/import", data={"dry_run": "true"},
                                    files={"file": ("x.csv", out.getvalue().encode(), "text/csv")})
     assert res.status_code == 200 and res.json()["ready"] == 1
 
