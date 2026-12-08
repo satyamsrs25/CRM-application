@@ -12,6 +12,7 @@ DROP TABLE IF EXISTS user_sessions CASCADE;
 DROP TABLE IF EXISTS password_tokens CASCADE;
 DROP TABLE IF EXISTS saved_views CASCADE;
 DROP TABLE IF EXISTS assistant_files CASCADE;
+DROP TABLE IF EXISTS outreach_conversations CASCADE;
 DROP TABLE IF EXISTS assistant_conversations CASCADE;
 DROP TABLE IF EXISTS opportunity_attachments CASCADE;
 DROP TABLE IF EXISTS lead_transfer_requests CASCADE;
@@ -554,6 +555,18 @@ CREATE TABLE assistant_conversations (
   updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX idx_assistant_conversations_user ON assistant_conversations (user_id, updated_at DESC);
+-- Outreach Agent: each user's saved chats, one per prospect (app/routers/outreach.py)
+CREATE TABLE outreach_conversations (
+  id            SERIAL PRIMARY KEY,
+  user_id       INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  title         VARCHAR(120) NOT NULL,
+  prospect_name VARCHAR(200) NOT NULL DEFAULT '',
+  company       VARCHAR(200) NOT NULL DEFAULT '',
+  state         TEXT NOT NULL DEFAULT '{}',
+  created_at    TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at    TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX idx_outreach_conversations_user ON outreach_conversations (user_id, updated_at DESC);
 CREATE TABLE assistant_files (
   id              SERIAL PRIMARY KEY,
   user_id         INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,

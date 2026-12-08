@@ -14,7 +14,8 @@ Two ways to run an open-source model (any model, not only Qwen):
   LLM_MODEL           the model name the server lists at /v1/models (the assistant needs one with tool calling)
   LLM_EMAIL_MODEL     email drafting's model; when not set, LLM_MODEL
   LLM_API_KEY         only if the server needs one (local servers usually don't)
-  LLM_TIMEOUT_SECONDS default 300 (open models on modest hardware can take minutes)
+  LLM_TIMEOUT_SECONDS default 300 for assistant requests
+  LLM_EMAIL_TIMEOUT_SECONDS email draft timeout; defaults to LLM_TIMEOUT_SECONDS
 
 Open models answer in different ways, and these are handled for all of them:
 - reasoning left in the reply (<think>, <thinking>, <reasoning>, or text ending in a lone closing tag): removed.
@@ -96,6 +97,10 @@ def llm_api_key() -> str:
 
 def llm_timeout() -> float:
     return float(os.getenv("LLM_TIMEOUT_SECONDS", "300") or 300)
+
+
+def llm_email_timeout() -> float:
+    return float(os.getenv("LLM_EMAIL_TIMEOUT_SECONDS", str(llm_timeout())) or llm_timeout())
 
 
 def without_thinking(text: str | None) -> str:

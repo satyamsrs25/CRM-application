@@ -8,7 +8,10 @@ python-multipart  # file uploads (email attachments)
 openpyxl  # Excel upload and download of leads
 httpx  # AI Assistant calls the OpenAI API (also used by the tests)
 pypdf  # AI Assistant: reads the text of attached PDFs
+Pillow  # LinkedIn screenshot OCR
+pytesseract  # LinkedIn screenshot OCR
 dnspython  # email campaigns: checks that a lead's email domain has a mail server (MX)
 phonenumbers==9.0.41  # contacts: country-aware phone number checks (Google's libphonenumber rules; frontend: libphonenumber-js)
+tzdata  # IANA timezone database for zoneinfo in minimal containers
 # tests
 pytest

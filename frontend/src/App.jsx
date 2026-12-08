@@ -4,7 +4,8 @@ import React, { useEffect, useState } from "react";
 import { api, setToken } from "./api";
 import { senderClosing } from "./domain";
 import { EmailComposer } from "./Email";
-import IdleSignOut from "./IdleSession";
+import OutreachAgent from "./OutreachAgent";
+import IdleSignOut from "./IdleSession.jsx";
 import { clearActivityClock, idleNotice, idleState, lastActivityTime, startActivityClock } from "./idleSession";
 import Header, { Sidebar } from "./Header";
 import ListView from "./ListView";
@@ -254,6 +255,7 @@ function Workspace({ user, onLogout, onSwitchAccount, onUserChanged }) {
   const [modal, setModal] = useState(null);
   const [toast, setToast] = useState("");
   const [composer, setComposer] = useState(null);
+  const [outreachOpen, setOutreachOpen] = useState(false);
   const [passwordOpen, setPasswordOpen] = useState(false);
   const [emailVersion, setEmailVersion] = useState(0);
   const [collapsed, setCollapsed] = useState(() => {
@@ -275,6 +277,7 @@ function Workspace({ user, onLogout, onSwitchAccount, onUserChanged }) {
   useEffect(() => {
     const onHash = () => {
       setRoute(readRoute());
+      setOutreachOpen(false);
       window.scrollTo(0, 0);
     };
     addEventListener("hashchange", onHash);
@@ -478,6 +481,21 @@ function Workspace({ user, onLogout, onSwitchAccount, onUserChanged }) {
           page
         )}
       </main>
+      {!outreachOpen && (
+        <button className="outreach-fab" aria-label="Open Outreach Agent" onClick={() => setOutreachOpen(true)}>
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M20 4H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h4v3.5l4.5-3.5H20a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2z" />
+            <path d="M7 9.5h10M7 13h6" />
+          </svg>
+          <span className="outreach-fab-label" aria-hidden="true">Outreach Agent</span>
+        </button>
+      )}
+      <OutreachAgent
+        open={outreachOpen}
+        onClose={() => setOutreachOpen(false)}
+        lead={section === "leads" && id ? data.leads.find((item) => String(item.id) === String(id)) || null : null}
+        user={user}
+      />
       {saving && (
         <div className="saving" role="status">
           Saving…

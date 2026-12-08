@@ -21,7 +21,7 @@ from app import logs, mailer, scheduler, schemas
 from app.security import authenticate, ensure_default_admin, require_admin
 from app.routers import (accounts, activity, analytics, assistant, attachments, auth, campaigns, deleted_leads, emails,
                          home, lead_enrichment, lead_files, leads, opportunities, opportunity_files, saved_views,
-                         tasks, transfer_requests, user_files)
+                         tasks, transfer_requests, user_files, outreach)
 from app import campaigns as campaign_sender
 
 logs.configure()  # one format, request IDs and redaction for every log line (app/logs.py, docs/logging.md)
@@ -220,6 +220,15 @@ def upgrade_database() -> None:
             kind VARCHAR(10) NOT NULL CHECK (kind IN ('text','image')), size_bytes INT NOT NULL, text TEXT, data BYTEA,
             created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"""))
         conn.execute(text("CREATE INDEX IF NOT EXISTS idx_assistant_files_user ON assistant_files (user_id)"))
+        # Outreach Agent: saved chats, one per prospect (history list, search by person or company)
+        conn.execute(text("""CREATE TABLE IF NOT EXISTS outreach_conversations (
+            id SERIAL PRIMARY KEY, user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            title VARCHAR(120) NOT NULL, prospect_name VARCHAR(200) NOT NULL DEFAULT '',
+            company VARCHAR(200) NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT '{}',
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"""))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS idx_outreach_conversations_user "
+                          "ON outreach_conversations (user_id, updated_at DESC)"))
         # "Set your password" (new user) and Forgot password links: only a hash of each link's token (app/password_links.py)
         conn.execute(text("""CREATE TABLE IF NOT EXISTS password_tokens (
             id SERIAL PRIMARY KEY, user_id INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -358,7 +367,7 @@ app.include_router(campaigns.public)
 for router in (user_files.router, emails.router, home.router, lead_files.router, lead_enrichment.router,
                lead_enrichment.contacts_router, campaigns.router, campaigns.leads_router, leads.router, opportunity_files.router,
                opportunities.router, attachments.router, tasks.router, accounts.router, activity.router, assistant.router,
-               transfer_requests.router, analytics.router, deleted_leads.router, saved_views.router):
+               transfer_requests.router, analytics.router, deleted_leads.router, saved_views.router, outreach.router):
     app.include_router(router, dependencies=[Depends(authenticate)])
 
 

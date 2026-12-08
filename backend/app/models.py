@@ -587,6 +587,22 @@ class AssistantConversation(Base):
     updated_at: Mapped[datetime | None] = mapped_column(server_default=func.now(), onupdate=func.now())
 
 
+class OutreachConversation(Base):
+    """One Outreach Agent chat (one prospect), kept for its user: the history list, searchable by person or company.
+    state: what the panel needs to reopen it (the profile text, every draft, the angle and statistic rotation)."""
+
+    __tablename__ = "outreach_conversations"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    title: Mapped[str] = mapped_column(String(120))
+    prospect_name: Mapped[str] = mapped_column(String(200), default="")
+    company: Mapped[str] = mapped_column(String(200), default="")
+    state: Mapped[str] = mapped_column(Text, default="{}")      # JSON
+    created_at: Mapped[datetime | None] = mapped_column(server_default=func.now())
+    updated_at: Mapped[datetime | None] = mapped_column(server_default=func.now(), onupdate=func.now())
+
+
 class AssistantFile(Base):
     """A file attached in the AI Assistant chat. Text is read out of documents when uploaded (the AI reads the text);
     images are kept so the AI can look at them. The bytes are deferred: lists never load them."""

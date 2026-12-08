@@ -84,6 +84,7 @@ export async function apiRequest(path, { method = "GET", body, signal } = {}) {
     });
   }
   // an answer that isn't the API's (e.g. a web page served instead of it): the API wasn't reached
+  if (response.status === 204) return null; // "No Content": done, nothing to read (e.g. a delete)
   if (result === null)
     throw Object.assign(new Error("The backend returned an unexpected response."), { unreachable: true });
   return result;
@@ -281,6 +282,13 @@ function saveWithFiles(path, fields, files, { failed, what }) {
 }
 
 export const api = {
+  outreachGenerate: (body) => apiRequest("/outreach/generate", { method: "POST", body, signal: AbortSignal.timeout(210000) }),
+  outreachChats: () => apiRequest("/outreach/conversations"),
+  outreachChat: (id) => apiRequest(`/outreach/conversations/${id}`),
+  createOutreachChat: (body) => apiRequest("/outreach/conversations", { method: "POST", body }),
+  saveOutreachChat: (id, body) => apiRequest(`/outreach/conversations/${id}`, { method: "PUT", body }),
+  renameOutreachChat: (id, title) => apiRequest(`/outreach/conversations/${id}`, { method: "PATCH", body: { title } }),
+  deleteOutreachChat: (id) => apiRequest(`/outreach/conversations/${id}`, { method: "DELETE" }),
   // actorId = the logged-in user, so the backend can tell an owner "assigned to you by ..."
   saveLead: (v, id, actorId) =>
     apiRequest(id ? `/leads/${id}` : "/leads", {
