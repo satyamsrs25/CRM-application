@@ -212,7 +212,9 @@ def test_an_upload_assigns_nobody_and_tells_nobody_then_one_assignment_tells_the
     res = login_as(client, PRIYA).post(f"/api/leads/{pool[0]['id']}/assign", json={"to_user_id": RAVI})
     assert res.status_code == 200, res.text
     [(title, message, link)] = bell(RAVI)
-    assert title == "Lead assigned to you" and "from the Unassigned Pool" in message
+    # the same words however the lead came in: no mention of the upload or the pool
+    assert title == "New lead assigned to you" and "Priya Sharma has assigned a new lead to you." in message
+    assert "Unassigned Pool" not in message and "Uploaded from" not in message
     assert link == f"/leads/{pool[0]['id']}"
     assert [m["to"] for m in outbox] == [["ravi@crm.test"]]  # one email, to the new owner only
     assert bell(PRIYA) == []  # the Manager who assigned it isn't told about their own action

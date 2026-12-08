@@ -64,10 +64,13 @@ def test_the_admin_approves_only_the_selected_requests_each_with_its_own_history
     for request_id in [*ravis, *tara]:
         row = request_row(request_id)
         assert (row.status, row.decided_by_id, row.decision_note) == ("Approved", ASHA, "Synthetic: approved together")
-    # the requester hears about each request once (as for single approvals); Sam's request wasn't selected
-    assert [t for t, _ in bell(RAVI)[ravi_bell:]] == ["Lead assigned to you", "Lead assigned to you"]
+    # each requester gets one email for all their approved leads (not one per lead); Sam's request wasn't selected
+    assert bell(RAVI)[ravi_bell:] == [("New leads assigned to you",
+                                       "Asha Rao approved your request for assignment: 2 new leads are assigned to you.")]
+    assert bell(team["tara"])[-1][0] == "New lead assigned to you"
     assert len(bell(team["sam"])) == sam_bell and request_row(sam[0]).status == "Pending"
-    assert sorted(m["to"][0] for m in outbox) == sorted(["ravi@crm.test", "ravi@crm.test", "tara@crm.test"])
+    assert sorted(m["to"][0] for m in outbox) == sorted(["ravi@crm.test", "tara@crm.test"])
+    assert all("Unassigned Pool" not in message for _, message in bell(RAVI)[ravi_bell:] + bell(team["tara"])[-1:])
 
 
 def test_a_manager_decides_only_their_own_teams_requests(client, team):
@@ -184,7 +187,7 @@ def test_notification_emails_follow_each_persons_settings(client, team, outbox):
     outbox.clear()
     assert decide(client, ASHA, "approve", [ravi, tara]).json()["approved"] == 2
     assert [m["to"][0] for m in outbox] == ["ravi@crm.test"]  # Tara turned assignment emails off
-    assert bell(team["tara"])[-1][0] == "Lead assigned to you"  # the bell still tells her
+    assert bell(team["tara"])[-1][0] == "New lead assigned to you"  # the bell still tells her
 
 
 @pytest.mark.parametrize("ids", [[], list(range(1, 102))])

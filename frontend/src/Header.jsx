@@ -145,7 +145,7 @@ function GlobalSearch() {
 
 const POLL_MS = 15000;
 const iconFor = (n) =>
-  n.kind === "reminder" ? "task" : n.title.startsWith("Lead") ? "lead" : n.title.startsWith("Opportunity") ? "opportunity" : "task";
+  n.kind === "reminder" ? "task" : /^(New )?leads?\b/i.test(n.title) ? "lead" : n.title.startsWith("Opportunity") ? "opportunity" : "task";
 
 // The bell. Two kinds of notifications:
 //  - updates (stage changes, assignments): pop up in the corner when they arrive (the pop-up goes away by

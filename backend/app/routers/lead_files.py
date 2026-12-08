@@ -24,13 +24,13 @@ from app.database import get_db
 from app.idle_reminders import cutoff_now, idle_condition
 from app.models import Account, ActivityLog, Contact, Lead, LeadTransfer, StageHistory, User
 from app.security import acting_user, can_view, require, sees_pool_contacts, team_ids, visible
-from app.regions import country_name, region_from_text, supported
+from app.regions import country_name, region_from_location, region_from_text, supported
 from app.serializers import lead_out
 from app.stage_clock import CATEGORIES, Clock, clock_rows, order_by_clock, stage_clocks
 from pydantic_core import PydanticCustomError
 
 from app.text_rules import has_letter, person_name_problem, text_problem
-from app.services import (activity_condition, email_matches_website, is_personal_email, log_activity, notify,
+from app.services import (activity_condition, assigned_text, assigned_title, email_matches_website, is_personal_email, log_activity, notify,
                           notify_data_owners, now, website_host)
 
 router = APIRouter(prefix="/api/leads", tags=["Leads: upload and download"])
@@ -48,7 +48,9 @@ COLUMNS = {
     "full_name": ("name", "fullname", "contactname", "leadname"),
     "title": ("title", "jobtitle", "designation", "position"),
     "company": ("company", "companyname", "account", "accountname", "organization", "organisation"),
-    "owner": ("leadowner", "owner", "owneremail", "assignedto", "assignto", "salesperson", "salesrep"),
+    # who owns the lead: a name and/or an email column (lead_owners)
+    "owner": ("leadowner", "owner", "leadownername", "ownername", "assignedto", "assignto", "salesperson", "salesrep"),
+    "owner_email": ("leadowneremail", "owneremail", "assignedtoemail", "salespersonemail", "salesrepemail"),
     "email": ("email", "emailaddress", "workemail", "businessemail"),
     "phone": ("phone", "workdirectphone", "mobilephone", "mobile", "corporatephone", "phonenumber", "directphone",
               "companyphone", "otherphone"),
@@ -247,10 +249,16 @@ def parse(header: list[str], rows: list[list]):
         if email and email_problem(email):
             problems.append(email_problem(email))
         region_text = raw.get("region_country") or ""
-        region, ambiguous = region_from_text(region_text)
+        region, ambiguous = region_from_text(region_text)  # the saved Region: only from the Region (Country) column
         phone = None
         if raw.get("phone"):
-            phone, phone_issue = upload_phone(raw["phone"], region)
+            # the country the phone is read for: the Region (Country) column; else, for a number without its own
+            # +code, the row's country from its Country, Location or State column (Texas -> US); India only when
+            # nothing in the row says. A number written with its own +code is that country's.
+            phone_region = region if region_text else (
+                None if raw["phone"].strip().startswith("+") else
+                region_from_location(country=raw.get("country"), location=raw.get("location"), state=raw.get("state")))
+            phone, phone_issue = upload_phone(raw["phone"], phone_region)
             if phone_issue:
                 problems.append(phone_issue)
         if problems:
@@ -323,6 +331,7 @@ def parse(header: list[str], rows: list[list]):
             warnings.append({"row": number_in_file, "reason": f"Check: email '{lead['email']}' is on another domain "
                                                                f"than the company website ({website_host(lead['company_website'])})"})
         lead["_owner"] = (raw.get("owner") or "").strip()
+        lead["_owner_email"] = (raw.get("owner_email") or "").strip()
         lead["_row"] = number_in_file
         leads.append(lead)
     return leads, errors, warnings, mapped, ignored
@@ -361,30 +370,67 @@ def drop_duplicates(db: Session, leads: list[dict], errors: list[dict]) -> list[
     return keep
 
 
-# Every uploaded lead starts in the Unassigned Pool (no owner), whoever uploads it: the uploader is its Created By.
+# An uploaded lead goes to the owner named in the file (Lead Owner / Lead Owner Email), else the Unassigned Pool.
+# The uploader is always its Created By.
 POOL_NAME = "Unassigned Pool"
-POOL_NOTE = ("Uploaded leads go to the Unassigned Pool. The Admin or a Manager assigns each lead to a Salesperson; "
-             "Salespeople can request a lead from Leads > Unassigned Leads.")
+
+
+def lead_owners(db: Session, me, leads: list[dict]) -> tuple[dict[int, User], list[dict]]:
+    """Each row's owner from the file: {row: user}, and a note for each row whose owner can't be used (that row goes
+    to the Unassigned Pool). The email is matched first (emails are unique), else the full name; both ignore case and
+    extra spaces. Who the uploader may give leads to: the Admin, any active user (Salesperson, Manager or Admin); a
+    Manager, themselves and their team; a Salesperson, only themselves."""
+    named = [l for l in leads if l.get("_owner") or l.get("_owner_email")]
+    if not named:
+        return {}, []
+    squash = lambda text: " ".join(str(text).split()).lower()
+    users = db.scalars(select(User)).all()
+    by_email = {squash(u.email): u for u in users}
+    by_name: dict[str, list[User]] = {}
+    for u in users:
+        by_name.setdefault(squash(u.full_name), []).append(u)
+    team = team_ids(db, me.id) if me.role == "Manager" else set()
+    owners, notes = {}, []
+    for lead in named:
+        email, name = lead.get("_owner_email"), lead.get("_owner")
+        if not email and "@" in name:  # an email in the Lead Owner column
+            email = name
+        if email:
+            found = by_email.get(squash(email))
+            reason = None if found else f"no user has the email {email}"
+        else:
+            matches = by_name.get(squash(name), [])
+            found = matches[0] if len(matches) == 1 else None
+            reason = (None if found else f"more than one user is called {name}; add their email" if matches
+                      else f"no user is called {name}")
+        if found and not found.is_active:
+            reason = f"{found.full_name} is inactive"
+        elif found and not (me.is_admin or found.id == me.id or found.id in team):
+            reason = f"you can't assign leads to {found.full_name}"
+        if reason:
+            notes.append({"row": lead["_row"], "reason": f"Owner not used ({reason}): added to the {POOL_NAME}"})
+        else:
+            owners[lead["_row"]] = found
+    return owners, notes
 
 
 @router.post("/import")
 async def import_leads(
     file: UploadFile = File(...),
-    # older screens sent who should own the leads: uploads always go to the Unassigned Pool now, so these are not used
-    owner_id: int | None = Form(None, description="Not used: uploaded leads go to the Unassigned Pool"),
-    assign: str | None = Form(None, description="Not used: uploaded leads go to the Unassigned Pool"),
-    owner_ids: list[int] = Form([], description="Not used: uploaded leads go to the Unassigned Pool"),
-    counts: list[str] = Form([], description="Not used: uploaded leads go to the Unassigned Pool"),
+    # older screens sent who should own the leads: the owner comes from the file now, so these are not used
+    owner_id: int | None = Form(None, description="Not used: the owner comes from the file's Lead Owner columns"),
+    assign: str | None = Form(None, description="Not used"),
+    owner_ids: list[int] = Form([], description="Not used"),
+    counts: list[str] = Form([], description="Not used"),
     dry_run: bool = Form(True),
     db: Session = Depends(get_db),
 ):
     """Upload leads from Excel / CSV. dry_run=true (default) only checks the file and shows what would happen.
 
-    Every uploaded lead starts in the Unassigned Pool (no owner), whoever uploads it (Admin, Manager or Salesperson).
-    The uploader is saved as Created By, not as the owner. An owner sent with the upload, or a Lead Owner column in
-    the file, is not used (the result says so). The Admin or a Manager then assigns each lead, one at a time
-    (routers/leads.py assign); Salespeople can request one (routers/transfer_requests.py). Nobody is told that leads
-    were assigned to them, because none were."""
+    Owner: a row with a Lead Owner (name) and/or Lead Owner Email goes straight to that user when the uploader may
+    give them leads (lead_owners), as if assigned from the Unassigned Pool: the assignment time, Transfer History and
+    Activity Log are saved, and each owner (other than the uploader) is told once with a count. Every other row goes
+    to the Unassigned Pool; a row whose owner can't be used is listed with the reason. The uploader is Created By."""
     me = require("import_leads")
     content = await file.read(MAX_FILE_BYTES + 1)
     if len(content) > MAX_FILE_BYTES:
@@ -395,17 +441,16 @@ async def import_leads(
     if len(rows) > MAX_ROWS:
         raise HTTPException(status_code=400, detail=f"Upload up to {MAX_ROWS:,} rows per file. Split the file and upload each part.")
     leads, errors, warnings, mapped, ignored = parse(header, rows)
-    # a Lead Owner column is read (so it isn't mistaken for another field) but never used
-    owner_columns = [h for h in header if h and LOOKUP.get(key(h)) == "owner"]
-    mapped = [h for h in mapped if h not in owner_columns]
-    ignored = [*ignored, *owner_columns]
     leads = drop_duplicates(db, leads, errors)
-    notes = [POOL_NOTE]
-    if owner_columns:
-        notes.append(f"The file's \"{owner_columns[0]}\" column was not used: uploaded leads have no owner until "
-                     "they are assigned.")
-    if owner_id is not None or owner_ids or counts or (assign or "pool") != "pool":
-        notes.append("The owner chosen for this upload was not used.")
+    owners, owner_notes = lead_owners(db, me, leads)
+    warnings = [*warnings, *owner_notes]
+    split: dict[int, dict] = {}  # owner id -> {"id", "name", "count"}
+    for lead in leads:
+        if (user := owners.get(lead["_row"])) is not None:
+            split.setdefault(user.id, {"id": user.id, "name": user.full_name, "count": 0})["count"] += 1
+    pooled = len(leads) - sum(o["count"] for o in split.values())
+    owner_list = sorted(split.values(), key=lambda o: o["name"]) + (
+        [{"id": 0, "name": POOL_NAME, "count": pooled}] if pooled else [])
 
     kept = {l["_row"] for l in leads}
     warnings = sorted((w for w in warnings if w["row"] in kept), key=lambda w: w["row"])
@@ -417,36 +462,51 @@ async def import_leads(
         "ready": len(leads),
         "duplicates": skipped,
         "invalid": len(errors) - skipped,
-        "owner": POOL_NAME,
-        "owners": [],
-        "pool": True,
-        "assign_note": " ".join(notes),
-        "owner_ignored": " ".join(notes[1:]) or None,  # only what wasn't used (the screen already explains the pool)
+        "owner": POOL_NAME if not split else ", ".join(o["name"] for o in owner_list),
+        "owners": owner_list,  # who gets how many (the Unassigned Pool has id 0)
+        "pool": not split,
+        "pooled": pooled,
         "columns_used": mapped,
         "columns_ignored": ignored,
         "errors": issue_list(errors, header, rows, LOOKUP),
         "with_blanks": len({w["row"] for w in warnings}),  # uploaded, with a note (a wrong value left blank...)
         "warnings": issue_list(warnings, header, rows, LOOKUP, "Changed"),
         "preview": [{k: (float(v) if isinstance(v, Decimal) else v) for k, v in l.items() if not k.startswith("_")}
-                    | {"owner_name": POOL_NAME} for l in leads[:5]],
+                    | {"owner_name": owners[l["_row"]].full_name if l["_row"] in owners else POOL_NAME}
+                    for l in leads[:5]],
         "created": 0,
     }
     if dry_run or not leads:
         logs.upload_summary(log, "lead_upload", result, dry_run)
         return result
     note = f"Uploaded from {file.filename}"
+    assigned_at = now()
     for i in range(0, len(leads), CHUNK):
+        chunk = leads[i:i + CHUNK]
         batch = [{k: v for k, v in l.items() if not k.startswith("_")}
-                 | {"owner_id": None, "created_by_id": me.id, "stage": LEAD_START, "untouched": True,
+                 | {"owner_id": owners[l["_row"]].id if l["_row"] in owners else None,
+                    "assigned_at": assigned_at if l["_row"] in owners else None,
+                    "created_by_id": me.id, "stage": LEAD_START, "untouched": True,
                     "uploaded_from": (file.filename or "file")[:255]}
-                 for l in leads[i:i + CHUNK]]
-        ids = db.scalars(insert(Lead).returning(Lead.id), batch).all()
+                 for l in chunk]
+        ids = db.scalars(insert(Lead).returning(Lead.id, sort_by_parameter_order=True), batch).all()
         db.execute(insert(StageHistory), [{"lead_id": lead_id, "from_stage": None, "to_stage": LEAD_START,
                                            "changed_by_id": me.id, "note": note} for lead_id in ids])
+        # a lead given an owner from the file: Transfer History shows "Unassigned Pool -> owner"
+        handed = [{"lead_id": lead_id, "from_user_id": None, "to_user_id": owners[l["_row"]].id,
+                   "transferred_by_id": me.id, "note": note}
+                  for lead_id, l in zip(ids, chunk) if l["_row"] in owners]
+        if handed:
+            db.execute(insert(LeadTransfer), handed)
         result["created"] += len(ids)
+    for owner in split.values():  # each owner gets one email with how many leads they got (the upload isn't mentioned)
+        if owner["id"] != me.id:
+            notify(db, owner["id"], assigned_title(owner["count"]), assigned_text(me.full_name, owner["count"]),
+                   link="/leads", category="assignment")
+    who = ", ".join(f"{o['name']} ({o['count']:,})" for o in owner_list)
     log_activity(db, me.id, "Leads uploaded", file.filename or "file",
                  f"{result['created']:,} created ({len(warnings):,} with notes) • {skipped:,} duplicates skipped"
-                 f" • {result['invalid']:,} invalid rows • Owner: {POOL_NAME}")
+                 f" • {result['invalid']:,} invalid rows • Owner: {who}")
     db.commit()
     logs.upload_summary(log, "lead_upload", result, dry_run)
     return result
