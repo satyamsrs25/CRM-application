@@ -175,6 +175,15 @@ def test_lead_email_drafting_on_an_openai_compatible_server(client, record, draf
     assert body["response_format"]["type"] == "json_schema" and "authorization" not in headers
 
 
+def test_qwen_25_compatible_server_skips_slow_json_schema_mode(client, record, drafting, monkeypatch):
+    monkeypatch.setenv("LLM_MODEL", "qwen2.5:7b-instruct")
+    replies, sent = drafting
+    replies.append((200, chat(model_reply("Demo availability", "Hi Jack,\n\nWhen would you be free for a demo?"))))
+    response = client.post("/api/emails/draft", json=request(record))
+    assert response.status_code == 200, response.text
+    assert "response_format" not in sent[-1][1]
+
+
 def test_a_server_without_json_schema_support_still_drafts(client, record, drafting):
     replies, sent = drafting
     replies += [(400, {"error": "response_format json_schema is not supported"}),
@@ -217,7 +226,7 @@ def test_email_drafting_mode_defaults(monkeypatch):
 # ---------- the setup check ----------
 
 def test_the_admin_can_check_an_openai_compatible_server(client, monkeypatch):
-    for name in ("OPENAI_API_KEY", "OLLAMA_MODEL", "OLLAMA_EMAIL_MODEL", "EMAIL_DRAFT_MODE"):
+    for name in ("OPENAI_API_KEY", "OLLAMA_MODEL", "OLLAMA_EMAIL_MODEL", "EMAIL_DRAFT_MODE", "LLM_EMAIL_MODEL", "LLM_API_KEY"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(ai_email, "api_key", lambda: "")
     monkeypatch.setenv("ASSISTANT_PROVIDER", "openai_compatible")

@@ -826,7 +826,7 @@ async def check_scope(question: dict, endpoint: str, key: str, local: bool) -> N
         raise HTTPException(422, NOT_CRM)
 
 
-async def compatible_text(payload: dict, purpose: str) -> str:
+async def compatible_text(payload: dict, purpose: str, timeout: float | None = None) -> str:
     """The same open-source request (written for Ollama) sent to an OpenAI-compatible server's /chat/completions:
     vLLM, LM Studio, llama.cpp server, LocalAI, TGI, or a hosted open-model API. The JSON schema goes as response_format
     (sent again without it when the server doesn't support it), and the JSON is pulled out of the reply; a reply with
@@ -837,8 +837,13 @@ async def compatible_text(payload: dict, purpose: str) -> str:
     key = local_ai.llm_api_key()
     options = payload.get("options", {})
     body = {"model": model, "messages": payload["messages"], "temperature": options.get("temperature", 0.2),
-            "max_tokens": options.get("num_predict", 1200), "stream": False,
-            "response_format": {"type": "json_schema", "json_schema": {"name": f"crm_{purpose}", "schema": payload["format"]}}}
+            "max_tokens": options.get("num_predict", 1200), "stream": False}
+    # Qwen 2.5 compatible servers can stall while compiling JSON-schema constraints for a long outreach prompt.
+    # The prompt already asks for one JSON object, and json_text() handles common wrappers, so leave schema mode off.
+    if not model.casefold().startswith("qwen2.5"):
+        body["response_format"] = {
+            "type": "json_schema", "json_schema": {"name": f"crm_{purpose}", "schema": payload["format"]}
+        }
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     url = f"{base}/chat/completions"
 
@@ -852,7 +857,7 @@ async def compatible_text(payload: dict, purpose: str) -> str:
 
     started = time.monotonic()
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(local_ai.llm_timeout(), connect=10.0)) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout or local_ai.llm_email_timeout(), connect=10.0)) as client:
             response = await client.post(url, headers=headers, json=body)
             if response.status_code in (400, 422) and "response_format" in body:  # no JSON-schema support
                 body = {k: v for k, v in body.items() if k != "response_format"}
@@ -887,11 +892,12 @@ async def compatible_text(payload: dict, purpose: str) -> str:
     return text
 
 
-async def provider_text(endpoint: str, payload: dict, key: str, local: bool, purpose: str) -> str:
+async def provider_text(endpoint: str, payload: dict, key: str, local: bool, purpose: str,
+                        timeout: float | None = None) -> str:
     """Sends one request to the drafting provider and returns the model's JSON text. Provider errors become short,
     safe messages; nothing from the provider's error text is shown."""
     if local and mode() == "openai_compatible":
-        return await compatible_text(payload, purpose)
+        return await compatible_text(payload, purpose, timeout)
     try:
         url = httpx.URL(endpoint)
         if url.scheme not in {"http", "https"} or not url.host or url.username or url.password or url.query or url.fragment:
@@ -901,7 +907,8 @@ async def provider_text(endpoint: str, payload: dict, key: str, local: bool, pur
     started = time.monotonic()
     try:
         # a local model may take two minutes to answer, but has 10 seconds to accept the connection
-        async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0) if local or custom_gateway() else 40.0) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout or 120.0, connect=10.0) if local or custom_gateway()
+                                     else (timeout or 40.0)) as client:
             # Local inference never receives the OpenAI key, including in request headers.
             response = await client.post(endpoint, headers={} if local else {"Authorization": f"Bearer {key}"}, json=payload)
             if local and local_ai.refuses_think(response):  # a model without a thinking switch

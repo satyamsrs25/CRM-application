@@ -3359,6 +3359,107 @@ a.pill:hover {
 .activity-table td.nowrap {
   white-space: nowrap;
 }
+
+.outreach-agent-launch { display: inline-flex; align-items: center; justify-content: center; }
+/* Outreach Agent: round button at the bottom right; on hover it rings like a phone, with pulse waves and a label */
+.outreach-fab { position: fixed; right: 24px; bottom: 24px; z-index: 60; display: grid; place-items: center; width: 56px; height: 56px; padding: 0; border: 0; border-radius: 50%; color: #fff; background: linear-gradient(135deg, var(--brand, #0176d3), #5b5bf7); box-shadow: 0 8px 20px rgb(1 118 211 / 35%); cursor: pointer; transition: transform 0.2s ease, box-shadow 0.2s ease; }
+.outreach-fab svg { position: relative; z-index: 1; width: 26px; height: 26px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; transform-origin: 50% 60%; }
+.outreach-fab::before, .outreach-fab::after { content: ""; position: absolute; inset: 0; border: 2px solid var(--brand, #0176d3); border-radius: 50%; opacity: 0; pointer-events: none; }
+.outreach-fab:hover, .outreach-fab:focus-visible { transform: scale(1.07); box-shadow: 0 12px 28px rgb(1 118 211 / 45%); outline: none; }
+.outreach-fab:hover svg, .outreach-fab:focus-visible svg { animation: outreach-ring 1.1s ease-in-out infinite; }
+.outreach-fab:hover::before, .outreach-fab:focus-visible::before { animation: outreach-wave 1.4s ease-out infinite; }
+.outreach-fab:hover::after, .outreach-fab:focus-visible::after { animation: outreach-wave 1.4s ease-out 0.7s infinite; }
+.outreach-fab-label { position: absolute; right: calc(100% + 12px); top: 50%; padding: 6px 12px; border-radius: 8px; background: #1f2937; color: #fff; font-size: 13px; font-weight: 600; white-space: nowrap; opacity: 0; transform: translate(6px, -50%); transition: opacity 0.2s ease, transform 0.2s ease; pointer-events: none; }
+.outreach-fab:hover .outreach-fab-label, .outreach-fab:focus-visible .outreach-fab-label { opacity: 1; transform: translate(0, -50%); }
+@keyframes outreach-ring {
+  0%, 60%, 100% { transform: rotate(0); }
+  6% { transform: rotate(-20deg); }
+  12% { transform: rotate(18deg); }
+  18% { transform: rotate(-16deg); }
+  24% { transform: rotate(14deg); }
+  30% { transform: rotate(-10deg); }
+  36% { transform: rotate(8deg); }
+  42% { transform: rotate(-4deg); }
+  48% { transform: rotate(2deg); }
+}
+@keyframes outreach-wave { 0% { transform: scale(1); opacity: 0.6; } 100% { transform: scale(1.75); opacity: 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .outreach-fab:hover svg, .outreach-fab:focus-visible svg, .outreach-fab::before, .outreach-fab::after { animation: none; }
+}
+.outreach-agent-backdrop { position: fixed; inset: 0; z-index: 1200; display: flex; justify-content: flex-end; background: rgb(15 23 42 / 45%); }
+.outreach-agent-panel { width: min(520px, 100vw); height: 100%; overflow: auto; box-sizing: border-box; padding: 20px; background: var(--surface, #fff); box-shadow: -12px 0 32px rgb(15 23 42 / 18%); }
+.outreach-agent-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+.outreach-agent-header h2 { margin: 0; }
+.outreach-agent-grid { display: grid; gap: 12px; }
+.outreach-agent-grid label { display: grid; gap: 5px; font-weight: 600; }
+.outreach-agent-grid input, .outreach-agent-grid textarea, .outreach-agent-grid select { width: 100%; box-sizing: border-box; padding: 10px; border: 1px solid #cbd5e1; border-radius: 8px; font: inherit; }
+.outreach-agent-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.outreach-command-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.outreach-agent-result { display: grid; gap: 10px; padding: 14px; border: 1px solid var(--line, #d8dee8); border-radius: 12px; background: var(--surface, #fff); }
+
+/* Chat-style layout is scoped to Outreach Agent so the rest of the CRM is unchanged. */
+.outreach-chat-panel { display: flex; flex-direction: column; width: min(650px, 100vw); padding: 0; overflow: hidden; }
+/* Outreach Agent chats: the saved chats list on the left (like the AI Assistant), the chat on the right */
+.outreach-chat-panel.with-history { flex-direction: row; width: min(940px, 100vw); }
+.outreach-main { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; min-height: 0; }
+.outreach-history.ai-history { flex: 0 0 260px; box-sizing: border-box; min-width: 0; padding: 16px 12px; border: 0; border-right: 1px solid var(--line, #d8dee8); border-radius: 0; background: #f8fafc; }
+.outreach-history .ai-history-head { gap: 6px; }
+.outreach-history .ai-history-search { display: flex; }
+.outreach-title-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.outreach-history-show { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 8px; color: var(--text-weak, #64748b); }
+.outreach-history-show:hover, .outreach-history-show:focus-visible { background: #eef4ff; color: var(--brand, #0176d3); }
+.outreach-draft-meta { margin: 0 0 8px; color: var(--text-weak, #64748b); font-size: 12px; font-weight: 600; letter-spacing: 0.02em; }
+@media (max-width: 760px) {
+  .outreach-chat-panel.with-history { flex-direction: column; }
+  .outreach-history.ai-history { flex: 0 0 auto; max-height: 40vh; border-right: 0; border-bottom: 1px solid var(--line, #d8dee8); }
+}
+.outreach-chat-header { flex: 0 0 auto; min-height: 76px; box-sizing: border-box; margin: 0; padding: 16px 22px; border-bottom: 1px solid var(--line, #d8dee8); }
+.outreach-header-actions { display: flex; align-items: center; gap: 8px; }
+.outreach-chat-body { display: flex; flex: 1 1 auto; flex-direction: column; gap: 14px; min-height: 0; overflow-y: auto; padding: 22px 20px; }
+.outreach-welcome-message { align-self: flex-start; max-width: 92%; padding: 14px 16px; border-radius: 10px; background: #eef4fb; color: #24364b; line-height: 1.55; white-space: pre-line; }
+.outreach-user-message { align-self: flex-end; max-width: 92%; padding: 12px 16px; border-radius: 18px 18px 4px 18px; background: #e8f2ff; color: #173b61; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.outreach-chat-error, .outreach-chat-status { margin: 0; }
+.outreach-chat-draft { display: grid; align-self: stretch; gap: 14px; padding: 16px; border: 1px solid var(--line, #d8dee8); border-radius: 12px; background: var(--surface, #fff); }
+.outreach-draft-subject { display: grid; gap: 5px; }
+.outreach-draft-body { line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.outreach-draft-note { margin: 10px 0 0; padding: 8px 10px; border-left: 3px solid #d97706; border-radius: 6px; background: #fffbeb; color: #92400e; font-size: 13px; line-height: 1.45; }
+.outreach-previous-message { display: grid; gap: 6px; }
+.outreach-chat-footer { flex: 0 0 auto; border-top: 1px solid var(--line, #d8dee8); background: var(--surface, #fff); }
+.outreach-chat-footer .outreach-command-grid { display: flex; flex-wrap: wrap; gap: 8px; padding: 12px 16px 8px; }
+.outreach-chat-footer .outreach-command-grid .sf-button { flex: 1 1 auto; min-height: 40px; white-space: nowrap; }
+.outreach-composer { display: flex; align-items: center; padding: 12px 16px 14px; border-top: 1px solid var(--line, #d8dee8); }
+.outreach-composer-field { display: grid; grid-template-columns: 40px minmax(0, 1fr) 40px; grid-template-areas: "attachment attachment attachment" "plus input submit"; align-items: end; gap: 4px 8px; width: 100%; min-width: 0; padding: 7px 8px; border: 1px solid #cbd5e1; border-radius: 28px; background: var(--surface, #fff); transition: border-color .15s, box-shadow .15s; }
+.outreach-composer-field:focus-within { border-color: #0879d1; box-shadow: 0 0 0 2px rgb(8 121 209 / 16%); }
+.outreach-composer-field textarea { grid-area: input; align-self: center; width: 100%; min-width: 0; min-height: 40px; max-height: 160px; padding: 10px 2px; border: 0; outline: 0; resize: none; background: transparent; font: inherit; line-height: 1.4; }
+.outreach-composer-field textarea:focus { outline: none; box-shadow: none; }
+.outreach-icon-button { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; width: 44px; min-width: 44px; height: 44px; padding: 0; border: 1px solid #cbd5e1; border-radius: 50%; background: var(--surface, #fff); color: #0879d1; cursor: pointer; }
+.outreach-icon-button svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.outreach-icon-button:hover:not(:disabled) { background: #eff6ff; }
+.outreach-icon-button:disabled { cursor: default; opacity: .65; }
+.outreach-plus-button { grid-area: plus; align-self: end; border: 0; }
+.outreach-submit-button { grid-area: submit; align-self: end; border: 0; }
+.outreach-submit-button { background: #0879d1; color: #fff; }
+.outreach-submit-button:hover:not(:disabled) { background: #0567b4; }
+.outreach-copy-button { justify-self: start; }
+.outreach-image-thumb { position: relative; display: inline-flex; }
+.outreach-composer-attachment { position: relative; grid-area: attachment; justify-self: start; display: inline-flex; width: fit-content; max-width: 100%; padding: 2px; }
+.outreach-composer-attachment img { display: block; width: 72px; height: 72px; object-fit: cover; border: 1px solid #cbd5e1; border-radius: 12px; }
+.outreach-chat-panel .outreach-screenshot-preview .outreach-image-thumb img { display: block; width: auto; max-width: min(180px, 45vw); max-height: 230px; object-fit: contain; border: 1px solid #cbd5e1; border-radius: 10px; }
+.outreach-image-remove { position: absolute; top: -8px; right: -8px; display: grid; place-items: center; width: 25px; height: 25px; padding: 0; border: 1px solid #cbd5e1; border-radius: 50%; background: #fff; color: #334155; font-size: 20px; line-height: 1; cursor: pointer; box-shadow: 0 1px 4px rgb(15 23 42 / 18%); }
+.outreach-spinner { width: 18px; height: 18px; border: 2px solid rgb(255 255 255 / 45%); border-top-color: #fff; border-radius: 50%; animation: outreach-spin .7s linear infinite; }
+@keyframes outreach-spin { to { transform: rotate(360deg); } }
+.outreach-hidden-upload { display: none; }
+.outreach-chat-panel .outreach-screenshot-preview { display: flex; align-items: flex-start; gap: 12px; }
+.outreach-chat-panel .outreach-screenshot-preview img { width: auto; max-width: min(180px, 45%); max-height: 230px; object-fit: contain; }
+@media (max-width: 560px) {
+  .outreach-composer { padding: 10px; }
+  .outreach-composer-field { gap: 4px; }
+  .outreach-composer-field textarea { font-size: 14px; }
+  .outreach-chat-footer .outreach-command-grid { display: grid; grid-template-columns: 1fr 1fr; }
+  .outreach-chat-footer .outreach-command-grid .sf-button { white-space: normal; }
+}
+.outreach-screenshot-preview { display: flex; align-items: flex-start; gap: 10px; }
+.outreach-screenshot-preview img { width: 72px; max-height: 100px; object-fit: cover; border: 1px solid #cbd5e1; border-radius: 8px; }
 .activity-table td {
   white-space: normal;
 }
@@ -9339,4 +9440,222 @@ select:not([multiple]):not([size]):disabled {
   .list-controls > .list-search {
     flex: 1 1 100%;
   }
+}
+
+/* ---- Outreach chat list: ChatGPT-style top bar and New chat ---- */
+.outreach-side-top {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 4px 10px;
+}
+.outreach-side-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text, #0f172a);
+  font-size: 18px;
+  font-weight: 700;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.outreach-history .outreach-side-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: #5d6470;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+.outreach-history .outreach-side-icon:hover,
+.outreach-history .outreach-side-icon:focus-visible,
+.outreach-history .outreach-side-icon.on {
+  background: #e8ebf0;
+  color: #111827;
+}
+.outreach-history .outreach-new-chat {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: #1f2937;
+  font: inherit;
+  font-size: 15px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+.outreach-history .outreach-new-chat:hover,
+.outreach-history .outreach-new-chat:focus-visible {
+  background: #ececec;
+}
+.outreach-history .outreach-new-chat:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.outreach-history .outreach-new-chat svg {
+  flex: none;
+  color: #374151;
+}
+.outreach-side-search {
+  display: flex;
+  margin-top: 8px;
+  animation: outreach-search-in 0.15s ease-out;
+}
+@keyframes outreach-search-in {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: none; }
+}
+
+/* ---- Outreach: type the missing company website under a draft ---- */
+.outreach-site-form {
+  display: flex;
+  gap: 8px;
+  margin: 8px 0 0;
+}
+.outreach-site-form input {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line, #d8dee8);
+  border-radius: 8px;
+  font: inherit;
+  font-size: 14px;
+}
+.outreach-site-form input:focus {
+  border-color: var(--brand, #0176d3);
+  outline: 2px solid rgba(1, 118, 211, 0.2);
+}
+
+/* ---- Outreach: message types (A1 to A5) between New chat and the chat list ---- */
+.outreach-side-commands {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 6px 0 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line, #d8dee8);
+}
+.outreach-history .outreach-side-command {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: #1f2937;
+  font: inherit;
+  font-size: 14px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+.outreach-history .outreach-side-command:hover,
+.outreach-history .outreach-side-command:focus-visible {
+  background: #ececec;
+}
+.outreach-history .outreach-side-command.on {
+  background: #e8f1fd;
+  color: var(--brand, #0176d3);
+  font-weight: 600;
+}
+.outreach-history .outreach-side-command:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.outreach-side-code {
+  flex: none;
+  min-width: 28px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: #eef2f7;
+  color: #475569;
+  font-size: 12px;
+  font-weight: 700;
+  text-align: center;
+}
+.outreach-side-command.on .outreach-side-code {
+  background: var(--brand, #0176d3);
+  color: #fff;
+}
+.outreach-reply-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 8px 0 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #eef4ff;
+  color: #1f2937;
+  font-size: 14px;
+}
+
+/* ---- Outreach chat list: a ChatGPT style scroll bar (track at the panel edge, arrows, rounded thumb) ---- */
+.outreach-history .ai-history-list {
+  /* the standard scrollbar-width / scrollbar-color switch off the styled bar below, so they are reset here */
+  scrollbar-width: auto;
+  scrollbar-color: auto;
+  scrollbar-gutter: auto;
+  margin-right: -12px; /* the bar sits against the panel's right edge, not inside its padding */
+  padding-right: 0;
+}
+.outreach-history .ai-history-list::-webkit-scrollbar {
+  width: 14px;
+}
+.outreach-history .ai-history-list::-webkit-scrollbar-track {
+  border-left: 1px solid #e5e7eb;
+  background: #fcfcfc;
+}
+.outreach-history .ai-history-list::-webkit-scrollbar-thumb {
+  min-height: 48px;
+  border: 4px solid transparent;
+  border-radius: 8px;
+  background: #c4c8ce;
+  background-clip: content-box;
+}
+.outreach-history .ai-history-list::-webkit-scrollbar-thumb:hover {
+  background: #8b929c;
+  background-clip: content-box;
+}
+.outreach-history .ai-history-list::-webkit-scrollbar-button:single-button {
+  display: block;
+  width: 14px;
+  height: 14px;
+  background-color: #fcfcfc;
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: 8px;
+}
+.outreach-history .ai-history-list::-webkit-scrollbar-button:single-button:vertical:decrement {
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'><path d='M1.5 7 5 2.5 8.5 7z' fill='%23757b84'/></svg>");
+}
+.outreach-history .ai-history-list::-webkit-scrollbar-button:single-button:vertical:increment {
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'><path d='M1.5 3 5 7.5 8.5 3z' fill='%23757b84'/></svg>");
+}
+.outreach-history .ai-history-list::-webkit-scrollbar-button:single-button:hover {
+  background-color: #eef1f5;
+}
+@-moz-document url-prefix() {
+  .outreach-history .ai-history-list {
+    scrollbar-width: thin;
+    scrollbar-color: #c4c8ce transparent;
+  }
+}
+
+/* the bar is always there (arrows and track), even before the list is long enough to scroll */
+.outreach-history .ai-history-list {
+  overflow-y: scroll;
 }

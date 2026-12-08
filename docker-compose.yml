@@ -67,6 +67,7 @@ services:
       LLM_EMAIL_MODEL: ${LLM_EMAIL_MODEL:-}   # empty: LLM_MODEL
       LLM_API_KEY: ${LLM_API_KEY:-}           # only if the server needs one
       LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-300}
+      LLM_EMAIL_TIMEOUT_SECONDS: ${LLM_EMAIL_TIMEOUT_SECONDS:-}
       ASSISTANT_PROVIDER: ${ASSISTANT_PROVIDER:-}   # openai, ollama or openai_compatible, when more than one is set
       ASSISTANT_MAX_TOOL_CHARS: ${ASSISTANT_MAX_TOOL_CHARS:-12000}   # lower (e.g. 1500) for a small-context model server
       ASSISTANT_COMPACT_TOOLS: ${ASSISTANT_COMPACT_TOOLS:-}   # true: send shorter tool definitions
