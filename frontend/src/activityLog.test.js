@@ -3,7 +3,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { activityParams, canSeeActivityLog, formatActivityTime, hasFilters, NO_FILTERS } from "./activityLog.js";
+import { activityParams, activityZone, canSeeActivityLog, formatActivityTime, hasFilters, NO_FILTERS } from "./activityLog.js";
 
 const IST = { label: "IST", name: "Asia/Kolkata" };
 const person = (role, permissions = []) => ({ role, permissions });
@@ -18,7 +18,7 @@ test("only the Admin and Managers with team rights see the Activity Log; never a
   assert.equal(canSeeActivityLog(null), false);
 });
 
-test("times are shown in the business time zone, the same moment for every viewer", () => {
+test("one instant follows each viewer's time zone, including daylight saving", () => {
   // 13:31 in New York on 2 Dec is 00:01 on 3 Dec in India
   assert.equal(formatActivityTime("2026-12-02T13:31:07-05:00", IST), "Dec 3, 2026, 12:01 AM");
   assert.equal(formatActivityTime("2026-12-02T13:29:00-05:00", IST), "Dec 2, 2026, 11:59 PM");
@@ -26,13 +26,39 @@ test("times are shown in the business time zone, the same moment for every viewe
   assert.equal(formatActivityTime("2026-12-03T00:45:34.285938-05:00", IST), "Dec 3, 2026, 11:15 AM");
   assert.equal(formatActivityTime("", IST), "—");
   assert.equal(formatActivityTime("not a date", IST), "—");
+  const winter = "2026-12-02T18:31:07Z";
+  assert.equal(formatActivityTime(winter, { name: "America/New_York" }), "Dec 2, 2026, 1:31 PM");
+  assert.equal(formatActivityTime(winter, { name: "America/Los_Angeles" }), "Dec 2, 2026, 10:31 AM");
+  assert.equal(formatActivityTime(winter, { name: "Europe/London" }), "Dec 2, 2026, 6:31 PM");
+  const summer = "2026-07-02T18:31:07Z";
+  assert.equal(formatActivityTime(summer, { name: "America/New_York" }), "Jul 2, 2026, 2:31 PM");
+  assert.equal(formatActivityTime(summer, { name: "Europe/London" }), "Jul 2, 2026, 7:31 PM");
+  assert.equal(activityZone().name, Intl.DateTimeFormat().resolvedOptions().timeZone);
+});
+
+test("a device whose time zone can't be read falls back to UTC instead of an unknown name", () => {
+  const original = Intl.DateTimeFormat;
+  try {
+    for (const reported of ["Etc/Unknown", undefined, ""]) {
+      Intl.DateTimeFormat = function () {
+        return { resolvedOptions: () => ({ timeZone: reported }) };
+      };
+      assert.deepEqual(activityZone(), { name: "UTC", label: "UTC" });
+    }
+    Intl.DateTimeFormat = function () {
+      return { resolvedOptions: () => ({ timeZone: "Asia/Calcutta" }) }; // Chrome's name for India is sent as is
+    };
+    assert.deepEqual(activityZone(), { name: "Asia/Calcutta", label: "Asia/Calcutta" });
+  } finally {
+    Intl.DateTimeFormat = original;
+  }
 });
 
 test("Clear filters empties every filter, and empty ones are left out of the request", () => {
   assert.equal(hasFilters(NO_FILTERS), false);
   assert.equal(hasFilters({ ...NO_FILTERS, person: "0" }), true); // System
-  assert.deepEqual(activityParams({ ...NO_FILTERS, category: "leads", from: "2026-12-01" }, "maya", 2, 25), {
-    category: "leads", actor_id: "", action: "", date_from: "2026-12-01", date_to: "", q: "maya", page: 2, page_size: 25,
+  assert.deepEqual(activityParams({ ...NO_FILTERS, category: "leads", from: "2026-12-01" }, "maya", 2, 25, IST), {
+    category: "leads", actor_id: "", action: "", date_from: "2026-12-01", date_to: "", q: "maya", page: 2, page_size: 25, timezone: "Asia/Kolkata",
   });
 });
 

@@ -5,12 +5,13 @@
 // minute); reading it never counts as activity for the inactivity timer and changes nothing.
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api";
-import { activityParams, detailLines, formatActivityTime, hasFilters, NO_FILTERS } from "./activityLog.js";
+import { activityParams, activityZone, detailLines, formatActivityTime, hasFilters, NO_FILTERS } from "./activityLog.js";
 import { Icon, Pagination } from "./ui";
 
 const RETURN_REFRESH_MS = 60000;
 
 export default function ActivityLogPage({ user }) {
+  const [zone, setZone] = useState(activityZone);
   const [filters, setFilters] = useState(NO_FILTERS);
   const [search, setSearch] = useState(""); // the search box, applied a moment after typing stops
   const [page, setPage] = useState(1);
@@ -27,12 +28,12 @@ export default function ActivityLogPage({ user }) {
     return () => clearTimeout(t);
   }, [filters.query]);
   // a new filter shows its first page
-  useEffect(() => setPage(1), [filters.category, filters.person, filters.action, filters.from, filters.to, search, size]);
+  useEffect(() => setPage(1), [filters.category, filters.person, filters.action, filters.from, filters.to, search, size, zone.name]);
   useEffect(() => {
     let stale = false;
     setLoading(true);
     api
-      .activity(activityParams(filters, search, page, size))
+      .activity(activityParams(filters, search, page, size, zone))
       .then((r) => {
         if (stale) return;
         setResult(r);
@@ -45,10 +46,14 @@ export default function ActivityLogPage({ user }) {
     return () => {
       stale = true;
     };
-  }, [filters.category, filters.person, filters.action, filters.from, filters.to, search, page, size, version]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [filters.category, filters.person, filters.action, filters.from, filters.to, search, page, size, version, zone.name]); // eslint-disable-line react-hooks/exhaustive-deps
   // back to this browser tab after a while: show what happened meanwhile (bounded; no timer runs in the background)
   useEffect(() => {
     const back = () => {
+      if (document.visibilityState === "visible") {
+        const next = activityZone();
+        setZone((current) => current.name === next.name ? current : next);
+      }
       if (document.visibilityState === "visible" && Date.now() - lastLoad.current > RETURN_REFRESH_MS) setVersion((v) => v + 1);
     };
     document.addEventListener("visibilitychange", back);
@@ -57,7 +62,6 @@ export default function ActivityLogPage({ user }) {
   const refresh = useCallback(() => setVersion((v) => v + 1), []);
 
   const team = result?.scope === "team" || (!result && user.role === "Manager");
-  const zone = result?.timezone || { label: "IST", name: "Asia/Kolkata" };
   const counts = result?.counts || {};
   const tabs = [{ key: "", label: "All", n: result?.all }, ...(result?.categories || []).map((c) => ({ ...c, n: counts[c.key] }))];
   const label = (key) => (result?.categories || []).find((c) => c.key === key)?.label || "Other";
@@ -129,7 +133,7 @@ export default function ActivityLogPage({ user }) {
           </button>
         </div>
         <p className="field-hint activity-zone">
-          Dates and times are in {zone.label} ({zone.name}).
+          Dates and times use your device’s time zone: {zone.name}. Date filters use the same local days.
         </p>
         {error && (
           <div className="alert" role="alert">

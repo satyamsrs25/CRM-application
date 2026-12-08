@@ -593,7 +593,7 @@ def _day(value: str | None, label: str):
         raise HTTPException(status_code=422, detail=f"{label}: use a date like 2026-12-03") from None
 
 
-def _activity_filters(scope, *, actor_id=None, action=None, date_from=None, date_to=None, q=None) -> list:
+def _activity_filters(scope, *, zone, actor_id=None, action=None, date_from=None, date_to=None, q=None) -> list:
     """WHERE conditions (everything except the category), applied in SQL before counting and paging."""
     conditions = []
     if scope is not None:
@@ -602,7 +602,7 @@ def _activity_filters(scope, *, actor_id=None, action=None, date_from=None, date
         conditions.append(ActivityLog.actor_id.is_(None) if actor_id == 0 else ActivityLog.actor_id == actor_id)
     if action:
         conditions.append(ActivityLog.action == action)
-    start, end = audit.day_range(_day(date_from, "From"), _day(date_to, "To"))
+    start, end = audit.day_range(_day(date_from, "From"), _day(date_to, "To"), zone)
     if start is not None:
         conditions.append(ActivityLog.created_at >= start)
     if end is not None:
@@ -630,14 +630,18 @@ def _activity_row(row: ActivityLog, actor: str | None, links: dict) -> dict:
 @protected.get("/activity")
 def activity_page(category: str | None = None, actor_id: int | None = None, action: str | None = None,
                   date_from: str | None = None, date_to: str | None = None, q: str | None = None,
-                  page: int = 1, page_size: int = 25, db: Session = Depends(get_db)):
+                  page: int = 1, page_size: int = 25, timezone: str = "UTC", db: Session = Depends(get_db)):
     """The Activity Log page: newest first, with category tabs (and their counts), Done by (0 = System), action,
-    search and From / To days (in the business time zone, IST). Everything is filtered and counted in the database
+    search and From / To days in the viewer's IANA time zone (UTC if omitted). Everything is filtered and counted in the database
     before paging, so counts and pages cover every permitted line. Reading never changes anything."""
     scope = activity_scope(db)
+    try:
+        zone, zone_label = audit.display_zone(timezone)
+    except (KeyError, ValueError):
+        raise HTTPException(status_code=422, detail="Choose a valid IANA time zone, such as Asia/Kolkata or America/New_York") from None
     if category and category not in audit.CATEGORIES:
         raise HTTPException(status_code=422, detail="Unknown activity type")
-    conditions = _activity_filters(scope, actor_id=actor_id, action=action, date_from=date_from, date_to=date_to, q=q)
+    conditions = _activity_filters(scope, zone=zone, actor_id=actor_id, action=action, date_from=date_from, date_to=date_to, q=q)
     kind = audit.category_sql(ActivityLog.action)
     counts = {key: 0 for key in audit.CATEGORIES}
     for key, n in db.execute(select(kind, func.count()).where(*conditions).group_by(kind)).all():
@@ -662,7 +666,6 @@ def activity_page(category: str | None = None, actor_id: int | None = None, acti
                                                            .order_by(User.full_name)).all()]
     if db.scalar(select(ActivityLog.id).where(ActivityLog.actor_id.is_(None), *scoped).limit(1)):  # System lines seen
         people.append({"id": 0, "name": "System"})
-    zone_label = audit.display_zone()[1]
     return {
         "rows": [_activity_row(r, actor, links) for r, actor in found],
         "total": total, "page": page, "pages": pages, "page_size": page_size,
@@ -671,7 +674,7 @@ def activity_page(category: str | None = None, actor_id: int | None = None, acti
         "actions": sorted(db.scalars(action_query).all()),
         "people": people,
         "scope": "all" if scope is None else "team",
-        "timezone": {"label": zone_label, "name": str(audit.display_zone()[0])},
+        "timezone": {"label": zone_label, "name": str(zone)},
     }
 
 

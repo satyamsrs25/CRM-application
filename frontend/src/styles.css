@@ -9097,17 +9097,95 @@ select:not([multiple]):not([size]):disabled {
   color: var(--brand-dark);
   font-weight: 600;
 }
-/* the list view menu (Leads, Opportunities, Tasks...): a compact list as wide as its longest name, not the header */
+/* List-view dropdowns share their trigger's width. Long view names wrap inside it. */
 .view-picker {
   position: relative;
   width: max-content;
+  min-width: 220px;
+  max-width: 100%;
+}
+.view-picker .view-button {
+  width: 100%;
+  max-width: 100%;
+  margin: 0;
+  justify-content: space-between;
+  overflow-wrap: anywhere;
 }
 .view-picker .menu-pop {
-  width: max-content;
-  min-width: 240px;
-  max-width: 320px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
   max-height: min(440px, calc(100vh - 220px));
   overflow-y: auto;
+}
+.view-picker .menu-pop button {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.view-picker .view-button > svg,
+.owner-picker > .filter-pill > svg {
+  flex: none; /* a long, wrapping name must not squeeze the arrow */
+}
+
+/* Owner filters contain a search and checkboxes; give both the control and its panel the same usable width. */
+.owner-picker {
+  width: 240px;
+  max-width: 100%;
+}
+.owner-picker > .filter-pill {
+  width: 100%;
+  justify-content: space-between;
+  white-space: normal;
+}
+.owner-picker .owner-pop {
+  width: 100%;
+  min-width: 0;
+}
+.owner-picker .owner-choice span {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.owner-picker > .filter-pill > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.owner-pop-foot {
+  flex-wrap: wrap;
+}
+
+/* Modern Chrome/Edge let the native select's popup follow the field width, even for long options: long labels wrap
+   between words. A word wider than a narrow field (the "100" of Rows per page) widens the popup instead of breaking.
+   Other browsers keep their standard accessible native picker. Multi-selects and list boxes stay unchanged. */
+@supports (appearance: base-select) {
+  select:not([multiple]):not([size]),
+  select:not([multiple]):not([size])::picker(select) {
+    appearance: base-select;
+  }
+  select:not([multiple]):not([size]) {
+    align-items: center; /* the chosen value sits in the middle of fixed-height fields, as with the standard picker */
+  }
+  select:not([multiple]):not([size])::picker-icon {
+    display: none;
+  }
+  select:not([multiple]):not([size])::picker(select) {
+    box-sizing: border-box;
+    width: anchor-size(width);
+    min-width: min-content;
+    max-width: calc(100vw - 16px);
+    max-height: min(360px, 70vh);
+    overflow-x: hidden;
+    overflow-y: auto;
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+    background: var(--white);
+    color: var(--text);
+  }
+  select:not([multiple]):not([size]) option {
+    padding: 7px 10px;
+    white-space: normal;
+    overflow-wrap: break-word;
+  }
 }
 
 /* ---------- list pages (Leads, Opportunities, Accounts, Contacts, Tasks): one header structure ----------

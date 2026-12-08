@@ -14,17 +14,15 @@ Reading (GET /api/activity, the Activity Log page) is for the Admin and Managers
 - categories come from the action's wording (RULES), the same in Python and in SQL, so entries saved before this
   version are grouped too without being changed;
 - times are stored like every other timestamp in the app: the server's local time, without a zone (the API and
-  PostgreSQL share TZ). They are sent with the server's UTC offset and shown in the business time zone (IST), and the
-  date filters use IST days;
+  PostgreSQL share TZ). They are sent with the server's UTC offset. Display and date filters use the viewer's
+  browser time zone, supplied with the request; storage and historical rows do not change;
 - a record is linked only when it still exists and the viewer may open it.
 """
-import os
 from contextlib import contextmanager
 from contextvars import ContextVar
-from datetime import date, datetime, time, timedelta, tzinfo
-from zoneinfo import ZoneInfo
 
 from sqlalchemy import case, select
+from app.audit_time import aware, day_range, day_start, display_zone, server_zone
 
 CATEGORIES = {
     "leads": "Leads",
@@ -122,42 +120,6 @@ def bulk_details(done_names: list[str], skipped: list, prefix: str | None = None
 
 
 # ---------- times ----------
-
-def server_zone() -> tzinfo:
-    """The zone the server's naive timestamps are in: TZ (set for the API and PostgreSQL alike), else the local one."""
-    name = os.getenv("TZ", "").strip()
-    if name:
-        try:
-            return ZoneInfo(name)
-        except (KeyError, ValueError):
-            pass
-    return datetime.now().astimezone().tzinfo
-
-
-def display_zone() -> tuple[tzinfo, str]:
-    from app.services import BUSINESS_TIMEZONE, BUSINESS_TZ_NAME
-    return BUSINESS_TIMEZONE, BUSINESS_TZ_NAME
-
-
-def aware(value: datetime | None) -> datetime | None:
-    """A stored timestamp with the server's offset (e.g. 2026-12-03T00:45:34-05:00): one moment, read the same by
-    every browser. Whole seconds."""
-    if value is None:
-        return None
-    return value.replace(microsecond=0, tzinfo=server_zone())
-
-
-def day_start(day: date) -> datetime:
-    """Midnight at the start of a display-zone (IST) day, as a naive server-local time to compare with created_at."""
-    zone, _ = display_zone()
-    return datetime.combine(day, time(), zone).astimezone(server_zone()).replace(tzinfo=None)
-
-
-def day_range(date_from: date | None, date_to: date | None) -> tuple[datetime | None, datetime | None]:
-    """[start, end) for From and To days (both included), in the display zone."""
-    return (day_start(date_from) if date_from else None,
-            day_start(date_to + timedelta(days=1)) if date_to else None)
-
 
 # ---------- whose lines a Manager sees ----------
 
