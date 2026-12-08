@@ -73,10 +73,10 @@ def test_a_new_lead_is_in_the_log_with_who_when_and_a_link(client):
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d", row["at"])
     stored = db().get(ActivityLog, row["id"]).created_at
     assert before <= stored <= datetime.now() and row["at"].startswith(stored.isoformat())
-    assert page["timezone"] == {"label": "IST", "name": "Asia/Kolkata"}
+    assert page["timezone"] == {"label": "UTC", "name": "UTC"}
 
 
-def test_dates_are_shown_and_filtered_in_the_business_time_zone(client, monkeypatch):
+def test_dates_are_shown_and_filtered_in_the_viewers_time_zone(client, monkeypatch):
     monkeypatch.setenv("TZ", "America/New_York")
     with db() as session:
         for minute, label in ((29, "before"), (31, "after")):
@@ -84,11 +84,47 @@ def test_dates_are_shown_and_filtered_in_the_business_time_zone(client, monkeypa
                                     created_at=datetime(2026, 12, 2, 13, minute, 7)))
         session.commit()
     # 13:29 and 13:31 in New York (UTC-5) are 23:59 on 2 Dec and 00:01 on 3 Dec in India (UTC+5:30)
-    page = activity(client, q="Boundary", date_from="2026-12-03", date_to="2026-12-03")
+    page = activity(client, q="Boundary", date_from="2026-12-03", date_to="2026-12-03", timezone="Asia/Kolkata")
     assert [r["target"] for r in page["rows"]] == ["Boundary after"]
     assert page["rows"][0]["at"] == "2026-12-02T13:31:07-05:00"
-    assert [r["target"] for r in activity(client, q="Boundary", date_to="2026-12-02")["rows"]] == ["Boundary before"]
+    assert page["timezone"] == {"label": "Asia/Kolkata", "name": "Asia/Kolkata"}
+    # Chrome reports India as "Asia/Calcutta" (and Nepal, Ukraine... by their old names): read like Asia/Kolkata
+    chrome = activity(client, q="Boundary", date_from="2026-12-03", date_to="2026-12-03", timezone="Asia/Calcutta")
+    assert [r["target"] for r in chrome["rows"]] == ["Boundary after"]
+    assert chrome["timezone"] == {"label": "Asia/Calcutta", "name": "Asia/Calcutta"}
+    assert [r["target"] for r in activity(client, q="Boundary", date_to="2026-12-02", timezone="Asia/Kolkata")["rows"]] == ["Boundary before"]
+    for zone in ("America/New_York", "America/Los_Angeles", "Europe/London"):
+        local = activity(client, q="Boundary", date_from="2026-12-02", date_to="2026-12-02", timezone=zone)
+        assert local["total"] == 2
+        assert local["counts"]["tasks"] == 2
+        assert local["timezone"]["name"] == zone
+        assert activity(client, q="Boundary", date_from="2026-12-03", timezone=zone)["total"] == 0
+    for bad in ("Not/A_Zone", "America", "", "../../etc/passwd"):  # a folder name used to fail with a server error
+        assert login_as(client, ASHA).get("/api/activity", params={"timezone": bad}).status_code == 422, bad
     assert login_as(client, ASHA).get("/api/activity", params={"date_from": "02/12/2026"}).status_code == 422
+
+
+@pytest.mark.parametrize("zone,day,hours", [
+    ("America/New_York", "2026-03-08", 23),
+    ("America/New_York", "2026-11-01", 25),
+    ("Europe/London", "2026-03-29", 23),
+    ("Europe/London", "2026-10-25", 25),
+    ("Asia/Kolkata", "2026-03-08", 24),
+])
+def test_local_date_filters_include_whole_days_across_daylight_saving(client, monkeypatch, zone, day, hours):
+    monkeypatch.setenv("TZ", "UTC")
+    local_zone, _ = audit.display_zone(zone)
+    date = datetime.strptime(day, "%Y-%m-%d").date()
+    start, end = audit.day_range(date, date, local_zone)
+    assert (end - start).total_seconds() == hours * 3600
+    with db() as session:
+        for stamp, label in [(start - timedelta(seconds=1), "Before"), (start, "First"),
+                             (end - timedelta(seconds=1), "Last"), (end, "After")]:
+            session.add(ActivityLog(actor_id=RAVI, action="Note added", target=label, created_at=stamp))
+        session.commit()
+    result = activity(client, date_from=day, date_to=day, timezone=zone)
+    assert [row["target"] for row in result["rows"]] == ["Last", "First"]
+    assert result["total"] == result["all"] == 2
 
 
 # ---------- Admin and Managers only ----------

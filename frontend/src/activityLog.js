@@ -12,14 +12,25 @@ export const canSeeActivityLog = (user) =>
 export const ACTIVITY_LOG_PATH = "/activity-log";
 export const OLD_ACTIVITY_ROUTES = ["activity", "team-activity"];
 
-// A line's time, in the zone the API names (the business time zone, IST), the same for every viewer. "at" carries the
-// server's UTC offset, so it is one moment wherever the browser is. Unreadable: "—" instead of "Invalid Date".
-export function formatActivityTime(at, zone = { name: "Asia/Kolkata" }) {
+// Use a region's full IANA name: the US has several zones, and offsets change with daylight saving. Chrome may report an
+// older name (Asia/Calcutta for India); the API knows those too. "Etc/Unknown": the device's zone couldn't be read.
+export function activityZone() {
+  try {
+    const name = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (!name || name === "Etc/Unknown") return { name: "UTC", label: "UTC" };
+    return { name, label: name };
+  } catch {
+    return { name: "UTC", label: "UTC" };
+  }
+}
+
+// "at" carries the server's offset: the same instant, displayed on the viewer's local clock.
+export function formatActivityTime(at, zone = activityZone()) {
   const when = at ? new Date(at) : null;
   if (!when || Number.isNaN(when.getTime())) return "—";
   try {
     return new Intl.DateTimeFormat("en-US", {
-      timeZone: zone?.name || "Asia/Kolkata",
+      timeZone: zone?.name || "UTC",
       year: "numeric",
       month: "short",
       day: "numeric",
@@ -36,7 +47,7 @@ export const NO_FILTERS = { category: "", person: "", action: "", from: "", to: 
 export const hasFilters = (filters) => Object.entries(filters).some(([, value]) => value !== "");
 
 // The API's query for the filters (empty ones left out; "0" = System in Done by)
-export function activityParams(filters, search, page, size) {
+export function activityParams(filters, search, page, size, zone = activityZone()) {
   return {
     category: filters.category,
     actor_id: filters.person,
@@ -46,6 +57,7 @@ export function activityParams(filters, search, page, size) {
     q: search,
     page,
     page_size: size,
+    timezone: zone.name,
   };
 }
 

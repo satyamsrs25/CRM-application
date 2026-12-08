@@ -791,7 +791,7 @@ function PeopleTab({ user, data, reload, notify, onSelfChanged }) {
           </p>
         )}
       </div>
-      <Pagination {...peoplePage.pager} />
+      <Pagination {...peoplePage.pager} noun="user" label="User pages" />
       {dialog?.type === "new" && <NewUser admin={admin} me={user} managers={managers} close={closeDialog} notify={notify} />}
       {dialog?.type === "upload" && <UploadUsers onClose={() => setDialog(null)} onDone={() => closeDialog({})} notify={notify} />}
       {dialog?.type === "edit" && <EditUser target={dialog.target} managers={managers} close={closeDialog} notify={notify} />}

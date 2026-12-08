@@ -1059,7 +1059,7 @@ export default function ListView({ collection, data, user, openNew, setModal, qu
             </table>
             {!rows.length && <p className="table-empty">No items to display.</p>}
           </div>
-          <Pagination {...pager} />
+          <Pagination {...pager} noun={collection === "accounts" ? "account" : collection === "contacts" ? "contact" : undefined} label={`${LABEL[collection]} pages`} />
         </section>
       )}
       {files === "upload" && (

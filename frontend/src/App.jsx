@@ -4,7 +4,7 @@ import React, { useEffect, useState } from "react";
 import { api, setToken } from "./api";
 import { senderClosing } from "./domain";
 import { EmailComposer } from "./Email";
-import IdleSignOut from "./IdleSession";
+import IdleSignOut from "./IdleSession.jsx";
 import { clearActivityClock, idleNotice, idleState, lastActivityTime, startActivityClock } from "./idleSession";
 import Header, { Sidebar } from "./Header";
 import ListView from "./ListView";
