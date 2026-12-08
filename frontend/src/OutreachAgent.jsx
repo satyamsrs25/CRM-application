@@ -3,7 +3,7 @@ import { api } from "./api";
 import { dateTime } from "./format";
 import { Icon } from "./ui";
 
-const COMMANDS = [["AI1", "Cold email"], ["AI2", "Follow up email"], ["AI3", "LinkedIn message"], ["AI4", "LinkedIn follow up"]];
+const COMMANDS = [["AI1", "Cold email"], ["AI2", "Follow up email"], ["AI3", "LinkedIn message"], ["AI4", "LinkedIn follow up"], ["AI5", "Customer reply"]];
 const LABELS = Object.fromEntries(COMMANDS);
 const ANGLES = [
   "Assess AI readiness",
@@ -12,12 +12,19 @@ const ANGLES = [
   "Modernize data foundations",
   "Scale AI securely across the enterprise",
 ];
-// The hint asks for A1 to A4; AI1 to AI4 and a bare 1 to 4 work too.
-const commandCode = (text) => text.trim().toUpperCase().replace(/\s+/g, "").match(/^(?:AI?)?([1-4])$/);
+// The hint asks for A1 to A5; AI1 to AI5 and a bare 1 to 5 work too.
+const commandCode = (text) => text.trim().toUpperCase().replace(/\s+/g, "").match(/^(?:AI?)?([1-5])$/);
 // A command on the last line of a pasted profile must start with A, so a profile ending in a number is never a command.
-const trailingCode = (line) => line.toUpperCase().replace(/\s+/g, "").match(/^AI?([1-4])$/);
+const trailingCode = (line) => line.toUpperCase().replace(/\s+/g, "").match(/^AI?([1-5])$/);
 const empty = { usedStats: [], messages: {}, angles: {}, subjects: {}, openings: {}, angleIndex: 0, lastAngle: "" };
 const HISTORY_PREF = "salestrack-outreach-history";
+// A5: how the agent read the customer's reply
+const SITUATIONS = {
+  interested: "Interested", question: "Question", meeting_time: "Meeting time", not_now: "Not now",
+  not_interested: "Not interested", referral: "Referral", unsubscribe: "Unsubscribe", out_of_office: "Out of office",
+};
+// An email draft has a subject; a reply (A5) is an email when it answers an email
+const emailDraft = (draft) => draft.command_code === "AI1" || draft.command_code === "AI2" || (draft.command_code === "AI5" && draft.channel !== "linkedin");
 
 // "aqr.com", "https://www.aqr.com/about" or "AQR Capital": a website is recognised, anything else is a company name
 const siteOrName = (text) => {
@@ -43,7 +50,7 @@ function MissingSite({ busy, onSubmit }) {
 }
 
 // The saved chats: one per prospect, newest first, searchable by person or company; rename and delete in place
-function ChatHistory({ items, loading, current, busy, onOpen, onNew, onRename, onDelete, onHide }) {
+function ChatHistory({ items, loading, current, busy, command, onCommand, onOpen, onNew, onRename, onDelete, onHide }) {
   const [filter, setFilter] = useState("");
   const [editing, setEditing] = useState(null); // { id, title }
   const [deleting, setDeleting] = useState(null);
@@ -71,6 +78,13 @@ function ChatHistory({ items, loading, current, busy, onOpen, onNew, onRename, o
       <button className="outreach-new-chat" onClick={onNew} disabled={busy}>
         <Icon name="edit" size={17} /> <span>New chat</span>
       </button>
+      <div className="outreach-side-commands" role="group" aria-label="Message type">
+        {COMMANDS.map(([code, label]) => (
+          <button key={code} className={`outreach-side-command${command === code ? " on" : ""}`} disabled={busy} onClick={() => onCommand(code)}>
+            <span className="outreach-side-code">A{code.slice(2)}</span> {label}
+          </button>
+        ))}
+      </div>
       {searching && (
         <label className="list-search ai-history-search outreach-side-search">
           <Icon name="search" size={14} />
@@ -138,6 +152,8 @@ export default function OutreachAgent({ lead = null, user, open, onClose }) {
   const [prospect, setProspect] = useState(null);
   const [angle, setAngle] = useState(ANGLES[0]);
   const [drafts, setDrafts] = useState([]); // every draft in this chat, oldest first
+  const [replyMode, setReplyMode] = useState(false); // A5 chosen: the next text sent is the customer's reply
+  const [replyShot, setReplyShot] = useState(null); // a screenshot of the customer's email, added after A5 was chosen
   const [chats, setChats] = useState([]);
   const [chatsLoading, setChatsLoading] = useState(false);
   const [historyShown, setHistoryShown] = useState(() => localStorage.getItem(HISTORY_PREF) !== "hidden");
@@ -167,6 +183,8 @@ export default function OutreachAgent({ lead = null, user, open, onClose }) {
     setProfileText("");
     setSourceText("");
     setHadScreenshot(false);
+    setReplyMode(false);
+    setReplyShot(null);
     setProfileReady(false);
     setProfileSubmitted(false);
     setProfileUrl(lead?.linkedin_url || "");
@@ -211,13 +229,14 @@ export default function OutreachAgent({ lead = null, user, open, onClose }) {
   // Saves the chat after each draft: created on the first draft, updated after that. Newest moves to the top.
   const saveChat = async (state, person) => {
     const body = { prospect_name: person?.name || "", company: person?.company || "", state };
+    if (!chatIdRef.current && !person?.name) body.title = "Customer reply"; // a reply with no name found in it
     const saved = chatIdRef.current ? await api.saveOutreachChat(chatIdRef.current, body) : await api.createOutreachChat(body);
     setChatId(saved.id);
     setChats((list) => [saved, ...list.filter((c) => c.id !== saved.id)]);
   };
 
   // fresh: a new profile typed into an open chat starts a new chat, so nothing of the earlier prospect is sent.
-  const generate = async (requestedCommand = command, { profile, image, fromComposer = false, fresh = false, redo = null, site = null } = {}) => {
+  const generate = async (requestedCommand = command, { profile, image, fromComposer = false, fresh = false, redo = null, site = null, reply = null } = {}) => {
     // redo: the same draft made again after the company website or name was added: same angle, same place in the chat
     const redoStat = redo && Number.isInteger(redo.stat_id) ? redo.stat_id : null;
     const redoUsed = (() => {
@@ -234,7 +253,7 @@ export default function OutreachAgent({ lead = null, user, open, onClose }) {
         : { memory, prospect, drafts, sourceText, angle, hadScreenshot };
     let messageProfile = profile ?? profileText;
     const imageProfile = fresh ? image : image || screenshot; // a new chat never reuses the previous chat's screenshot
-    if (!profileReady || fresh) {
+    if ((!profileReady || fresh) && requestedCommand !== "AI5") {
       const pendingProfile = (profile ?? composerText).trim();
       if (!fromComposer || (!pendingProfile && !imageProfile?.data)) {
         setError("Send a prospect profile or screenshot first, then choose a message type.");
@@ -247,8 +266,17 @@ export default function OutreachAgent({ lead = null, user, open, onClose }) {
       setComposerText("");
     }
     if (redo) requestedCommand = redo.command_code;
+    const isReply = requestedCommand === "AI5";
+    // A5 works from the reply alone: the pasted text and/or a screenshot of the email (read by OCR), nothing from A1 to A4
+    const replyImage = isReply ? image || replyShot || (!profileReady ? screenshot : null) : null;
+    if (isReply && !reply?.trim() && !replyImage?.data) {
+      setError("Paste the customer's reply or add a screenshot of it.");
+      return;
+    }
     const previousCode = requestedCommand === "AI2" ? "AI1" : requestedCommand === "AI4" ? "AI3" : "";
-    const priorMessage = (!fresh && !redo && requestedCommand === command ? previousMessage : "") || (previousCode ? base.memory.messages[previousCode] || "" : "");
+    const priorMessage = isReply
+      ? ""
+      : (!fresh && !redo && requestedCommand === command ? previousMessage : "") || (previousCode ? base.memory.messages[previousCode] || "" : "");
     setCommand(requestedCommand);
     setError("");
     if (previousCode && !priorMessage.trim()) {
@@ -264,16 +292,18 @@ export default function OutreachAgent({ lead = null, user, open, onClose }) {
         command_code: requestedCommand,
         timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
         selected_angle: base.angle,
-        linkedin_profile_data: useSource ? base.sourceText : messageProfile,
+        linkedin_profile_data: isReply ? "" : useSource ? base.sourceText : messageProfile,
         linkedin_url: profileUrl,
-        linkedin_screenshot: useSource ? "" : imageProfile?.data || "",
-        screenshot_mime: imageProfile?.mimeType || "image/png",
+        linkedin_screenshot: isReply ? replyImage?.data || "" : useSource ? "" : imageProfile?.data || "",
+        screenshot_mime: (isReply ? replyImage?.mimeType : imageProfile?.mimeType) || "image/png",
         used_stats: base.memory.usedStats,
         previous_message: priorMessage,
-        previous_angle: redo ? "" : base.memory.lastAngle || "",
-        previous_subject: redo ? "" : base.memory.subjects.AI1 || "",
-        previous_opening: redo ? "" : base.memory.openings.AI1 || "",
+        previous_angle: redo || isReply ? "" : base.memory.lastAngle || "",
+        previous_subject: isReply || redo ? "" : base.memory.subjects.AI1 || "",
+        previous_opening: redo || isReply ? "" : base.memory.openings.AI1 || "",
         regenerate: !!redo,
+        prospect_reply: isReply ? reply.trim() : "",
+        reply_channel: "", // the agent reads it from the reply
         sender_name: senderName.trim(),
         prospect_name: base.prospect?.name || "",
         prospect_first_name: base.prospect?.first_name || "",
@@ -282,7 +312,7 @@ export default function OutreachAgent({ lead = null, user, open, onClose }) {
         company_domain: base.prospect?.company_domain || "",
       });
       const usedAngle = ANGLES.includes(draft.angle) ? draft.angle : base.angle;
-      const nextMemory = {
+      const nextMemory = isReply ? base.memory : {
         ...base.memory,
         usedStats: [...base.memory.usedStats, draft.stat_id].slice(-100),
         messages: { ...base.memory.messages, [requestedCommand]: draft.body },
@@ -300,6 +330,10 @@ export default function OutreachAgent({ lead = null, user, open, onClose }) {
         notes: draft.notes || [],
         angle: usedAngle,
         missing_site: !!draft.missing_site,
+        situation: draft.situation || "",
+        channel: draft.channel || "",
+        no_draft: !!draft.no_draft,
+        reply: isReply ? draft.reply_read || reply.trim() : "",
         stat_id: draft.stat_id,
         stat_source: draft.stat_source,
         created_at: redo?.created_at || new Date().toISOString(),
@@ -307,7 +341,7 @@ export default function OutreachAgent({ lead = null, user, open, onClose }) {
       const nextDrafts = redo ? base.drafts.map((d) => (d.id === redo.id ? entry : d)) : [...base.drafts, entry];
       const nextProspect = draft.prospect || base.prospect;
       const nextSource = draft.profile_text || base.sourceText || messageProfile;
-      const nextAngle = redo ? angle : ANGLES[nextMemory.angleIndex];
+      const nextAngle = redo || isReply ? angle : ANGLES[nextMemory.angleIndex];
       const nextHadScreenshot = base.hadScreenshot || (!useSource && !!imageProfile?.data);
       setMemory(nextMemory);
       setAngle(nextAngle);
@@ -315,6 +349,14 @@ export default function OutreachAgent({ lead = null, user, open, onClose }) {
       setSourceText(nextSource);
       setHadScreenshot(nextHadScreenshot);
       setDrafts(nextDrafts);
+      setReplyMode(false);
+      if (isReply) {
+        setReplyShot(null);
+        if (!profileReady) setScreenshot(null);
+        setComposerText("");
+        setProfileReady(true); // a reply needs no profile: the chat starts from the customer's reply
+        setProfileSubmitted(true);
+      }
       setCommand(requestedCommand);
       try {
         await saveChat({
@@ -350,8 +392,10 @@ export default function OutreachAgent({ lead = null, user, open, onClose }) {
       setProfileUrl(state.profileUrl || "");
       setScreenshot(null);
       setComposerText("");
-      setProfileReady(!!(state.sourceText || state.profileText));
+      setProfileReady(!!(state.sourceText || state.profileText || (Array.isArray(state.drafts) && state.drafts.length)));
       setProfileSubmitted(true);
+      setReplyMode(false);
+      setReplyShot(null);
     } catch (e) {
       setError(e.message || "The chat could not be opened.");
     }
@@ -385,6 +429,10 @@ export default function OutreachAgent({ lead = null, user, open, onClose }) {
         event.preventDefault();
         generate(`AI${number}`);
       }
+      if (number === 5) {
+        event.preventDefault();
+        startReply();
+      }
       if (event.key === "Escape") onClose?.();
     };
     window.addEventListener("keydown", onKey);
@@ -392,7 +440,7 @@ export default function OutreachAgent({ lead = null, user, open, onClose }) {
   });
 
   const copy = async (draft) => {
-    const isEmail = draft.command_code === "AI1" || draft.command_code === "AI2";
+    const isEmail = emailDraft(draft);
     const text = isEmail ? `Subject: ${draft.subject}\n\n${draft.body}` : draft.body;
     const linkedinUrl = /^https?:\/\/(?:[a-z0-9-]+\.)*linkedin\.com\//i.test(profileUrl || "") ? profileUrl : "";
     if (!isEmail && linkedinUrl) window.open(linkedinUrl, "_blank", "noopener,noreferrer");
@@ -411,11 +459,47 @@ export default function OutreachAgent({ lead = null, user, open, onClose }) {
     return { code, profile: (code ? lines.slice(0, -1).join("\n") : text).trim() };
   };
 
+  // Enter sends. Alt+Enter (like Shift+Enter) starts a new line, so a pasted profile can be followed by A1 to A4 on its own line.
+  const composerKey = (event) => {
+    if (event.key !== "Enter" || event.nativeEvent?.isComposing) return;
+    event.preventDefault();
+    if (event.altKey || event.shiftKey) {
+      const box = event.currentTarget;
+      const start = box.selectionStart;
+      const end = box.selectionEnd;
+      setComposerText(composerText.slice(0, start) + "\n" + composerText.slice(end));
+      requestAnimationFrame(() => { box.selectionStart = box.selectionEnd = start + 1; });
+      return;
+    }
+    submitProfile();
+  };
+
+  // A5: the next text sent is what the customer wrote back
+  const startReply = () => {
+    if (busy) return;
+    setReplyMode(true);
+    setError("");
+    setComposerText("");
+    profileInputRef.current?.focus();
+  };
+
+  const pickCommand = (code) => (code === "AI5" ? startReply() : generate(code, { fromComposer: true }));
+
   const submitProfile = () => {
     if (!profileReady) {
+      // A5 works without a profile: the customer's reply, after A5 was chosen or with A5 on its own last line
+      if (replyMode && !commandCode(composerText)) {
+        generate("AI5", { reply: composerText });
+        return;
+      }
       // A command typed with the profile ("A1" on its own line, or alone next to a pasted screenshot)
       // submits the profile and generates that draft in one step.
       const { code, profile } = splitProfile(composerText, !!screenshot?.data);
+      if (code && code[1] === "5") {
+        if (profile || screenshot?.data) generate("AI5", { reply: profile });
+        else startReply();
+        return;
+      }
       if (!profile && !screenshot?.data) {
         setError(code ? "Paste a LinkedIn profile or add a screenshot along with the command." : "Paste a LinkedIn profile or upload a screenshot first.");
         profileInputRef.current?.focus();
@@ -435,12 +519,25 @@ export default function OutreachAgent({ lead = null, user, open, onClose }) {
     }
     const typed = commandCode(composerText);
     if (typed) {
+      if (typed[1] === "5") {
+        startReply();
+        return;
+      }
       setComposerText("");
       generate(`AI${typed[1]}`);
       return;
     }
+    if (replyMode) {
+      generate("AI5", { reply: composerText });
+      return;
+    }
     // Anything else typed into an open chat is a new prospect's profile: this chat is already saved, a new one starts.
     const { code, profile } = splitProfile(composerText, false);
+    if (code && code[1] === "5") {
+      // the customer's reply with A5 on its own last line
+      generate("AI5", { reply: profile });
+      return;
+    }
     if (profile.length < 15) {
       setError("Enter A1, A2, A3 or A4 to create a draft, or paste a new profile to start a new chat.");
       profileInputRef.current?.focus();
@@ -473,9 +570,15 @@ export default function OutreachAgent({ lead = null, user, open, onClose }) {
         setError("The screenshot could not be prepared. Choose a smaller image and try again.");
         return;
       }
+      const shot = { mimeType: meta.match(/data:(.*?);/)?.[1] || file.type, data };
+      if (replyMode) {
+        setReplyShot(shot); // a picture of the customer's reply (A5): the open chat stays
+        setError("");
+        return;
+      }
       // a new screenshot is a new prospect: a new chat starts (the open one is already saved)
       resetChat({ keepScreenshot: true });
-      setScreenshot({ mimeType: meta.match(/data:(.*?);/)?.[1] || file.type, data });
+      setScreenshot(shot);
     };
     reader.onerror = () => setError("The screenshot could not be read. Try pasting it again or choose the file.");
     reader.readAsDataURL(file);
@@ -498,7 +601,7 @@ export default function OutreachAgent({ lead = null, user, open, onClose }) {
   if (!open) return null;
   return <div className="outreach-agent-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose?.(); }}>
       <aside className={`outreach-agent-panel outreach-chat-panel ${historyShown ? "with-history" : ""}`} role="dialog" aria-modal="true" aria-labelledby="outreach-agent-title" onPaste={pasteProfile}>
-        {historyShown && <ChatHistory items={chats} loading={chatsLoading} current={chatId} busy={busy} onOpen={openChat}
+        {historyShown && <ChatHistory items={chats} loading={chatsLoading} current={chatId} busy={busy} command={command} onCommand={pickCommand} onOpen={openChat}
           onNew={() => { resetChat(); setComposerText(""); profileInputRef.current?.focus(); }}
           onRename={renameChat} onDelete={deleteChat} onHide={toggleHistory} />}
         <div className="outreach-main">
@@ -513,38 +616,41 @@ export default function OutreachAgent({ lead = null, user, open, onClose }) {
             </div>
           </header>
           <div className="outreach-chat-body">
-            {!profileSubmitted && !drafts.length && !busy && !error && <div className="outreach-welcome-message">Paste a prospect's LinkedIn profile or add a screenshot, type A1, A2, A3 or A4 and press the arrow to create that draft. You can also send the profile first and choose a message type after. Tip: add the company website (for example aqr.com) on its own line so the subject uses the company domain. Each prospect is saved as a chat you can search and reopen.</div>}
-            {profileSubmitted && <div className="outreach-user-message">{profileText || (hadScreenshot || screenshot ? "LinkedIn profile screenshot added" : "LinkedIn profile")}</div>}
-            {profileSubmitted && !drafts.length && <p className="muted outreach-command-hint">Enter A1 for cold email, A2 for email follow up, A3 for LinkedIn message or A4 for LinkedIn follow up. You can also select a message type below.</p>}
+            {!profileSubmitted && !drafts.length && !busy && !error && <div className="outreach-welcome-message">Paste a prospect's LinkedIn profile or add a screenshot, then enter A1 for a cold email, A2 for an email follow up, A3 for a LinkedIn message or A4 for a LinkedIn follow up, and press the arrow. When the customer replies, enter A5 and paste their reply to get your answer. A5 needs no profile: choose A5, then paste the customer's reply or a screenshot of their email. You can also send the profile first and choose a message type after. Tip: add the company website (for example aqr.com) on its own line so the subject uses the company domain. Each prospect is saved as a chat you can search and reopen.</div>}
+            {profileSubmitted && (profileText || sourceText || hadScreenshot || screenshot || !drafts.length) && <div className="outreach-user-message">{profileText || (hadScreenshot || screenshot ? "LinkedIn profile screenshot added" : "LinkedIn profile")}</div>}
+            {profileSubmitted && !drafts.length && <p className="muted outreach-command-hint">Enter A1 for cold email, A2 for email follow up, A3 for LinkedIn message, A4 for LinkedIn follow up or A5 for a reply to the customer. You can also pick a message type from the list.</p>}
             {screenshot && profileSubmitted && <div className="outreach-screenshot-preview"><div className="outreach-image-thumb"><img src={`data:${screenshot.mimeType};base64,${screenshot.data}`} alt="Pasted LinkedIn profile screenshot" /></div></div>}
             {drafts.map((draft, index) => {
-              const isEmail = draft.command_code === "AI1" || draft.command_code === "AI2";
+              const isEmail = emailDraft(draft);
               const linkedin = !isEmail;
-              return <div key={draft.id} ref={index === drafts.length - 1 ? lastDraftRef : undefined} className="outreach-chat-draft" aria-live="polite">
-                <p className="outreach-draft-meta">{LABELS[draft.command_code] || draft.command_code}{draft.angle ? ` · ${draft.angle}` : ""}</p>
+              return <React.Fragment key={draft.id}>{draft.reply ? <div className="outreach-user-message">{draft.reply}</div> : null}<div ref={index === drafts.length - 1 ? lastDraftRef : undefined} className="outreach-chat-draft" aria-live="polite">
+                <p className="outreach-draft-meta">{LABELS[draft.command_code] || draft.command_code}{draft.command_code === "AI5" ? (draft.situation ? ` · ${SITUATIONS[draft.situation] || draft.situation}` : "") : (draft.angle ? ` · ${draft.angle}` : "")}</p>
                 {isEmail && <div className="outreach-draft-subject"><strong>Subject</strong><div>{draft.subject}</div></div>}
-                <div className="outreach-draft-body">{draft.body}</div>
+                {draft.body ? <div className="outreach-draft-body">{draft.body}</div> : null}
                 {draft.notes?.map((note) => <p key={note} className="outreach-draft-note" role="note">{note}</p>)}
                 {draft.missing_site && <MissingSite busy={busy} onSubmit={(site) => generate(draft.command_code, { redo: draft, site })} />}
-                <button className="outreach-icon-button outreach-copy-button" aria-label={linkedin ? "Copy message and open LinkedIn" : "Copy draft"} title={linkedin ? "Copy and open LinkedIn" : "Copy draft"} onClick={() => copy(draft)}><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h2"/></svg></button>
-              </div>;
+                {draft.body ? <button className="outreach-icon-button outreach-copy-button" aria-label={linkedin ? "Copy message and open LinkedIn" : "Copy draft"} title={linkedin ? "Copy and open LinkedIn" : "Copy draft"} onClick={() => copy(draft)}><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h2"/></svg></button> : null}
+              </div></React.Fragment>;
             })}
             {error && <p role="alert" className="error-text outreach-chat-error">{error}</p>}
             {busy && <p role="status" className="muted outreach-chat-status">Drafting your message...</p>}
+            {replyMode && !busy && <p role="status" className="outreach-reply-hint">Paste what the customer wrote, or add a screenshot of their email, and press Enter. You can also paste it, press Alt+Enter and type A5.
+              <button type="button" className="sf-button small" onClick={() => { setReplyMode(false); setComposerText(""); }}>Cancel</button></p>}
             {needsPrevious && !hasSavedPrevious && profileSubmitted && <label className="outreach-previous-message">Paste the earlier message this follows
               <textarea rows={3} value={previousMessage} onChange={(event) => setPreviousMessage(event.target.value)} placeholder="Earlier email or LinkedIn message" />
             </label>}
           </div>
           <footer className="outreach-chat-footer">
-            <div className="outreach-command-grid" role="group" aria-label="Message type">
-              {COMMANDS.map(([code, label]) => <button key={code} className={`sf-button ${command === code ? "brand" : ""}`} disabled={busy} onClick={() => generate(code, { fromComposer: true })}>{label}</button>)}
-            </div>
+            {!historyShown && <div className="outreach-command-grid" role="group" aria-label="Message type">
+              {COMMANDS.map(([code, label]) => <button key={code} className={`sf-button ${command === code ? "brand" : ""}`} disabled={busy} onClick={() => pickCommand(code)}>{`A${code.slice(2)} ${label}`}</button>)}
+            </div>}
             <div className="outreach-composer">
               <div className="outreach-composer-field">
                 <input ref={uploadRef} type="file" accept="image/png,image/jpeg,image/webp" className="outreach-hidden-upload" onChange={(event) => { readProfileScreenshot(event.target.files?.[0]); event.target.value = ""; }} />
                 {screenshot && !profileSubmitted && <div className="outreach-composer-attachment"><img src={`data:${screenshot.mimeType};base64,${screenshot.data}`} alt="Screenshot ready to send" /><button className="outreach-image-remove" aria-label="Remove screenshot" title="Remove screenshot" onClick={() => setScreenshot(null)}>×</button></div>}
+                {replyShot && <div className="outreach-composer-attachment"><img src={`data:${replyShot.mimeType};base64,${replyShot.data}`} alt="Customer reply screenshot ready to send" /><button className="outreach-image-remove" aria-label="Remove screenshot" title="Remove screenshot" onClick={() => setReplyShot(null)}>×</button></div>}
                 <button className="outreach-icon-button outreach-plus-button" aria-label="Add screenshot" title="Add screenshot" disabled={busy} onClick={() => uploadRef.current?.click()}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
-                <textarea ref={profileInputRef} data-profile-input="true" rows={2} maxLength={12000} value={composerText} onChange={(event) => setComposerText(event.target.value)} placeholder={profileReady ? "Enter A1 to A4, or paste a new profile for a new chat" : (screenshot ? "Type A1, A2, A3 or A4 and press the arrow" : "Paste the prospect profile or upload a screenshot")} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); submitProfile(); } }} />
+                <textarea ref={profileInputRef} data-profile-input="true" rows={2} maxLength={12000} value={composerText} onChange={(event) => setComposerText(event.target.value)} placeholder={replyMode ? "Paste the customer's reply or add a screenshot of their email, then press Enter" : profileReady ? "Enter A1 to A5, or paste a new profile or the customer's reply (Alt+Enter, then A1 or A5)" : (screenshot ? "Type A1, A2, A3 or A4 and press the arrow" : "Paste the prospect profile or upload a screenshot. Alt+Enter for a new line, then A1 to A4")} onKeyDown={composerKey} />
                 <button className="outreach-icon-button outreach-submit-button" aria-label={busy ? "Drafting message" : "Generate draft"} title={busy ? "Drafting..." : "Generate draft"} disabled={busy} onClick={submitProfile}>{busy ? <span className="outreach-spinner" aria-hidden="true" /> : <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg>}</button>
               </div>
             </div>

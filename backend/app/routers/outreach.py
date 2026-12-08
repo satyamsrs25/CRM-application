@@ -153,7 +153,7 @@ REFERENCE_WORDS = re.compile(r"\b(?:earlier|previous|last|recent|following up|fo
 
 class Generate(BaseModel):
     lead_id: int | None = Field(default=None, gt=0)
-    command_code: str = Field(pattern="^AI[1-4]$")
+    command_code: str = Field(pattern="^AI[1-5]$")
     timezone: str = Field(default="UTC", max_length=80)
     selected_angle: str | None = Field(default=None, max_length=100)
     linkedin_profile_data: str = Field(default="", max_length=12000)
@@ -166,6 +166,8 @@ class Generate(BaseModel):
     used_stats: list[int] = Field(default_factory=list, max_length=100)
     previous_message: str = Field(default="", max_length=5000)
     previous_angle: str = Field(default="", max_length=100)
+    prospect_reply: str = Field(default="", max_length=5000)  # A5: what the prospect wrote back
+    reply_channel: str = Field(default="", max_length=10)  # A5: "email" or "linkedin"; empty: read from the reply
     regenerate: bool = False  # redo one draft (e.g. after the company website was added): same angle, no rotation
     previous_subject: str = Field(default="", max_length=255)
     previous_opening: str = Field(default="", max_length=500)
@@ -914,6 +916,404 @@ def ensure_cold_email_variation(subject: str, body: str, context: dict) -> tuple
     return subject, body
 
 
+# ---------- A5: a reply to what the prospect wrote back ----------
+# Standalone: it works only from what is pasted or uploaded (text, or a screenshot read by OCR) and needs no profile
+# and no earlier A1 to A4 draft. The reply is cleaned first (toolbar, banners, header, quoted thread), the model labels
+# it and writes one or two sentences following the playbook for that situation, and the code adds the greeting, the
+# closing line and the signature, and checks the rules. No statistic and no service list: an answer is shorter than a
+# first message.
+
+REPLY_WORD_LIMIT = 120
+# Replies that need no sales message: nothing is drafted, only a note to the user (decided by the code, not the model)
+NO_DRAFT = {
+    "unsubscribe": "This person asked not to be contacted, so no reply is drafted. Mark the lead as unsubscribed in the "
+                   "CRM so campaigns skip them.",
+    "out_of_office": "This is an automatic out of office reply, so no message is drafted. Try again when they are back.",
+}
+# situation: (what it looks like, how to write the answer line). The playbook is also what the model is told.
+REPLY_PLAYBOOK = {
+    "interested": ("they are interested or want to know more",
+                   "answer what they asked, in plain words"),
+    "question": ("they ask a question (how it works, cost, timing)",
+                 "answer only from the services listed; for prices, timelines or clients say you would like to cover "
+                 "that properly together"),
+    "meeting_time": ("they suggest or agree to a day or time to talk", "confirm the time they wrote"),
+    "send_info": ("they ask you to send details, an overview or material", "say you will send a short overview"),
+    "asks_proof": ("they ask for case studies, examples or references",
+                   "thank them; name no client, project or result; say you would be glad to walk through relevant "
+                   "examples together"),
+    "in_house": ("they say they have their own team or solution",
+                 "respect that; say you work alongside internal teams; never criticise what they have"),
+    "has_vendor": ("they already work with a vendor or partner",
+                   "respect that; say a second view can help alongside a current partner"),
+    "not_now": ("they are busy, prioritizing other things, or say maybe later",
+                "thank them for the reply and be gracious; do not push"),
+    "not_interested": ("they say no or that it is not relevant", "thank them briefly; do not push"),
+    "referral": ("they point to a colleague or a better person", "thank them for the pointer"),
+}
+REPLY_SITUATIONS = {name: text for name, (text, _) in REPLY_PLAYBOOK.items()}
+# Labels the words alone are sure about: the model never overrules these
+EXPLICIT_SITUATIONS = {"not_interested", "not_now", "asks_proof", "in_house", "has_vendor", "send_info"}
+# Checked in this order; the first match wins
+REPLY_PATTERNS = (
+    ("unsubscribe", re.compile(r"\b(?:unsubscribe|remove me|take me off|opt me out|do not contact|don'?t contact|"
+                               r"stop (?:emailing|contacting|messaging|writing))\b", re.I)),
+    ("out_of_office", re.compile(r"\b(?:out of (?:the )?office|automatic reply|auto ?reply|on (?:annual |maternity |"
+                                 r"paternity )?leave|away from (?:my )?(?:desk|email)|will (?:be back|return) on)\b", re.I)),
+    ("asks_proof", re.compile(r"\b(?:send|share|show|provide|give|any|some)\b[^.?!]{0,60}\b(?:case stud\w*|use cases?|"
+                              r"references?|examples?|success stor\w*|proof|testimonials?)\b|\bwho else\b|"
+                              r"\bother (?:clients|customers)\b", re.I)),
+    ("send_info", re.compile(r"\b(?:send|share|email|forward)\b[^.?!]{0,30}\b(?:details?|information|info|overview|deck|"
+                             r"brochure|pdf|material|documents?|presentation)\b", re.I)),
+    ("referral", re.compile(r"\b(?:my colleague|right person|better person|looping in|copying|cc'?ing)\b|"
+                            r"\b(?:talk|speak|reach out|connect) (?:to|with) (?!you\b|me\b|us\b)\w+", re.I)),
+    ("not_now", re.compile(r"\b(?:not (?:right )?now|circle back|(?:reach|get|check) back (?:to me |with me )?in|bad time|"
+                           r"too busy|busy (?:right now|at the moment)|later date|at a later (?:time|stage|date)|"
+                           r"in the future|down the (?:road|line)|other priorities|prioriti[sz]ing)\b"
+                           r"|(?:\bnot\b|n't)[^.?!]{0,40}\b(?:right now|at the moment|this quarter|this year)\b"
+                           r"|\b(?:maybe|perhaps|try|revisit|reconnect|ping me|contact (?:me|us)|reach out)\b[^.?!]{0,30}"
+                           r"\bnext (?:quarter|year|month)\b", re.I)),
+    ("not_interested", re.compile(r"\b(?:not interested|no thanks|no thank you|not a fit|not relevant|not looking|"
+                                  r"no need)\b", re.I)),
+    ("in_house", re.compile(r"\b(?:our own|in[- ]house|handled internally|internal(?:ly)? (?:team|capabilit\w*)|"
+                            r"we (?:have|already have) (?:a|an|our)[^.?!]{0,25}\b(?:team|capabilit\w*|platform))\b", re.I)),
+    ("has_vendor", re.compile(r"\balready (?:work|working|partner\w*|us\w*|engag\w*)\b|\b(?:current|existing) "
+                              r"(?:vendor|partner|provider)\b|\bwe have a (?:vendor|partner|provider)\b", re.I)),
+    ("meeting_time", re.compile(r"\b(?:monday|tuesday|wednesday|thursday|friday|tomorrow|\d{1,2}\s?(?:am|pm)|\d{1,2}:\d{2}|"
+                                r"calendar invite|works for me|free (?:on|at)|available (?:on|at))\b", re.I)),
+)
+# {week} is "next week" on Thursday and Friday, otherwise "this week or next"
+REPLY_CLOSINGS = {
+    "meeting_time": "I will send a calendar invite to confirm.",
+    "send_info": "I will send a short overview shortly. Would you be open to a 30 minute conversation {week} to go through it?",
+    "asks_proof": "Would you be open to a 30 minute conversation {week} so I can walk you through relevant examples?",
+    "in_house": "If a second view on readiness or data foundations ever helps, I am glad to share how we work alongside "
+                "internal teams.",
+    "has_vendor": "If it ever helps to have a second view alongside your current partner, I am glad to help.",
+    "not_now": "I will check back with you later. Thank you for letting me know.",
+    "not_interested": "Best wishes to you and your team.",
+    "referral": "Could you introduce us, or share the best way to reach them?",
+}
+# Used when the model's line is missing or breaks a rule. They claim nothing the prospect did not say.
+REPLY_FALLBACKS = {
+    "interested": "Thank you for your reply, I am glad this is relevant to your work.",
+    "question": "Thank you for the question, I would be happy to go through it with you.",
+    "meeting_time": "Thank you for suggesting a time.",
+    "send_info": "Thank you for asking, I am happy to share more.",
+    "asks_proof": "Thank you for asking for examples, that is a fair request.",
+    "in_house": "Thank you for the reply, it is good to know you have your own team.",
+    "has_vendor": "Thank you for the reply, it is good to know you already have a partner.",
+    "not_now": "Thank you for the reply, that makes sense.",
+    "not_interested": "Thank you for the reply, I understand.",
+    "referral": "Thank you for pointing me to the right person.",
+}
+PROOF_NOTE = ("They asked for proof. This draft names no clients or results. Add your approved case studies before "
+              "you send it.")
+# A line that claims past work or names clients is never used: the agent has no approved case studies
+INVENTED_PROOF = re.compile(r"\b(?:we (?:have |had )?(?:helped|worked with|delivered|built|implemented|supported)|"
+                            r"our (?:clients?|customers?)|for (?:clients?|customers?) (?:like|such as)|"
+                            r"(?:such as|like) [A-Z])", re.I)
+
+
+# ----- reading a pasted or OCR'd email: only what the customer wrote -----
+
+# Outlook's toolbar, banners and footer, and the lines around the message (also as Tesseract reads them)
+REPLY_NOISE = re.compile(
+    r"\breply\s*all\b.*\bforward\b|^\W*(?:reply|forward)\W*$"
+    r"|\bcaution:|originated from outside|do not click links|^and know the content is safe"
+    r"|don'?t often get email from|learn why this is important|problems with how this message is displayed"
+    r"|you replied to this message|^\W*\[?external\]?\W*$|^this folder is up to date|^connected to:"
+    r"|^sent from my |^get outlook for", re.I)
+# The bars between the header and the message ("You replied to this message", "CAUTION: ...")
+REPLY_BANNER = re.compile(
+    r"\bcaution:|originated from outside|do not click links|^and know the content is safe"
+    r"|don'?t often get email from|learn why this is important|problems with how this message is displayed"
+    r"|you replied to this message", re.I)
+EMAIL_HEAD = re.compile(r"^\W*([^<>@\n]{2,70}?)\s*<([\w.+'-]+@[\w.-]+\.[A-Za-z]{2,})>")
+SUBJECT_LINE = re.compile(r"^(?:\[?external\]?\s*:?\s*)*(?:re|fw|fwd)\s*:\s*(.+)$", re.I)
+LABELLED_HEAD = re.compile(r"^(from|sent|to|cc|bcc|date|subject)\s*:\s*(.*)$", re.I)
+DATE_HEAD = re.compile(r"^(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*,?\s+\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}", re.I)
+QUOTE_START = re.compile(r"^(?:-{2,}\s*(?:original message|forwarded message|on\b)|_{5,}\s*$|>)", re.I)
+
+
+def valid_customer_name(name, sender_name: str) -> str:
+    """A person's name from an email header or signature, or "" when it is not a usable name (OCR noise, the
+    sender's own name, an avatar's initials in front of it)."""
+    name = re.sub(r"\s+", " ", str(name or "")).strip(" .,:;\"'")
+    name = re.sub(r"\s*[(\[]external[)\]]\s*", " ", name, flags=re.I).strip()
+    parts = [part.strip() for part in name.split(",")]
+    if len(parts) == 2 and all(parts) and " " not in parts[0]:
+        name = f"{parts[1]} {parts[0]}"  # "Chindam, Vivek" is written the other way round
+    words = name.split()
+    if len(words) >= 3 and words[0].isupper() and len(words[0]) <= 3 \
+            and words[0] == "".join(word[0] for word in words[1:1 + len(words[0])]).upper():
+        words = words[1:]  # "KM Kathy Million": the initials in the picture beside the name
+        name = " ".join(words)
+    if not 1 <= len(words) <= 4 or not plausible("full_name", name):
+        return ""
+    sender_words = {word.casefold() for word in re.findall(r"[\w']+", sender_name)}
+    if any(word.casefold() in sender_words for word in words):
+        return ""
+    return tidy_name(name)
+
+
+def parse_reply(raw: str) -> dict:
+    """What the customer wrote (without banners, header and the quoted thread below it), and who wrote it: name,
+    email, company domain and the subject of the thread, when the pasted text or screenshot shows them."""
+    lines = [line.strip() for line in raw.replace("\r", "").split("\n")]
+    banners = [i for i, line in enumerate(lines[:25]) if REPLY_BANNER.search(line)]
+    if banners:
+        last = banners[0]
+        for i in banners[1:]:  # the bars sit together; a "banner" line far below is part of something else
+            if i - last > 3:
+                break
+            last = i
+        start = last + 1  # the message starts after the last bar
+    else:  # no banners: after the header lines (From, Sent, To, subject, date)
+        start = 0
+        for i, line in enumerate(lines):
+            if not line or EMAIL_HEAD.match(line) or LABELLED_HEAD.match(line) or SUBJECT_LINE.match(line) \
+                    or DATE_HEAD.match(line) or re.fullmatch(r"[A-Z]{1,3}", line):
+                start = i + 1
+                continue
+            break
+    name = email = subject = ""
+    for line in lines[:start]:
+        head = EMAIL_HEAD.match(line)
+        if head and not email:
+            name, email = re.sub(r"^(?:from|sent|to|cc)\s*:\s*", "", head.group(1), flags=re.I), head.group(2).lower()
+            continue
+        label = LABELLED_HEAD.match(line)
+        if label and label.group(1).casefold() == "from" and not email:
+            sender = re.match(r"^([^<>;]{2,70}?)\s*(?:<([^<>\s]+@[^<>\s]+)>)?\s*$", label.group(2))
+            if sender:
+                name, email = sender.group(1), (sender.group(2) or "").lower()
+        elif label and label.group(1).casefold() == "subject" and not subject:
+            subject = label.group(2)
+        else:
+            thread = SUBJECT_LINE.match(line)
+            if thread and not subject:
+                subject = thread.group(1)
+    body = []
+    for i in range(start, len(lines)):
+        line = lines[i]
+        following = lines[i + 1].casefold() if i + 1 < len(lines) else ""
+        if QUOTE_START.match(line) or re.match(r"^(?:from|sent)\s*:", line, re.I) \
+                or (re.match(r"^on\s.{8,200}$", line, re.I) and ("wrote" in line.casefold() or "wrote" in following[:60])):
+            break  # what follows is the quoted thread
+        if REPLY_NOISE.search(line):
+            continue
+        body.append(re.sub(r"^[~|•·*]+\s*", "", line))
+    text = re.sub(r"\n{3,}", "\n\n", "\n".join(body)).strip()
+    if not text:  # nothing recognised as a message: use everything that is not a banner
+        text = "\n".join(line for line in lines if line and not REPLY_NOISE.search(line)).strip()
+    domain = email.rpartition("@")[2].removeprefix("www.")
+    if domain in FREE_MAIL or domain.endswith(SKIP_DOMAINS):
+        domain = ""
+    subject = re.sub(r"\[?external\]?\s*:?", "", subject, flags=re.I).strip()
+    subject = re.sub(r"^(?:(?:re|fw|fwd)\s*:\s*)+", "", subject, flags=re.I).strip()
+    ocr_fix = lambda value: re.sub(r"\bAl\b(?!\s+[A-Z])", "AI", value)  # noqa: E731
+    text, subject = ocr_fix(text), ocr_fix(subject)
+    named = valid_customer_name(name, "")
+    if named:  # the signature: the name, and the title under it; the logo and contact lines after it are cut
+        body_lines = text.split("\n")
+        for i, line in enumerate(body_lines):
+            if line.strip(" .,").casefold() == named.casefold():
+                keep = body_lines[:i + 1]
+                title = next((l for l in body_lines[i + 1:i + 3] if l.strip()), "")  # a blank line may sit between
+                if title and len(title) <= 60 and not re.search(r"[\d@]", title):
+                    keep += ["", title] if not body_lines[i + 1].strip() else [title]
+                text = "\n".join(keep).strip()
+                break
+    return {"body": text[:3000], "name": name.strip(), "email": email, "domain": domain, "subject": subject}
+
+
+def reply_situation(reply: str) -> str:
+    """The situation by plain keywords: used for the safe cases (unsubscribe, out of office), for clear refusals and
+    requests, and when the model's label is unusable."""
+    for situation, pattern in REPLY_PATTERNS:
+        if pattern.search(reply):
+            return situation
+    return "question" if "?" in reply else "interested"
+
+
+def reply_prompt(context: dict, reply: str, ask_name: bool = False) -> str:
+    profile = context["prospect_profile"]
+    lines = [
+        "You help a salesperson answer a prospect who replied to a B2B sales message. Write only the items listed "
+        "at the end. The software adds the greeting, the closing line and the signature, so never write those.",
+        "",
+        f"SENDER COMPANY: {context['sender_company']}",
+        "Services the sender offers (for context only, do not list them): " + "; ".join(SERVICE_BULLETS),
+    ]
+    if profile.get("name"):
+        lines += ["", f"The prospect is {profile['name']}" + (f", {profile['job_title']}" if profile.get("job_title") else "")
+                  + (f" at {profile['company']}" if profile.get("company") else "") + "."]
+    if context.get("previous_message"):
+        lines += ["", "MY EARLIER MESSAGE:", f'"""\n{context["previous_message"][:1200]}\n"""']
+    lines += [
+        "",
+        "THE PROSPECT'S REPLY:",
+        f'"""\n{reply[:1500]}\n"""',
+        "",
+        "SITUATIONS (pick the one name that fits the reply best). The guidance is for you: never copy it; write your "
+        "own sentences to the prospect.",
+        *[f"- {name}: {text}. Guidance: {how}." for name, (text, how) in REPLY_PLAYBOOK.items()],
+        "",
+        "RULES",
+        "Answer what the prospect actually wrote, in plain natural business English, in one or two short sentences.",
+        'Talk to the prospect as "you". Never invent facts, prices, numbers, dates or promises. '
+        "Mention a day or time only if the prospect wrote it.",
+        "Never say we have helped, worked with or delivered for any client, and never name a client, project or result.",
+        "Do not promise any action such as sending, booking or calling: the software adds the next step.",
+        "If they ask for details you do not have (prices, timelines, clients), do not answer them; say you would like "
+        "to cover that properly together. If they point to a colleague, thank them.",
+        "No hyphens or dashes. Do not use the words: " + ", ".join(SPAM_TERMS) + ".",
+        "No greeting, no sign off, no request for a meeting or call.",
+    ]
+    shape = '{"situation": "<one situation name>", "answer_line": "<your one or two sentences>"'
+    if ask_name:
+        lines += ["customer_name is the name of the person who wrote the reply, taken from their signature. "
+                  "Use an empty string if it is not written there. Never use the name of the person they are replying to."]
+        shape += ', "customer_name": "<who wrote the reply>"'
+    lines += ["", f"Return one JSON object: {shape}" + "}. No explanations."]
+    return "\n".join(lines)
+
+
+def clean_customer_name(value, reply: str, sender_name: str) -> str:
+    """The name the model found in the reply: kept only when it really appears in it and is not the sender's own
+    name (the reply often starts with "Hi Ravi", the sender)."""
+    name = valid_customer_name(value, sender_name)
+    return name if name and re.search(re.escape(name), reply, re.I) else ""
+
+
+def echoes_guidance(line: str) -> bool:
+    """True when the line repeats the playbook's guidance (4 words in a row) instead of being a sentence to the prospect."""
+    words = " ".join(re.findall(r"\w+", line.casefold()))
+    for _, how in REPLY_PLAYBOOK.values():
+        guide = re.findall(r"\w+", how.casefold())
+        if any(" ".join(guide[i:i + 4]) in words for i in range(len(guide) - 3)):
+            return True
+    return False
+
+
+def clean_reply_line(value, context: dict, reply: str) -> str:
+    """The model's answer line made safe: no dashes or spam terms, no greeting or sign off, no claims of past work,
+    nothing the prospect did not write (numbers, prices, times). Empty when unusable."""
+    text = sanitize_generated_text(re.sub(r"\s+", " ", str(value or ""))).strip().strip("\"'“”").strip()
+    text = re.sub(r"\s+([,.!?])", r"\1", re.sub(r"\s{2,}", " ", text))
+    text = GREETING.sub("", text)
+    profile = context["prospect_profile"]
+    for name in (profile.get("name", ""), profile.get("first_name", "")):
+        if name:
+            text = re.sub(rf"^{re.escape(name)}\s*[,:!]\s*", "", text, flags=re.I)
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip() and not SIGNOFF.match(s.strip())][:2]
+    result = " ".join(sentences).strip()
+    if not result or word_count(result) > 40 or re.search(r"[{}<>\[\]]|\.\.\.", result):
+        return ""
+    if INVENTED_PROOF.search(result) or echoes_guidance(result):
+        return ""
+    if set(re.findall(r"\d+", result)) - set(re.findall(r"\d+", reply)):
+        return ""  # an invented number, price or time
+    if re.search(r"[$€£]", result) and not re.search(r"[$€£]", reply):
+        return ""
+    if result[-1] not in ".!?":
+        result += "."
+    return result[:1].upper() + result[1:]
+
+
+def compose_reply(situation: str, line: str, context: dict, channel: str, previous_subject: str) -> tuple[str, str]:
+    first = context["prospect_profile"].get("first_name", "")
+    week = context["cta_week_phrase"]
+    closing = REPLY_CLOSINGS.get(situation, "Would you be open to a 30 minute conversation {week}?").replace("{week}", week)
+    if re.search(r"\b(?:invite|send|sending|share|confirm\w*)\b", line, re.I):
+        # the answer already says what is sent
+        if situation == "meeting_time":
+            closing = ""
+        elif situation == "send_info":
+            closing = f"Would you be open to a 30 minute conversation {week} to go through it?"
+    signature = f"Best,\n{context['sender_name'].strip()}\n{context['sender_company'].strip()}"
+    body = "\n\n".join(part for part in (f"Hi {first}," if first else "Hi,", line, closing, signature) if part)
+    subject = ""
+    if channel == "email":
+        base = without_dashes(re.sub(r"^(?:re:\s*)+", "", previous_subject.strip(), flags=re.I))
+        if not base or any(re.search(rf"(?<!\w){re.escape(term)}(?!\w)", base, re.I) for term in SPAM_TERMS):
+            base = "our conversation"
+        subject = f"Re: {base[:100]}"
+    return subject, body
+
+
+def validate_reply_draft(subject: str, body: str, context: dict) -> None:
+    text = f"{subject}\n{body}"
+    domain = context["prospect_profile"].get("company_domain", "")
+    dash_text = text.replace(domain, "") if domain else text
+    if any(unicodedata.category(char) == "Pd" or char in ("−", "­") for char in dash_text):
+        raise ValueError("The reply must not contain hyphens or dash characters.")
+    if any(re.search(rf"(?<!\w){re.escape(term)}(?!\w)", text, re.I) for term in SPAM_TERMS):
+        raise ValueError("The reply contains a blocked spam term.")
+    if word_count(text) >= REPLY_WORD_LIMIT:
+        raise ValueError(f"The reply must be under {REPLY_WORD_LIMIT} words.")
+    if not body.rstrip().endswith(f"Best,\n{context['sender_name']}\n{context['sender_company']}"):
+        raise ValueError("End with the sender name and company.")
+
+
+async def reply_draft(data: Generate, lead: Lead | None, day: str, angle: str) -> dict:
+    """A5: the answer to the customer's reply, from the pasted text or the screenshot's text alone."""
+    raw = data.prospect_reply.strip()
+    if not raw:
+        raise HTTPException(422, "Paste the customer's reply or add a screenshot of it.")
+    parsed = parse_reply(raw)
+    reply = parsed["body"]
+    context = request_context(lead, data, STATS[0], day, angle)
+    context["word_limit"] = REPLY_WORD_LIMIT
+    profile = context["prospect_profile"]
+    header_name = valid_customer_name(parsed["name"], data.sender_name)
+    if header_name:  # who wrote it, from the email header: more reliable than anything else
+        profile["name"], profile["first_name"] = header_name, first_name_of(header_name)
+    if not profile["company_domain"] and parsed["domain"]:
+        profile["company_domain"] = parsed["domain"]
+    channel = data.reply_channel if data.reply_channel in ("email", "linkedin") else (
+        "linkedin" if re.search(r"linkedin", raw, re.I) and not parsed["email"] else "email")
+    subject_base = parsed["subject"] or data.previous_subject
+    found = reply_situation(reply)
+
+    def prospect() -> dict:
+        return {"name": profile["name"], "first_name": profile["first_name"], "title": profile["job_title"],
+                "company": profile["company"], "company_domain": profile["company_domain"]}
+
+    result = {"subject": "", "body": "", "stat_id": None, "stat_source": "", "angle": angle, "missing_site": False,
+              "situation": found, "channel": channel, "profile_text": data.linkedin_profile_data, "notes": [],
+              "reply_read": reply[:1500]}
+    if found in NO_DRAFT:  # no model call: these are decided by plain words, so they are never missed
+        return {**result, "prospect": prospect(), "notes": [NO_DRAFT[found]], "no_draft": True}
+    situation, line = found, ""
+    ask_name = not profile["name"]  # no header and no profile: who wrote the reply is read from its signature
+    fields = ("situation", "answer_line") + (("customer_name",) if ask_name else ())
+    try:
+        raw_answer = await ask_json(reply_prompt(context, reply, ask_name), fields, "outreach_reply",
+                                    temperature=0.4, max_tokens=220)
+        if ask_name:
+            name = clean_customer_name(raw_answer.get("customer_name"), reply, data.sender_name)
+            if name:
+                profile["name"], profile["first_name"] = name, first_name_of(name)
+        asked = re.sub(r"[\s-]+", "_", str(raw_answer.get("situation", "")).strip().casefold())
+        if asked in REPLY_SITUATIONS and found not in EXPLICIT_SITUATIONS:  # a clear refusal or request is never overruled
+            situation = asked
+        line = clean_reply_line(raw_answer.get("answer_line"), context, reply)
+    except ValueError:
+        pass
+    last_error = None
+    for candidate in (line or REPLY_FALLBACKS[situation], REPLY_FALLBACKS[situation]):
+        subject, body = compose_reply(situation, candidate, context, channel, subject_base)
+        try:
+            validate_reply_draft(subject, body, context)
+            return {**result, "prospect": prospect(), "subject": subject, "body": body, "situation": situation,
+                    "notes": [PROOF_NOTE] if situation == "asks_proof" else []}
+        except ValueError as exc:
+            last_error = str(exc)
+    raise HTTPException(502, f"The reply did not meet the outreach rules: {last_error}")
+
+
 # ---------- endpoint ----------
 
 def recent_runs(db: Session, limit: int = 40) -> list[dict]:
@@ -934,15 +1334,17 @@ def recent_runs(db: Session, limit: int = 40) -> list[dict]:
 @router.post("/api/outreach/generate")
 async def generate(data: Generate, db: Session = Depends(get_db)):
     data.sender_name = data.sender_name.strip() or acting_user().full_name
+    if data.command_code == "AI5":
+        data.regenerate = True  # a reply takes no part in the angle and statistic rotation
     if data.sender_name.islower():  # "manimohan" signs as "Manimohan"; names typed with capitals stay as they are
         data.sender_name = tidy_name(data.sender_name)
     data.sender_company = data.sender_company.strip() or mailer.company_name()
     lead = get_or_404(db, Lead, data.lead_id, "lead") if data.lead_id else None
     if lead:
         require_view(lead.owner_id, "lead")
-        if not lead.owner_id:
+        if not lead.owner_id and data.command_code != "AI5":  # a reply needs no assigned lead
             raise HTTPException(400, "Assign this lead before generating outreach.")
-    elif not data.linkedin_profile_data.strip() and not data.linkedin_screenshot:
+    elif data.command_code != "AI5" and not data.linkedin_profile_data.strip() and not data.linkedin_screenshot:
         raise HTTPException(422, "Paste the prospect's LinkedIn profile text or a profile screenshot.")
     if not data.sender_name.strip() or not data.sender_company.strip():
         raise HTTPException(422, "Enter your name and company before generating outreach.")
@@ -990,11 +1392,16 @@ async def generate(data: Generate, db: Session = Depends(get_db)):
         if not valid_image:
             raise HTTPException(422, "Paste a PNG, JPEG or WebP profile screenshot.")
         screenshot_text = extract_screenshot_text(image)
-        profile_text = data.linkedin_profile_data.strip()
-        data.linkedin_profile_data = (profile_text + "\n\nText extracted from the LinkedIn screenshot:\n" + screenshot_text).strip()
+        if data.command_code == "AI5":  # a picture of the customer's reply: its text is the reply
+            data.prospect_reply = (data.prospect_reply.strip() + "\n\n" + screenshot_text).strip()
+        else:
+            profile_text = data.linkedin_profile_data.strip()
+            data.linkedin_profile_data = (profile_text + "\n\nText extracted from the LinkedIn screenshot:\n" + screenshot_text).strip()
         # Keep the attachment marker for context, but never send the image to a text-only model.
         data.linkedin_screenshot = ""
     await fill_prospect(data, lead)
+    if data.command_code == "AI5":
+        return await reply_draft(data, lead, day, angle)
     if data.command_code == "AI1" and lead:
         profile = request_context(lead, data, STATS[0], day, angle)["prospect_profile"]
         if not profile["company_domain"] or not profile["job_title"]:

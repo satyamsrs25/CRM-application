@@ -9458,3 +9458,126 @@ select:not([multiple]):not([size]):disabled {
   border-color: var(--brand, #0176d3);
   outline: 2px solid rgba(1, 118, 211, 0.2);
 }
+
+/* ---- Outreach: message types (A1 to A5) between New chat and the chat list ---- */
+.outreach-side-commands {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 6px 0 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line, #d8dee8);
+}
+.outreach-history .outreach-side-command {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: #1f2937;
+  font: inherit;
+  font-size: 14px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+.outreach-history .outreach-side-command:hover,
+.outreach-history .outreach-side-command:focus-visible {
+  background: #ececec;
+}
+.outreach-history .outreach-side-command.on {
+  background: #e8f1fd;
+  color: var(--brand, #0176d3);
+  font-weight: 600;
+}
+.outreach-history .outreach-side-command:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.outreach-side-code {
+  flex: none;
+  min-width: 28px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: #eef2f7;
+  color: #475569;
+  font-size: 12px;
+  font-weight: 700;
+  text-align: center;
+}
+.outreach-side-command.on .outreach-side-code {
+  background: var(--brand, #0176d3);
+  color: #fff;
+}
+.outreach-reply-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 8px 0 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #eef4ff;
+  color: #1f2937;
+  font-size: 14px;
+}
+
+/* ---- Outreach chat list: a ChatGPT style scroll bar (track at the panel edge, arrows, rounded thumb) ---- */
+.outreach-history .ai-history-list {
+  /* the standard scrollbar-width / scrollbar-color switch off the styled bar below, so they are reset here */
+  scrollbar-width: auto;
+  scrollbar-color: auto;
+  scrollbar-gutter: auto;
+  margin-right: -12px; /* the bar sits against the panel's right edge, not inside its padding */
+  padding-right: 0;
+}
+.outreach-history .ai-history-list::-webkit-scrollbar {
+  width: 14px;
+}
+.outreach-history .ai-history-list::-webkit-scrollbar-track {
+  border-left: 1px solid #e5e7eb;
+  background: #fcfcfc;
+}
+.outreach-history .ai-history-list::-webkit-scrollbar-thumb {
+  min-height: 48px;
+  border: 4px solid transparent;
+  border-radius: 8px;
+  background: #c4c8ce;
+  background-clip: content-box;
+}
+.outreach-history .ai-history-list::-webkit-scrollbar-thumb:hover {
+  background: #8b929c;
+  background-clip: content-box;
+}
+.outreach-history .ai-history-list::-webkit-scrollbar-button:single-button {
+  display: block;
+  width: 14px;
+  height: 14px;
+  background-color: #fcfcfc;
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: 8px;
+}
+.outreach-history .ai-history-list::-webkit-scrollbar-button:single-button:vertical:decrement {
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'><path d='M1.5 7 5 2.5 8.5 7z' fill='%23757b84'/></svg>");
+}
+.outreach-history .ai-history-list::-webkit-scrollbar-button:single-button:vertical:increment {
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'><path d='M1.5 3 5 7.5 8.5 3z' fill='%23757b84'/></svg>");
+}
+.outreach-history .ai-history-list::-webkit-scrollbar-button:single-button:hover {
+  background-color: #eef1f5;
+}
+@-moz-document url-prefix() {
+  .outreach-history .ai-history-list {
+    scrollbar-width: thin;
+    scrollbar-color: #c4c8ce transparent;
+  }
+}
+
+/* the bar is always there (arrows and track), even before the list is long enough to scroll */
+.outreach-history .ai-history-list {
+  overflow-y: scroll;
+}
