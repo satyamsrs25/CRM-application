@@ -9,16 +9,13 @@ import { amount } from "./format";
 import { Icon } from "./ui";
 
 const SAMPLE_LEADS = [
-  "First Name,Last Name,Title,Company,Email,Phone,Person Linkedin Url,Website,Company Linkedin Url,Annual Revenue,# Employees,City,State,Country,Region (Country),Lead Source",
-  "Priya,Menon,Head of Operations,Brightline Logistics,priya.menon@brightline.example,+1 512 555 0100,https://www.linkedin.com/in/priya-menon,https://brightline.example,https://www.linkedin.com/company/brightline,12500000,250,Austin,Texas,United States,United States,Website",
+  "First Name,Last Name,Title,Company,Email,Phone,Person Linkedin Url,Website,Company Linkedin Url,Annual Revenue,# Employees,City,State,Country,Region (Country),Lead Source,Lead Owner,Lead Owner Email",
+  "Priya,Menon,Head of Operations,Brightline Logistics,priya.menon@brightline.example,+1 512 555 0100,https://www.linkedin.com/in/priya-menon,https://brightline.example,https://www.linkedin.com/company/brightline,12500000,250,Austin,Texas,United States,United States,Website,Ravi Kumar,",
   // a first name is enough (Last Name is optional), and Phone is optional
-  "Arjun,,Procurement Lead,Kestrel Foods,arjun@kestrel.example,,,https://kestrel.example,,,,Pune,Maharashtra,India,India,Referral",
+  "Arjun,,Procurement Lead,Kestrel Foods,arjun@kestrel.example,,,https://kestrel.example,,,,Pune,Maharashtra,India,India,Referral,,",
 ].join("\n");
-// Every uploaded lead starts with no owner, whoever uploads it: the uploader is its Created By. A Lead Owner column in
-// the file isn't used (the server ignores any owner sent with an upload too).
-export const POOL_UPLOAD_NOTE =
-  "Uploaded leads go to the Unassigned Pool, with no owner. The Admin or a Manager assigns each lead to a Salesperson; " +
-  "Salespeople can request one from Unassigned Leads. You are recorded as Created By.";
+// Leads: a row's Lead Owner (name) or Lead Owner Email gives it to that user; the rest go to the Unassigned Pool
+// (backend lead_files.lead_owners: the Admin, anyone; a Manager, themselves and their team; a Salesperson, themselves).
 const SAMPLE_OPPS = [
   "Opportunity Name,Company,Amount,Close Date,Stage,Contact Name,Contact Email,Lost Reason",
   "Brightline CRM rollout,Brightline Logistics,45000,2026-12-15,Proposal,Priya Menon,priya.menon@brightline.example,",
@@ -29,17 +26,8 @@ const OBJECTS = {
     label: "Leads",
     one: "lead",
     sample: SAMPLE_LEADS,
-    intro: "Import leads from an Excel (.xlsx) or CSV file.",
-    rules: [
-      "Required: First Name and Company",
-      "Names: at least 2 letters, letters only (spaces, hyphens, apostrophes and dots are fine)",
-      "Phone is optional; a given one must be valid for the row's Region (Country), India when blank",
-      "Region (Country) is the country: a name, a code like IN, or +91 (State or Region stays the state)",
-      "Email must be a valid address (name@company.com) and match the company website",
-      "Rows with an invalid name, phone or email are skipped and listed with the reason; extra spaces are removed",
-      "Emails already in the CRM are skipped",
-      "Leads start at New, in the Unassigned Pool",
-    ],
+    // one short line: what's needed, and where the leads go (Check file lists anything skipped, with the reason)
+    intro: "Required: First Name and Company. Leads with a Lead Owner (name or email) go to that person; the rest go to the Unassigned Pool.",
     columns: [
       ["Name", (l) => [l.first_name, l.last_name].filter(Boolean).join(" ")],
       ["Title", (l) => l.title],
@@ -55,8 +43,7 @@ const OBJECTS = {
     label: "Opportunities",
     one: "opportunity",
     sample: SAMPLE_OPPS,
-    intro: "Import opportunities from an Excel (.xlsx) or CSV file.",
-    rules: ["Required: Opportunity Name or Company", "Stage: Opportunity, Discovery, Proposal, Won or Lost", "Won requires an Amount", "Existing deals are skipped"],
+    intro: "Required: Opportunity Name or Company. Won needs an Amount.",
     columns: [
       ["Opportunity", (o) => o.name],
       ["Company", (o) => o.company],
@@ -243,9 +230,10 @@ export function UploadLeads({ object = "leads", user, data, onClose, onDone, not
       else {
         const word = result.created === 1 ? info.one : info.label.toLowerCase();
         notify(leads
-          ? `${n(result.created)} ${word} uploaded to the Unassigned Pool.`
+          ? `${n(result.created)} ${word} uploaded: ${(result.owners || []).map((o) => `${o.name} ${n(o.count)}`).join(", ")}.`
           : `${n(result.created)} ${word} uploaded and assigned to ${result.owner}.`);
-        if (result.errors?.length || result.warnings?.length) setDone(result);
+        // stays open only to list skipped rows (notes were already shown by Check file)
+        if (result.errors?.length) setDone(result);
         else onDone();
       }
     } catch (err) {
@@ -295,11 +283,6 @@ export function UploadLeads({ object = "leads", user, data, onClose, onDone, not
       }
     >
       <p className="upload-intro">{info.intro}</p>
-      <ul className="upload-rules">
-        {info.rules.map((rule) => (
-          <li key={rule}>{rule}</li>
-        ))}
-      </ul>
       <div
         className={`dropzone upload-zone ${file ? "has-file" : ""}`}
         onDragOver={(e) => e.preventDefault()}
@@ -311,7 +294,7 @@ export function UploadLeads({ object = "leads", user, data, onClose, onDone, not
         <button type="button" className="sf-button small" onClick={() => input.current.click()} disabled={!!busy}>
           {file ? "Change file" : "Choose file"}
         </button>
-        <span className={file ? "" : "muted"}>{file ? `${file.name} (${(file.size / 1024 / 1024).toFixed(1)} MB)` : "or drag it here · .xlsx or .csv, up to 100,000 rows (50 MB)"}</span>
+        <span className={file ? "" : "muted"}>{file ? `${file.name} (${(file.size / 1024 / 1024).toFixed(1)} MB)` : "or drag an .xlsx or .csv file here"}</span>
         <input ref={input} type="file" hidden accept=".xlsx,.csv" onChange={(e) => (pick(e.target.files[0]), (e.target.value = ""))} />
       </div>
       <button type="button" className="link sample-link" onClick={() => saveText(`SalesTrack-${object}-upload-sample.csv`, info.sample)}>
@@ -332,11 +315,6 @@ export function UploadLeads({ object = "leads", user, data, onClose, onDone, not
           </select>
         </label>
       )}
-      {leads && (
-        <p className="pool-upload-note" role="note">
-          <Icon name="user" size={14} /> {POOL_UPLOAD_NOTE}
-        </p>
-      )}
       {check && (
         <div className="upload-check">
           <div className="upload-counts">
@@ -353,12 +331,9 @@ export function UploadLeads({ object = "leads", user, data, onClose, onDone, not
             )}
           </div>
           <IssueList result={check} file={check.file} />
-          {/* leads: an owner or Lead Owner column the server didn't use (the pool itself is explained above) */}
-          {check.pool && check.owner_ignored && <p className="field-hint pool-upload-check">{check.owner_ignored}</p>}
           {check.owners?.length > 0 && (
             <div className="owner-split" aria-label="Owners">
-              {check.assign_note && <small className="assign-note">{check.assign_note}</small>}
-              <span>Assigned to</span>
+              <span>Goes to</span>
               {check.owners.map((o) => (
                 <span key={o.id} className="owner-pill">
                   {o.name} <b>{n(o.count)}</b>
@@ -366,10 +341,12 @@ export function UploadLeads({ object = "leads", user, data, onClose, onDone, not
               ))}
             </div>
           )}
-          <p className="field-hint">
-            {!check.owners?.length && <>Owner: <b>{check.owner}</b> • </>}Matched columns: {check.columns_used.join(", ")}
-            {check.columns_ignored.length > 0 && <> • Ignored: {check.columns_ignored.join(", ")}</>}
-          </p>
+          {!leads && (
+            <p className="field-hint">
+              Owner: <b>{check.owner}</b>
+            </p>
+          )}
+          {check.columns_ignored.length > 0 && <p className="field-hint">Columns not used: {check.columns_ignored.join(", ")}</p>}
           {check.preview.length > 0 && (
             <div className="table-scroll">
               <table className="sf-table upload-preview">

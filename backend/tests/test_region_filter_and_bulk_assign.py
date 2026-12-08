@@ -158,8 +158,8 @@ def test_the_admin_assigns_the_ticked_pooled_leads_with_history_and_one_summary(
     assert history == {i: (None, RAVI, ASHA, "Synthetic: your territory") for i in targets}
     assert (request.status, request.decision_note) == ("Rejected", "The lead was assigned to Ravi Kumar")
     # Ravi: one summary for the batch (bell and email); Tara: her request was closed, told once
-    assert [t for t, _ in bell(RAVI)[ravi_bell:]] == ["Leads assigned to you"]
-    assert "assigned you 3 leads from the Unassigned Pool" in bell(RAVI)[-1][1]
+    assert [t for t, _ in bell(RAVI)[ravi_bell:]] == ["New leads assigned to you"]
+    assert "has assigned 3 new leads to you." in bell(RAVI)[-1][1] and "Unassigned Pool" not in bell(RAVI)[-1][1]
     assert [t for t, _ in bell(team["tara"])[tara_bell:]] == ["Lead request closed"]
     assert sorted(m["to"][0] for m in outbox) == ["ravi@crm.test", "tara@crm.test"]
 

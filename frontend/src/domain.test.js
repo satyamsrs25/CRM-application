@@ -2985,11 +2985,10 @@ test("Edit Lead: an older lead's unchanged number is checked against its Region 
 
 test("Uploads: the country Region has its own column, Region (Country); State or Region stays the state", () => {
   const files = source("./LeadFiles.jsx");
-  assert.match(files, /# Employees,City,State,Country,Region \(Country\),Lead Source/);
-  assert.match(files, /Region \(Country\) is the country: a name, a code like IN, or \+91 \(State or Region stays the state\)/);
-  assert.match(files, /"Required: First Name and Company"/);
-  // upload rules (Phase 2 issue 3): a bad name, phone or email skips the row with its reason; spaces are tidied
-  assert.match(files, /Rows with an invalid name, phone or email are skipped and listed with the reason; extra spaces are removed/);
+  assert.match(files, /# Employees,City,State,Country,Region \(Country\),Lead Source,Lead Owner,Lead Owner Email/);
+  // the upload screen is one short line (Check file lists skipped rows with the reason)
+  assert.match(files, /intro: "Required: First Name and Company\. Leads with a Lead Owner \(name or email\) go to that person; the rest go to the Unassigned Pool\."/);
+  assert.doesNotMatch(files, /info\.rules/);
 });
 
 // ---------- Leads: the Region column and filter, and Assign for the ticked pooled leads ----------

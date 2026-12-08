@@ -12,6 +12,6 @@ Pillow  # LinkedIn screenshot OCR
 pytesseract  # LinkedIn screenshot OCR
 dnspython  # email campaigns: checks that a lead's email domain has a mail server (MX)
 phonenumbers==9.0.41  # contacts: country-aware phone number checks (Google's libphonenumber rules; frontend: libphonenumber-js)
-tzdata  # IANA timezone database for zoneinfo in minimal containers
+tzdata  # Activity Log: every browser time-zone name, incl. the legacy ones Chrome reports (Asia/Calcutta); slim images lack them
 # tests
 pytest

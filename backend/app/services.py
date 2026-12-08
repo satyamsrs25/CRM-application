@@ -355,7 +355,7 @@ def handover_lines(db: Session, *, stage: str, tasks: list[Task], lead_id: int |
     last = db.scalars(select(StageHistory).where(
         StageHistory.lead_id == lead_id if lead_id is not None else StageHistory.opportunity_id == opportunity_id,
         StageHistory.note.is_not(None)).order_by(StageHistory.id.desc()).limit(1)).first()
-    if last is not None:
+    if last is not None and not last.note.startswith("Uploaded from "):  # how a lead came in isn't the owner's concern
         lines.append(f"Last note: {last.note[:200]}")
     if tasks:
         lines.append(f"Open tasks now yours ({len(tasks)}):")
@@ -365,6 +365,21 @@ def handover_lines(db: Session, *, stage: str, tasks: list[Task], lead_id: int |
     else:
         lines.append("No open tasks: add the next follow-up.")
     return lines
+
+
+# One email for leads given to someone at once (bulk assign, bulk upload, requests approved together), in the same
+# words wherever they came from: "Administrator has assigned 10 new leads to you."
+def assigned_title(count: int) -> str:
+    return "New leads assigned to you" if count != 1 else "New lead assigned to you"
+
+
+def assigned_text(actor: str, count: int, approved: bool = False) -> str:
+    leads = f"{count:,} new lead{'s' if count != 1 else ''}"
+    if approved:
+        return (f"{actor} approved your request for assignment: {leads} {'are' if count != 1 else 'is'} "
+                "assigned to you.")
+    return f"{actor} has assigned {leads} to you."
+
 
 
 def lead_details(lead: Lead) -> list[str]:
