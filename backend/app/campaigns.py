@@ -648,7 +648,7 @@ def sender_may_not_email(db: Session, campaign: Campaign, email: str | None, lea
     if sender is None:
         return None
     if sender.id not in rights:
-        rights[sender.id] = (sender.role, user_permissions(db, sender))
+        rights[sender.id] = (sender.effective_role, user_permissions(db, sender))
     role, permissions = rights[sender.id]
     if lead is not None:
         return None if may_campaign_to(lead, sender.id, role, permissions) else NOT_YOURS

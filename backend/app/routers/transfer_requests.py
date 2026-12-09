@@ -42,7 +42,7 @@ def approvers(db: Session, lead: Lead) -> list[User]:
         manager = db.get(User, lead.owner.reports_to_id)
         if manager is not None:
             people[manager.id] = manager
-    for admin in db.scalars(select(User).where(User.role == "Admin", User.is_active.is_(True))):
+    for admin in db.scalars(select(User).where(User.effective_role == "Admin", User.is_active.is_(True))):
         people[admin.id] = admin
     return [p for p in people.values() if p is not None and p.is_active]
 
@@ -64,9 +64,9 @@ def is_pool_request(request: LeadTransferRequest | None) -> bool:
 def pool_approvers(db: Session, requester: User) -> list[User]:
     """Who can approve a request for a pooled lead: every active Admin, and the requester's active Manager when that
     Manager has Reassign owner. Nobody else (not whoever uploaded the lead)."""
-    people = {a.id: a for a in db.scalars(select(User).where(User.role == "Admin", User.is_active.is_(True)))}
+    people = {a.id: a for a in db.scalars(select(User).where(User.effective_role == "Admin", User.is_active.is_(True)))}
     manager = db.get(User, requester.reports_to_id) if requester.reports_to_id else None
-    if (manager is not None and manager.is_active and manager.role == "Manager"
+    if (manager is not None and manager.is_active and (manager.role == "Manager" or manager.grant_manager)
             and "reassign_owner" in user_permissions(db, manager)):
         people[manager.id] = manager
     return list(people.values())
@@ -162,7 +162,7 @@ def pool_routing(db: Session, requester: User) -> dict:
     """Who decides this person's requests for pooled leads, said plainly for the requester (the same people
     pool_approvers notifies and can_decide lets decide)."""
     people = pool_approvers(db, requester)
-    manager = next((p for p in people if p.role == "Manager"), None)
+    manager = next((p for p in people if p.effective_role == "Manager"), None)
     if manager is not None:
         note = f"Sent to your Manager, {manager.full_name}, and the Admin. Either of them can approve or reject each request."
     elif requester.reports_to_id is None:

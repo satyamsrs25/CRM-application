@@ -6,7 +6,8 @@ import { api } from "./api";
 import { LEAD_STAGES, OPPORTUNITY_STAGES } from "./domain";
 import { can } from "./permissions";
 import { amount } from "./format";
-import { Icon } from "./ui";
+import { Icon, Pagination, usePaged } from "./ui";
+import AdditionalPermissions from "./AdditionalPermissions";
 
 const SAMPLE_LEADS = [
   "First Name,Last Name,Title,Company,Email,Phone,Person Linkedin Url,Website,Company Linkedin Url,Annual Revenue,# Employees,City,State,Country,Region (Country),Lead Source,Lead Owner,Lead Owner Email",
@@ -520,23 +521,41 @@ export function TransferHistory({ object = "leads", onClose }) {
 
 // Manage Access > People (Admin): add many users at once. Same rules as Add User; each gets the welcome email.
 const SAMPLE_USERS = "Full Name,Email,Role\nPriya Menon,priya.menon@srsconsultinginc.com,Salesperson\nArjun Rao,arjun.rao@srsconsultinginc.com,Manager\n";
-export function UploadUsers({ onClose, onDone, notify }) {
+function UserPermissionReview({ users, grants, setGrants, busy, canGrant }) {
+  const { pageRows, pager } = usePaged(users, "bulk-user-permissions", 15);
+  return <>
+    <div className="bulk-permission-users">
+      {pageRows.map((person) => <section className="bulk-permission-user" key={person.email} aria-label={`Permissions for ${person.full_name}`}>
+        <h3>{person.full_name}</h3><p>{person.email} · {person.role}</p>
+        {canGrant ? <AdditionalPermissions role={person.role} value={grants[person.email] || {}}
+          onChange={(value) => setGrants((previous) => ({ ...previous, [person.email]: value }))} disabled={busy} />
+          : <p className="field-hint">Their role's standard permissions apply. Only an Admin can grant more access.</p>}
+      </section>)}
+    </div>
+    <Pagination {...pager} noun="user" label="Permission review pages" />
+  </>;
+}
+
+export function UploadUsers({ user, onClose, onDone, notify }) {
   const [file, setFile] = useState(null);
   const [check, setCheck] = useState(null);
   const [done, setDone] = useState(null);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
+  const [review, setReview] = useState(false);
+  const [grants, setGrants] = useState({});
   const input = useRef(null);
-  const pick = (f) => (setFile(f || null), setCheck(null), setError(""));
+  const pick = (f) => (setFile(f || null), setCheck(null), setError(""), setReview(false), setGrants({}));
   const send = async (dryRun) => {
     if (!file) return setError("Choose an Excel (.xlsx) or CSV file.");
     setBusy(dryRun ? "check" : "upload");
     setError("");
     try {
-      const result = await api.importUsers(file, dryRun);
+      const result = await api.importUsers(file, dryRun, dryRun ? {} : grants);
       if (dryRun) setCheck(result);
       else {
-        notify(`${n(result.created)} user${result.created === 1 ? "" : "s"} added. Each one was emailed their login details.`);
+        setReview(false);
+        notify(`${n(result.created)} user${result.created === 1 ? "" : "s"} added. Each one was emailed a link to set their password.`);
         if (result.errors?.length) setDone(result);
         else onDone();
       }
@@ -546,6 +565,16 @@ export function UploadUsers({ onClose, onDone, notify }) {
       setBusy("");
     }
   };
+  if (review && check) return (
+    <Dialog title="Review each user's permissions" wide busy={!!busy} onClose={() => !busy && setReview(false)} footer={<>
+      <button className="sf-button" onClick={() => setReview(false)} disabled={!!busy}>Back</button>
+      <button className="sf-button brand" onClick={() => send(false)} disabled={!!busy}>{busy ? "Adding…" : `Add ${n(check.ready)} users`}</button>
+    </>}>
+      <p>Review each user separately. Grants start off and their selected role stays unchanged.</p>
+      <UserPermissionReview users={check.users || check.preview} grants={grants} setGrants={setGrants} busy={!!busy} canGrant={user?.role === "Admin"} />
+      {error && <p className="form-error" role="alert">{error}</p>}
+    </Dialog>
+  );
   if (done)
     return (
       <Dialog
@@ -575,8 +604,8 @@ export function UploadUsers({ onClose, onDone, notify }) {
             Cancel
           </button>
           {check?.ready > 0 ? (
-            <button className="sf-button brand" onClick={() => send(false)} disabled={!!busy} aria-busy={busy === "upload"}>
-              {busy === "upload" ? "Adding…" : `Add ${n(check.ready)} user${check.ready === 1 ? "" : "s"}`}
+            <button className="sf-button brand" onClick={() => setReview(true)} disabled={!!busy}>
+              Review permissions
             </button>
           ) : (
             <button className="sf-button brand" onClick={() => send(true)} disabled={!!busy || !file} aria-busy={busy === "check"}>
@@ -625,7 +654,7 @@ export function UploadUsers({ onClose, onDone, notify }) {
           {check.ready > 0 && (
             <p className="field-hint">
               {Object.entries(check.roles).filter(([, count]) => count).map(([role, count]) => `${count} ${role}${count === 1 ? "" : "s"}`).join(" • ")}
-              {" "}• A temporary password is created for anyone without one in the file.
+              {" "}• Each person receives a link to set their own password.
             </p>
           )}
           {check.preview.length > 0 && (

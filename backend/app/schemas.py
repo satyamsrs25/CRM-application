@@ -62,6 +62,9 @@ class UserOut(Out):
     full_name: str
     email: str
     role: str
+    effective_role: str = "Salesperson"
+    grant_admin: bool = False
+    grant_manager: bool = False
     is_active: bool
     email_stage_updates: bool = False
     email_assignments: bool = True
@@ -93,6 +96,13 @@ class UserCreate(BaseModel):
     password: str | None = Field(None, max_length=128)  # the password rule: app/passwords.py
     role: UserRole = "Salesperson"
     reports_to_id: int | None = None  # a Salesperson's Manager (a Manager adding someone: always themselves)
+    grant_admin: bool = False
+    grant_manager: bool = False
+
+
+class UserGrants(BaseModel):
+    grant_admin: bool = False
+    grant_manager: bool = False
 
 
 class UserUpdate(BaseModel):

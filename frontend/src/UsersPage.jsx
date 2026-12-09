@@ -12,6 +12,7 @@ import { newPasswordProblems, PASSWORD_RULE } from "./domain";
 import { Avatar, Icon, Pagination, usePaged } from "./ui";
 import { Th } from "./Filters";
 import { filterText } from "./listHelpers";
+import AdditionalPermissions from "./AdditionalPermissions";
 
 // People > Status column filter (the arrow in the column header, as on the other lists): All, Active or Inactive
 const STATUS_FILTER = { key: "status", label: "Status", options: [["active", "Active"], ["inactive", "Inactive"]] };
@@ -207,7 +208,7 @@ export function ProfilePage({ user, notify, onSaved, openPassword }) {
             <p className="list-eyebrow">My Profile</p>
             <h1>{user.full_name}</h1>
             <p className="list-count">
-              <b>{user.role}</b>
+              <b>{user.base_role || user.role}</b>
               <span>{user.email}</span>
             </p>
           </div>
@@ -235,7 +236,7 @@ export function ProfilePage({ user, notify, onSaved, openPassword }) {
             </label>
             <label className="field">
               <span>Role</span>
-              <input value={user.role} readOnly />
+              <input value={user.base_role || user.role} readOnly />
             </label>
           </div>
           <p className="field-hint">
@@ -362,6 +363,7 @@ function EditUser({ target, managers, close, notify }) {
 function NewUser({ admin, me, managers, close, notify }) {
   const { busy, error, save } = useSave(close, notify);
   const [role, setRole] = useState(admin ? "" : "Salesperson");
+  const [grants, setGrants] = useState({ grant_admin: false, grant_manager: false });
   return (
     <Dialog
       title={admin ? "Add User" : "Add Salesperson"}
@@ -372,7 +374,7 @@ function NewUser({ admin, me, managers, close, notify }) {
       submitLabel={admin ? "Add user" : "Add salesperson"}
       onSubmit={(form) =>
         save(
-          () => api.createUser(Object.fromEntries(form)),
+          () => api.createUser({ ...Object.fromEntries(form), ...grants }),
           (user) =>
             `${user.full_name} was added as ${user.role}${user.reports_to_name ? ` in ${user.reports_to_name}'s team` : ""}. ` +
             `A link to set their password was emailed to ${user.email}.`,
@@ -401,7 +403,7 @@ function NewUser({ admin, me, managers, close, notify }) {
             <span>
               Role <i>*</i>
             </span>
-            <select name="role" value={role} onChange={(e) => setRole(e.target.value)} required>
+            <select name="role" value={role} onChange={(e) => { setRole(e.target.value); setGrants({ grant_admin: false, grant_manager: false }); }} required>
               <option value="" disabled>
                 Choose a role
               </option>
@@ -412,10 +414,24 @@ function NewUser({ admin, me, managers, close, notify }) {
             <small className="field-hint">The Admin can change the role later from Edit.</small>
           </label>
           {role === "Salesperson" && <ReportsToField managers={managers} />}
+          {me.role === "Admin" && role && <AdditionalPermissions role={role} value={grants} onChange={setGrants} disabled={busy} />}
         </>
       ) : (
         <input type="hidden" name="role" value="Salesperson" />
       )}
+    </Dialog>
+  );
+}
+
+function GrantPermissions({ target, close, notify }) {
+  const { busy, error, save } = useSave(close, notify);
+  const [value, setValue] = useState({ grant_admin: !!target.grant_admin, grant_manager: !!target.grant_manager });
+  return (
+    <Dialog title={`Grant permissions: ${target.full_name}`} onClose={() => close()} busy={busy} error={error}
+      submitLabel="Save permissions" onSubmit={() => save(
+        () => api.userGrants(target.id, value), `${target.full_name}'s additional permissions were updated.`)}>
+      <AdditionalPermissions role={target.role} value={value} onChange={setValue} disabled={busy} />
+      <p className="field-hint">Their role stays {target.role}. Removing a grant returns them to their remaining access.</p>
     </Dialog>
   );
 }
@@ -552,6 +568,7 @@ function RowMenu({ label, items }) {
 }
 
 function accessOf(u) {
+  if (u.grant_admin || u.grant_manager) return { label: u.grant_admin ? "Admin permissions" : "Manager permissions", tone: "all" };
   if (u.role !== "Salesperson") return { label: "All records", tone: "all" };
   return u.team_access ? { label: "Team records (view only)", tone: "team" } : { label: "Own records", tone: "own" };
 }
@@ -620,7 +637,7 @@ function PeopleTab({ user, data, reload, notify, onSelfChanged }) {
   };
 
   const list = users || [];
-  const managers = list.filter((u) => u.role === "Manager" && u.is_active);
+  const managers = list.filter((u) => (u.role === "Manager" || u.grant_manager) && u.is_active);
   const inMyTeam = (u) => u.reports_to_id === user.id;
   // Admins see everyone; Managers see the Salespeople (their own team first)
   const base = admin ? list : list.filter((u) => u.role === "Salesperson");
@@ -640,13 +657,16 @@ function PeopleTab({ user, data, reload, notify, onSelfChanged }) {
 
   const actions = (u) => {
     const self = u.id === user.id;
-    const mine = manager && inMyTeam(u);
+    const mine = manager && inMyTeam(u) && !u.grant_admin && !u.grant_manager;
     const items = [];
     if (admin) {
       items.push(
         { label: "Edit details", onClick: () => setDialog({ type: "edit", target: u }) },
         { label: "Transfer leads", onClick: () => setDialog({ type: "transfer", target: u }) },
       );
+      if (user.role === "Admin" && u.role !== "Admin") {
+        items.push({ label: "Grant permissions", onClick: () => setDialog({ type: "grants", target: u }) });
+      }
     } else if (mine) {
       items.push({ label: "Transfer leads", onClick: () => setDialog({ type: "transfer", target: u }) });
     }
@@ -793,7 +813,8 @@ function PeopleTab({ user, data, reload, notify, onSelfChanged }) {
       </div>
       <Pagination {...peoplePage.pager} noun="user" label="User pages" />
       {dialog?.type === "new" && <NewUser admin={admin} me={user} managers={managers} close={closeDialog} notify={notify} />}
-      {dialog?.type === "upload" && <UploadUsers onClose={() => setDialog(null)} onDone={() => closeDialog({})} notify={notify} />}
+      {dialog?.type === "upload" && <UploadUsers user={user} onClose={() => setDialog(null)} onDone={() => closeDialog({})} notify={notify} />}
+      {dialog?.type === "grants" && <GrantPermissions target={dialog.target} close={closeDialog} notify={notify} />}
       {dialog?.type === "edit" && <EditUser target={dialog.target} managers={managers} close={closeDialog} notify={notify} />}
       {dialog?.type === "reset" && <ResetPassword target={dialog.target} close={closeDialog} notify={notify} />}
       {dialog?.type === "transfer" && (

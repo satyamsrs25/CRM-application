@@ -317,7 +317,7 @@ def export_opportunities(
     what = f"{len(opps):,} {'opportunity' if len(opps) == 1 else 'opportunities'} ({label}{', mine only' if mine else ''})"
     log.info("opportunity_download rows=%d mine_only=%s", len(opps), bool(mine))
     log_activity(db, me.id, "Opportunities downloaded", what, f"Reason: {reason} • {filename}")
-    for admin_id in db.scalars(select(User.id).where(User.role == "Admin", User.is_active.is_(True), User.id != me.id)).all():
+    for admin_id in db.scalars(select(User.id).where(User.effective_role == "Admin", User.is_active.is_(True), User.id != me.id)).all():
         notify(db, admin_id, "Opportunities downloaded", f"{me.full_name} downloaded {what}.\nReason: {reason}",
                link="/activity")
     notify_data_owners(db, me, {o.owner_id for o in opps}, "Opportunities downloaded", what, reason)

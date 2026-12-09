@@ -303,7 +303,7 @@ def check_manager(db: Session, manager_id: int | None) -> User | None:
     if not manager_id:
         return None
     manager = db.get(User, manager_id)
-    if manager is None or manager.role != "Manager" or not manager.is_active:
+    if manager is None or not (manager.role == "Manager" or manager.grant_manager) or not manager.is_active:
         raise HTTPException(status_code=400, detail="Reports To must be an active Manager")
     return manager
 
@@ -311,11 +311,13 @@ def check_manager(db: Session, manager_id: int | None) -> User | None:
 def require_team_member(db: Session, user: User):
     """A Manager (Manage own team) may change only the Salespeople who report to them."""
     me = acting_user()
+    if user.effective_role == "Admin" and not me.is_admin:
+        raise HTTPException(status_code=403, detail="Only an Admin can change this user.")
     if me.can("manage_users"):
         return me
     if not me.can("manage_team"):
         require("manage_users")
-    if user.role != "Salesperson" or user.reports_to_id != me.id:
+    if user.effective_role != "Salesperson" or user.reports_to_id != me.id:
         raise HTTPException(status_code=403, detail=f"{user.full_name} isn't in your team. Only the Admin can change this user.")
     return me
 
@@ -326,6 +328,9 @@ def create_user(data: schemas.UserCreate, db: Session = Depends(get_db)):
     own team. They get a welcome email with a one-time link to set their own password (no password is emailed).
     Every add is in the Admin's Activity Log."""
     me = acting_user()
+    if (data.grant_admin or data.grant_manager) and not me.is_admin:
+        raise HTTPException(status_code=403, detail="Only an Admin can grant additional permissions")
+    validate_grants(data.role, data.grant_admin, data.grant_manager)
     if me.can("manage_users"):
         manager = check_manager(db, data.reports_to_id) if data.role == "Salesperson" else None
     elif me.can("manage_team"):
@@ -339,16 +344,50 @@ def create_user(data: schemas.UserCreate, db: Session = Depends(get_db)):
         raise HTTPException(status_code=409, detail="A user with this email already exists")
     password_hash = hash_password(strong_enough(data.password)) if data.password else password_links.unusable_password_hash()
     user = User(full_name=" ".join(data.full_name.split()), email=email, password_hash=password_hash, role=data.role,
-                reports_to_id=manager.id if manager else None)
+                reports_to_id=manager.id if manager else None, grant_admin=data.grant_admin, grant_manager=data.grant_manager)
     db.add(user)
     db.flush()
     password_links.send_setup_link(db, user)  # "set your password" link, sent after the save succeeds
     team = f" • Reports to {manager.full_name}" if manager else ""
     log_activity(db, me.id, "User added", user.full_name, f"{user.role} • {user.email}{team}"
                  + (" • added by their Manager" if not me.can("manage_users") else ""))
+    if user.grant_admin or user.grant_manager:
+        log_grants(db, me, user, False, False)
     db.commit()
     db.refresh(user)
     return user
+
+
+def validate_grants(role: str, admin: bool, manager: bool):
+    if role == "Admin" and (admin or manager):
+        raise HTTPException(status_code=422, detail="Admins already have all permissions")
+    if role == "Manager" and manager:
+        raise HTTPException(status_code=422, detail="Managers already have Manager permissions")
+
+
+def log_grants(db, me, user, old_admin, old_manager):
+    changes = []
+    for label, before, after in (("Admin", old_admin, user.grant_admin), ("Manager", old_manager, user.grant_manager)):
+        if before != after:
+            changes.append(f"{label} permissions {'granted' if after else 'removed'}")
+    if changes:
+        user.access_changed_at = datetime.now().replace(microsecond=0)
+        log_activity(db, me.id, "User permissions changed", user.full_name, "; ".join(changes))
+
+
+@protected.put("/users/{user_id}/grants", response_model=schemas.UserOut)
+def change_user_grants(user_id: int, data: schemas.UserGrants, db: Session = Depends(get_db)):
+    me = acting_user()
+    if not me.is_admin:
+        raise HTTPException(status_code=403, detail="Only an Admin can grant additional permissions")
+    user = get_or_404(db, User, user_id, "User")
+    validate_grants(user.role, data.grant_admin, data.grant_manager)
+    before = user.grant_admin, user.grant_manager
+    user.grant_admin, user.grant_manager = data.grant_admin, data.grant_manager
+    log_grants(db, me, user, *before)
+    db.commit()
+    db.refresh(user)
+    return with_permissions(db, user)
 
 
 @protected.put("/users/{user_id}", response_model=schemas.UserOut)
@@ -412,11 +451,17 @@ def update_user(user_id: int, data: schemas.UserUpdate, db: Session = Depends(ge
         if changes["role"] != "Salesperson":
             user.team_access = False  # team access is only for Salespeople (others already see the team)
             changes["reports_to_id"] = None  # only Salespeople report to a Manager
+    previous_grants = user.grant_admin, user.grant_manager
+    if changes.get("role") == "Admin":
+        user.grant_admin = user.grant_manager = False
+    elif changes.get("role") == "Manager":
+        user.grant_manager = False
+    log_grants(db, me, user, *previous_grants)
     for field, value in changes.items():
         setattr(user, field, value)
     db.commit()
     db.refresh(user)
-    return user
+    return with_permissions(db, user)
 
 
 @protected.put("/users/{user_id}/password")
@@ -580,7 +625,9 @@ def activity_scope(db: Session) -> set[int] | None:
     if me.role == "Admin" or me.can("manage_users"):
         return None
     if me.can("manage_team") or me.can("view_team_records"):
-        return team_ids(db, me.id) | {me.id}
+        members = team_ids(db, me.id) | {me.id}
+        # An Admin grant retains Reports To, but their Admin activity stays private from ordinary Managers.
+        return set(db.scalars(select(User.id).where(User.id.in_(members), User.effective_role != "Admin")))
     raise HTTPException(status_code=403, detail="Only the Admin and Managers can see the Activity Log")
 
 

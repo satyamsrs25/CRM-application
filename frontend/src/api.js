@@ -466,6 +466,7 @@ export const api = {
     apiRequest("/auth/password", { method: "PUT", body: { current_password, new_password } }),
   // Admin: users
   allUsers: () => apiRequest("/users?include_inactive=true"),
+  userGrants: (id, grants) => apiRequest(`/users/${id}/grants`, { method: "PUT", body: grants }),
   // Manage Access > People: each user's Open Leads (owned, open status), counted on the server
   openLeadCounts: () => apiRequest("/leads/open-counts"),
   createUser: (v) =>
@@ -475,6 +476,8 @@ export const api = {
         full_name: v.full_name.trim(),
         email: v.email.trim(), // no password: the user gets an email with a link to set their own
         role: v.role || "Salesperson",
+        grant_admin: v.grant_admin === true || v.grant_admin === "true",
+        grant_manager: v.grant_manager === true || v.grant_manager === "true",
         ...(v.reports_to_id ? { reports_to_id: Number(v.reports_to_id) } : {}),
       },
     }),
@@ -564,10 +567,11 @@ export const api = {
     return upload(`/${object}/import`, form, { timeout: 10 * 60 * 1000, failed: "The file could not be uploaded.", tooLarge: "The file is too large." });
   },
   // Admin: add many users from Excel / CSV (dry run first: nothing is saved)
-  importUsers: (file, dryRun) => {
+  importUsers: (file, dryRun, grants = {}) => {
     const form = new FormData();
     form.append("file", file);
     form.append("dry_run", dryRun ? "true" : "false");
+    form.append("grants", JSON.stringify(grants));
     return upload("/users/import", form, { timeout: 2 * 60 * 1000, failed: "The file could not be uploaded.", tooLarge: "The file is too large." });
   },
   // Download leads to Excel / CSV; the reason is recorded in the Activity Log

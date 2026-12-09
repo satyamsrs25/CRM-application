@@ -175,17 +175,17 @@ class ReviewIn(BaseModel):
 
 def board_owners(db: Session, user: User):
     """Whose records a user's charts count: None (everyone) for the Admin, the team for a Manager, else just them."""
-    if user.role == "Admin":
+    if user.effective_role == "Admin":
         return None
-    if user.role == "Manager":
+    if user.effective_role == "Manager":
         return {user.id} | team_ids(db, user.id)
     return {user.id}
 
 
 def scope_label(db: Session, user: User) -> str:
-    if user.role == "Admin":
+    if user.effective_role == "Admin":
         return "Everyone's records"
-    if user.role == "Manager":
+    if user.effective_role == "Manager":
         size = len(team_ids(db, user.id))
         return f"{user.full_name}'s team ({size + 1} {'person' if size == 0 else 'people'})"
     return f"{user.full_name}'s records"
@@ -201,21 +201,21 @@ def recipient_choices(db: Session, author: User) -> list[User]:
     Admins only; Salespeople send them). Their own Manager (Reports To) comes first, then the Admins, then the other
     Managers; reviewers() says who is ticked at first."""
     users = db.scalars(select(User).where(User.is_active.is_(True), User.id != author.id,
-                                          User.role.in_(["Admin", "Manager"]))).all()
+                                          User.effective_role.in_(["Admin", "Manager"]))).all()
     return sorted(users, key=lambda u: (u.id != author.reports_to_id, u.role != "Admin", u.full_name.lower()))
 
 
 def reviewers(db: Session, author: User) -> list[User]:
     """Who a report goes to by default: the author's Manager (Reports To, if active) and every active Admin; for the
     Admin: no one (they pick)."""
-    if author.role == "Admin":
+    if author.effective_role == "Admin":
         return []
     people = {}
     if author.reports_to_id:
         manager = db.get(User, author.reports_to_id)
         if manager is not None and manager.is_active:
             people[manager.id] = manager
-    for admin in db.scalars(select(User).where(User.role == "Admin", User.is_active.is_(True))):
+    for admin in db.scalars(select(User).where(User.effective_role == "Admin", User.is_active.is_(True))):
         people[admin.id] = admin
     return list(people.values())
 
@@ -680,7 +680,7 @@ def people(db: Session = Depends(get_db)):
 
 def scope_people(db: Session, owners) -> list[dict]:
     """The Owner filter's choices: the people a board counts (none to choose for a one-person board)."""
-    query = select(User.id, User.full_name).where(User.role != "Admin")
+    query = select(User.id, User.full_name).where(User.effective_role != "Admin")
     if owners is not None:
         if len(owners) < 2:
             return []

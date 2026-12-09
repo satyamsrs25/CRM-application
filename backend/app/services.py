@@ -628,7 +628,7 @@ def reporting_manager(db: Session, user: User | None) -> User | None:
     if user is None or not user.reports_to_id:
         return None
     manager = db.get(User, user.reports_to_id)
-    return manager if manager is not None and manager.is_active and manager.role == "Manager" else None
+    return manager if manager is not None and manager.is_active and (manager.role == "Manager" or manager.grant_manager) else None
 
 
 def lead_source_text(lead: Lead) -> str:
@@ -709,7 +709,7 @@ def notify_data_owners(db: Session, actor, owner_ids, title: str, what: str, rea
     owner_ids = {i for i in owner_ids if i is not None}
     if not owner_ids:
         return
-    people = db.execute(select(User.id, User.role, User.reports_to_id, User.is_active).where(User.id.in_(owner_ids))).all()
+    people = db.execute(select(User.id, User.effective_role, User.reports_to_id, User.is_active).where(User.id.in_(owner_ids))).all()
     managers = set()
     for user_id, role, reports_to_id, _ in people:
         if role == "Manager":

@@ -295,7 +295,7 @@ def team_charts(start: datetime | None = START, end: datetime | None = END, db: 
         members.add(lead_of.id)
         people = db.scalars(select(User).where(User.id.in_(members)).order_by(User.full_name)).all()
     else:
-        people = db.scalars(select(User).where(User.is_active.is_(True), User.role != "Admin").order_by(User.full_name)).all()
+        people = db.scalars(select(User).where(User.is_active.is_(True), User.effective_role != "Admin").order_by(User.full_name)).all()
     ids = [p.id for p in people]
     owners = owned_by(ids if scope == "team" else None)
     of_people = owned_by(ids)
