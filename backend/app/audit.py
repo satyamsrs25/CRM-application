@@ -36,7 +36,7 @@ CATEGORIES = {
     "ai": "AI Assistant",
     "records": "Other",
 }
-ACCESS_ACTIONS = ("User added", "User details changed", "User activated", "User deactivated", "Role changed",
+ACCESS_ACTIONS = ("User added", "User details changed", "User permissions changed", "User activated", "User deactivated", "Role changed",
                   "Password reset", "Permission changed", "Team access given", "Team access removed", "Manager changed",
                   "Password set", "Password reset by user", "Password reset link sent", "Password setup link sent")
 # (category, how the action is matched, text): the first match wins. Kept as plain prefixes / suffixes / names so

@@ -8,6 +8,7 @@ import "./activityLog.test.js"; // the Activity Log page: access, times, filters
 import "./idleSession.test.js"; // automatic sign-out after inactivity
 import "./campaignRefresh.test.js"; // a campaign page that refreshes itself
 import "./campaignSample.test.js"; // campaign starting example = backend copy
+import "./permissionGrants.test.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";

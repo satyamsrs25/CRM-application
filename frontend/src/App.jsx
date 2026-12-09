@@ -24,7 +24,7 @@ import AnalyticsPage from "./Analytics";
 import ManageAccess, { ChangePassword, ProfilePage } from "./UsersPage";
 import ActivityLogPage from "./ActivityLogPage";
 import { ACTIVITY_LOG_PATH, canSeeActivityLog, OLD_ACTIVITY_ROUTES } from "./activityLog.js";
-import { can, canManageAccess } from "./permissions";
+import { accessUser, can, canManageAccess } from "./permissions";
 import { Icon } from "./ui";
 import { useWorkspace } from "./useWorkspace";
 
@@ -168,14 +168,33 @@ export default function App() {
   useEffect(() => {
     // pick up role / name changes the Admin made since this browser logged in
     if (!session) return;
-    api
-      .me()
-      .then((me) => {
-        const changed = ["role", "full_name", "team_access"].some((k) => me[k] !== session.user[k]) ||
-          (me.permissions || []).join() !== (session.user.permissions || []).join();
-        if (changed) update({ ...session, user: me });
-      })
-      .catch(() => {});
+    let stopped = false;
+    let pending = false;
+    const refresh = async () => {
+      if (pending || document.hidden) return;
+      pending = true;
+      try {
+        const me = await api.me();
+        if (!stopped) setSession((current) => {
+          if (current?.token !== session.token) return current;
+          const changed = ["role", "effective_role", "grant_admin", "grant_manager", "full_name", "team_access"].some((k) => me[k] !== current.user[k]) ||
+            (me.permissions || []).join() !== (current.user.permissions || []).join();
+          if (!changed) return current;
+          const next = { ...current, user: me };
+          saveSession(next);
+          return next;
+        });
+      } catch { /* existing request handling reports expired sessions */ }
+      finally { pending = false; }
+    };
+    refresh();
+    const timer = setInterval(refresh, 30000);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
+    };
   }, [session?.token]);
   // Signing in continues to the page in the address bar: the record a link (an assignment email's "Open in
   // SalesTrack") opened while signed out, or the page whose session expired. Log Out starts the next person at Home.
@@ -207,8 +226,8 @@ export default function App() {
   return (
     <>
       <Workspace
-        key={session.user.id}
-        user={session.user}
+        key={`${session.user.id}:${accessUser(session.user).role}:${(session.user.permissions || []).join()}`}
+        user={accessUser(session.user)}
         onLogout={() => signOut("logout")}
         onSwitchAccount={() => signOut("logout", { keepAddress: true })} // the same link opens after the next sign-in
         onUserChanged={(user) => update({ ...session, user })}

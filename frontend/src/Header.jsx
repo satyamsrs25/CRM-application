@@ -330,7 +330,7 @@ export default function Header({ section, user, data, onLogout, openNew, notify,
               <Avatar name={user.full_name} size={32} />
               <span className="header-user-text">
                 <b>{user.full_name}</b>
-                <small>{user.role}</small>
+                <small>{user.base_role || user.role}{user.grant_admin ? " · Admin access" : user.grant_manager ? " · Manager access" : ""}</small>
               </span>
               <Icon name="down" size={12} />
             </button>
@@ -340,7 +340,7 @@ export default function Header({ section, user, data, onLogout, openNew, notify,
                   <Avatar name={user.full_name} size={44} />
                   <div>
                     <b>{user.full_name}</b>
-                    <small>{user.role}</small>
+                    <small>{user.base_role || user.role}{user.grant_admin ? " · Admin access" : user.grant_manager ? " · Manager access" : ""}</small>
                   </div>
                 </div>
                 {/* My Profile opens as its own page, not a pop-up */}

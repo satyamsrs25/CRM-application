@@ -2,6 +2,10 @@
 // every request again, so hiding a button here is only for a clean screen, not for security.
 export const can = (user, permission) => !!user?.permissions?.includes(permission);
 
+// Authorize as the granted role while preserving the user's selected role for labels and editing.
+export const accessUser = (user) => user ? { ...user, base_role: user.base_role || user.role,
+  role: user.effective_role || (user.grant_admin ? "Admin" : user.grant_manager && user.role === "Salesperson" ? "Manager" : user.role) } : user;
+
 // Manage Access: the Admin (users), and Managers (their team, team access, team activity)
 export const canManageAccess = (user) =>
   can(user, "manage_users") || can(user, "grant_team_access") || can(user, "manage_team");

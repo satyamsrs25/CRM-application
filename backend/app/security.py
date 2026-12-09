@@ -104,6 +104,10 @@ def role_permissions(db: Session, role: str) -> set[str]:
 
 def user_permissions(db: Session, user: User) -> set[str]:
     allowed = role_permissions(db, user.role)
+    if user.grant_admin:
+        allowed |= set(PERMISSIONS)
+    elif user.grant_manager:
+        allowed |= role_permissions(db, "Manager")
     if user.team_access:  # given by a Manager: see (not change) the whole team's records
         allowed |= {"view_team_records", "view_team_dashboard"}
     return allowed
@@ -198,7 +202,7 @@ async def authenticate(request: Request, credentials: HTTPAuthorizationCredentia
             sessions.end(session, reason)
             db.commit()
         raise HTTPException(status_code=401, detail=sessions.message(reason), headers={"WWW-Authenticate": "Bearer"})
-    acting = Acting(id=user.id, role=user.role, full_name=user.full_name, email=user.email,
+    acting = Acting(id=user.id, role=user.effective_role, full_name=user.full_name, email=user.email,
                     permissions=frozenset(user_permissions(db, user)), session_id=session.id)
     _acting.set(acting)
     request.state.user_id = user.id  # for the request's log line (app/logs.py)

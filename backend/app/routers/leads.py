@@ -411,7 +411,7 @@ def transfer_lead(db: Session, lead: Lead, to_user_id: int, note: str | None, ac
     message = (f'Lead "{lead.name}" ({lead.company or "no company"}) was transferred from '
                f'{previous.full_name if previous else "no owner"} to {target.full_name}'
                f'{f" by {actor.full_name}" if actor else ""}.' + (f"\nNote: {record.note}" if record.note else ""))
-    for user in db.scalars(select(User).where(User.role.in_(("Manager", "Admin")), User.is_active.is_(True))).all():
+    for user in db.scalars(select(User).where(User.effective_role.in_(("Manager", "Admin")), User.is_active.is_(True))).all():
         if user.id not in told:
             notify(db, user.id, "Lead transferred", message, link=f"/leads/{lead.id}", category="assignment")
     return record
@@ -477,7 +477,7 @@ def bulk_transfer(data: schemas.BulkTransfer, db: Session = Depends(get_db)):
             _summary_notice(db, "Leads transferred",
                             [f"{len(lead_names)} of your leads were transferred to {target.full_name} by {me.full_name}: "
                              f"{', '.join(lead_names[:10])}.", *note], {owner_id}, {me.id, target.id})
-        managers = set(db.scalars(select(User.id).where(User.role.in_(("Manager", "Admin")), User.is_active.is_(True))).all())
+        managers = set(db.scalars(select(User.id).where(User.effective_role.in_(("Manager", "Admin")), User.is_active.is_(True))).all())
         _summary_notice(db, "Leads transferred",
                         [f"{me.full_name} transferred {len(moved)} lead{'s' if len(moved) != 1 else ''} to {target.full_name}: {names}.",
                          *note], managers, {me.id, target.id, *previous_owners})
@@ -507,7 +507,7 @@ def bulk_delete(data: schemas.BulkLeads, db: Session = Depends(get_db)):
             skipped.append(_skip(lead_id, lead, exc))
     if deleted:
         names = ", ".join(d["name"] for d in deleted[:10]) + (f" and {len(deleted) - 10} more" if len(deleted) > 10 else "")
-        managers = set(db.scalars(select(User.id).where(User.role.in_(("Manager", "Admin")), User.is_active.is_(True))).all())
+        managers = set(db.scalars(select(User.id).where(User.effective_role.in_(("Manager", "Admin")), User.is_active.is_(True))).all())
         # deletions are told on the bell only (no email): the Activity Log and Deleted Leads keep the record
         _summary_notice(db, "Leads deleted", [f"{me.full_name} deleted {len(deleted)} lead{'s' if len(deleted) != 1 else ''}: {names}."],
                         managers, {me.id}, email=False)
@@ -1024,7 +1024,7 @@ def delete_lead(lead_id: int, db: Session = Depends(get_db)):
     me = require_edit(lead.owner_id, "lead")
     name, summary, owner_id = delete_one(db, lead, me.id)
     # the Admin and Managers, and the owner when someone else deleted it
-    told = db.scalars(select(User).where(or_(User.role.in_(("Admin", "Manager")), User.id == owner_id),
+    told = db.scalars(select(User).where(or_(User.effective_role.in_(("Admin", "Manager")), User.id == owner_id),
                                           User.is_active.is_(True), User.id != me.id)).all()
     for user in told:  # on the bell only (no email); the Assistant's Delete lead comes here too
         notify(db, user.id, "Lead deleted", f'Lead "{name}" was deleted by {me.full_name}.\n{summary}', link="/leads",

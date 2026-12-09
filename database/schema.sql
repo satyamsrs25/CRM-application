@@ -48,6 +48,8 @@ CREATE TABLE users (
   password_hash VARCHAR(255) NOT NULL,
   role          VARCHAR(20)  NOT NULL DEFAULT 'Salesperson'
                 CHECK (role IN ('Salesperson','Manager','Admin')),
+  grant_admin   BOOLEAN NOT NULL DEFAULT FALSE,
+  grant_manager BOOLEAN NOT NULL DEFAULT FALSE,
   is_active     BOOLEAN   NOT NULL DEFAULT TRUE,
   -- which notifications also come by email (the bell always shows everything); set in My Profile
   email_stage_updates BOOLEAN NOT NULL DEFAULT FALSE,

@@ -4,7 +4,8 @@ The tables are created by the SQL script; these classes only read/write them.
 from datetime import date, datetime
 from decimal import Decimal
 
-from sqlalchemy import Computed, DateTime, ForeignKey, LargeBinary, String, Text, false, func
+from sqlalchemy import Computed, DateTime, ForeignKey, LargeBinary, String, Text, case, false, func
+from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -18,6 +19,8 @@ class User(Base):
     email: Mapped[str] = mapped_column(String(255), unique=True)
     password_hash: Mapped[str] = mapped_column(String(255))
     role: Mapped[str] = mapped_column(String(20), default="Salesperson")
+    grant_admin: Mapped[bool] = mapped_column(default=False, server_default=false())
+    grant_manager: Mapped[bool] = mapped_column(default=False, server_default=false())
     is_active: Mapped[bool] = mapped_column(default=True)
     # Which notifications also come by email (the bell always shows everything). Changed in My Profile.
     email_stage_updates: Mapped[bool] = mapped_column(default=False)   # lead / deal moved to the next stage
@@ -32,6 +35,19 @@ class User(Base):
     updated_at: Mapped[datetime | None] = mapped_column(server_default=func.now(), onupdate=func.now())
 
     reports_to: Mapped["User | None"] = relationship(remote_side=[id])
+
+    @hybrid_property
+    def effective_role(self) -> str:
+        if self.role == "Admin" or self.grant_admin:
+            return "Admin"
+        if self.role == "Manager" or self.grant_manager:
+            return "Manager"
+        return self.role
+
+    @effective_role.expression
+    def effective_role(cls):
+        return case(((cls.role == "Admin") | cls.grant_admin, "Admin"),
+                    ((cls.role == "Manager") | cls.grant_manager, "Manager"), else_=cls.role)
 
     @property
     def password_set(self) -> bool:

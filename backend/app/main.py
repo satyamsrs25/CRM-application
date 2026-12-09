@@ -31,6 +31,8 @@ log = logging.getLogger("crm.startup")
 def upgrade_database() -> None:
     """Adds columns that newer versions need to a database created by an older schema.sql (safe to repeat)."""
     with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS grant_admin BOOLEAN NOT NULL DEFAULT FALSE"))
+        conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS grant_manager BOOLEAN NOT NULL DEFAULT FALSE"))
         conn.execute(text("ALTER TABLE notifications ADD COLUMN IF NOT EXISTS kind VARCHAR(10) NOT NULL DEFAULT 'update'"))
         conn.execute(text("""CREATE TABLE IF NOT EXISTS role_permissions (
             role VARCHAR(20) NOT NULL, permission VARCHAR(40) NOT NULL, allowed BOOLEAN NOT NULL,

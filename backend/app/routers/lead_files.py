@@ -441,7 +441,16 @@ async def import_leads(
     if len(rows) > MAX_ROWS:
         raise HTTPException(status_code=400, detail=f"Upload up to {MAX_ROWS:,} rows per file. Split the file and upload each part.")
     leads, errors, warnings, mapped, ignored = parse(header, rows)
-    leads = drop_duplicates(db, leads, errors)
+    # An explicit owner email must name a CRM account. Never silently pool a row with a mistyped address.
+    registered = set(db.scalars(select(func.lower(User.email))).all())
+    checked = []
+    for lead in leads:
+        owner_email = lead.get("_owner_email") or (lead.get("_owner") if "@" in (lead.get("_owner") or "") else "")
+        if owner_email and owner_email.strip().lower() not in registered:
+            errors.append({"row": lead["_row"], "reason": "Owner email not found in the CRM."})
+        else:
+            checked.append(lead)
+    leads = drop_duplicates(db, checked, errors)
     owners, owner_notes = lead_owners(db, me, leads)
     warnings = [*warnings, *owner_notes]
     split: dict[int, dict] = {}  # owner id -> {"id", "name", "count"}
@@ -938,7 +947,7 @@ def export_leads(
 
     what = f"{len(leads):,} {'lead' if len(leads) == 1 else 'leads'} ({label}{', mine only' if mine else ''})"
     log_activity(db, me.id, "Leads downloaded", what, f"Reason: {reason} • {filename}")
-    admins = db.scalars(select(User.id).where(User.role == "Admin", User.is_active.is_(True), User.id != me.id)).all()
+    admins = db.scalars(select(User.id).where(User.effective_role == "Admin", User.is_active.is_(True), User.id != me.id)).all()
     for admin_id in admins:
         notify(db, admin_id, "Leads downloaded", f"{me.full_name} downloaded {what}.\nReason: {reason}",
                link="/activity")
