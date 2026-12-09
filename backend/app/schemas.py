@@ -531,6 +531,8 @@ class LeadOut(Out):
     email_invalid_reason: str | None = None
     unsubscribed_at: datetime | None = None
     in_stage: StageClockOut | None = None  # the Leads list (GET /api/leads/page) and the lead page (LeadDetail)
+    # the Leads list's Tasks column: the last completed task, the next open one and how many emails were sent
+    task_summary: dict | None = None
 
     @computed_field
     @property

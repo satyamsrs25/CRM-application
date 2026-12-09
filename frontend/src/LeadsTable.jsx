@@ -47,6 +47,8 @@ const COLUMNS = [
   // In stage: how long the lead has been at its Status (from its history, on the server); its header arrow filters by
   // On track / Needs attention / Stalled, and it sorts longest or shortest first, untimed leads last
   ["In stage", "in_stage", 172],
+  // Tasks: the last task done (green) and the next one due (amber, red when overdue), with the emails sent; not sortable
+  ["Tasks", "tasks", 220, false],
   ["Source", "source", 104],
   ["Owner", "owner", 144], // "Unassigned" for a lead in the Unassigned Pool
   // who the lead was last transferred to, and when (empty when it never changed owner)
@@ -75,6 +77,35 @@ function InStage({ clock, stage, pooled }) {
     <span className={badge.tone === "closed" ? "in-stage-none" : `stage-badge in-stage ${badge.tone}`} title={label}>
       <span aria-hidden="true">{badge.text}</span>
       <span className="sr-only">{label}</span>
+    </span>
+  );
+}
+
+// The Tasks cell: "✓ Follow-up call · 2 Dec" (the last task done), "Next: Conduct demo · 9 Dec" (overdue in red) and
+// how many emails the CRM sent; full text on hover
+function TaskSummary({ summary, name = "" }) {
+  // the automatic tasks are named "Make first contact - <lead>": the row already says who
+  const short = (title) => (name && title?.endsWith(` - ${name}`) ? title.slice(0, -(name.length + 3)) : title);
+  if (!summary || (!summary.last_done && !summary.next && !summary.emails_sent)) return <span className="muted">No tasks</span>;
+  const day = (value) => (value ? new Date(value).toLocaleDateString(undefined, { day: "numeric", month: "short" }) : "");
+  const lines = [
+    summary.last_done && `Done: ${summary.last_done}${summary.last_done_at ? ` (${dateTime(summary.last_done_at)})` : ""}`,
+    summary.next && `Next: ${summary.next}${summary.next_due ? ` (due ${dateTime(summary.next_due)})` : ""}${summary.next_overdue ? ", overdue" : ""}`,
+    summary.emails_sent ? `Emails sent: ${summary.emails_sent}` : "",
+  ].filter(Boolean);
+  return (
+    <span className="task-summary" title={lines.join("\n")}>
+      {summary.last_done && (
+        <span className="task-summary-done">
+          <span aria-hidden="true">✓</span> {short(summary.last_done)} <small>{day(summary.last_done_at)}</small>
+        </span>
+      )}
+      {summary.next && (
+        <span className={`task-summary-next${summary.next_overdue ? " overdue" : ""}`}>
+          {summary.next_overdue ? "Overdue" : "Next"}: {short(summary.next)} <small>{day(summary.next_due)}</small>
+        </span>
+      )}
+      {!!summary.emails_sent && <small className="muted">Emails sent: {summary.emails_sent}</small>}
     </span>
   );
 }
@@ -478,6 +509,8 @@ export default function LeadsTable({
     canRequest: pooledTicked,
     poolOnly: asksForPool && (view === "unassigned" || pooledTicked),
     canAssign,
+    canEmail: !!openEmail && can(user, "send_emails"),
+    pooledTicked,
     pooled: assignable.length,
   });
   const run = {
@@ -487,6 +520,9 @@ export default function LeadsTable({
       convertChoice.explain ? setNotice({ title: "Convert to Opportunity", message: convertChoice.explain }) : setModal(convertChoice.action),
     // a campaign to the ticked leads (unsubscribed / invalid emails are left out)
     campaign: () => setCampaignFor([...selected]),
+    // the Outreach Agent writes each ticked lead's stage email, to review and send by SMTP
+    email: () =>
+      openEmail({ records: [...selected].map((id) => ({ field: "lead_id", id, name: seen.current.get(id)?.name || `Lead ${id}` })) }),
     transfer: () => setBulk({ type: "transfer", ids: [...selected] }),
     delete: () => setBulk({ type: "delete", ids: [...selected] }),
     request: () => setPoolRequest({ ids: pooledIds, others: selected.size - pooledIds.length }),
@@ -786,6 +822,9 @@ export default function LeadsTable({
                       </td>
                       <td className="cell">
                         <InStage clock={l.in_stage} stage={l.stage} pooled={l.in_pool} />
+                      </td>
+                      <td className="cell">
+                        <TaskSummary summary={l.task_summary} name={l.name} />
                       </td>
                       <Cell title={l.uploaded_from ? `Uploaded from ${l.uploaded_from}` : l.source}>{l.source}</Cell>
                       {/* Owner (the full name on hover, focus or ⋯): "Unassigned" while the lead is in the Unassigned

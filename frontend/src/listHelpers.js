@@ -329,7 +329,11 @@ export const BULK_LIMIT = 500;
 // those), so with no pooled lead ticked it only says why.
 export const ASSIGN_NONE_POOLED =
   "None of the selected leads is in the Unassigned Pool. Assign gives pooled leads their first owner; use Transfer Leads for leads that already have one.";
-export function leadSelectionActions({ count, convertChoice, canCampaign, canTransfer, canRequest = false, poolOnly = false, canAssign = false, pooled = 0 }) {
+// Send Emails (users who may send emails): the Outreach Agent writes each ticked lead's stage email to review and send;
+// up to EMAIL_BATCH leads at a time, and only leads with an owner (pooledTicked: some are in the Unassigned Pool).
+export const EMAIL_BATCH = 25;
+export const EMAIL_POOLED = "Leads in the Unassigned Pool need an owner before they are emailed. Untick them or assign them first.";
+export function leadSelectionActions({ count, convertChoice, canCampaign, canTransfer, canRequest = false, poolOnly = false, canAssign = false, pooled = 0, canEmail = false, pooledTicked = false }) {
   if (!count) return [];
   const one = count === 1;
   const limit = count > BULK_LIMIT ? `Up to ${BULK_LIMIT} leads at a time` : undefined;
@@ -344,6 +348,12 @@ export function leadSelectionActions({ count, convertChoice, canCampaign, canTra
       reason: convertChoice.reason,
     },
     canAssign && { key: "assign", label: "Assign", disabled: !pooled || !!limit, reason: limit || (!pooled ? ASSIGN_NONE_POOLED : undefined) },
+    canEmail && {
+      key: "email",
+      label: "Send Emails",
+      disabled: pooledTicked || count > EMAIL_BATCH,
+      reason: pooledTicked ? EMAIL_POOLED : count > EMAIL_BATCH ? `Up to ${EMAIL_BATCH} leads at a time. For more, use Email Campaign.` : undefined,
+    },
     canCampaign && { key: "campaign", label: "Email Campaign" },
     canTransfer && { key: "transfer", label: `Transfer ${one ? "Lead" : "Leads"}`, disabled: !!limit, reason: limit },
     { key: "delete", label: `Delete ${one ? "Lead" : "Leads"}`, danger: true, disabled: !!limit, reason: limit },

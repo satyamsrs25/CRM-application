@@ -289,6 +289,11 @@ export const api = {
   saveOutreachChat: (id, body) => apiRequest(`/outreach/conversations/${id}`, { method: "PUT", body }),
   renameOutreachChat: (id, title) => apiRequest(`/outreach/conversations/${id}`, { method: "PATCH", body: { title } }),
   deleteOutreachChat: (id) => apiRequest(`/outreach/conversations/${id}`, { method: "DELETE" }),
+  // the email that fits a lead's or opportunity's stage (review it, then send it with sendEmail)
+  recordDraft: (body, signal) =>
+    apiRequest("/outreach/record-draft", { method: "POST", body, signal: signal || AbortSignal.timeout(210000) }),
+  // the Email Campaigns template written by the Outreach Agent ({first_name} and {company} filled per recipient)
+  outreachCampaignDraft: (body) => apiRequest("/outreach/campaign-draft", { method: "POST", body, signal: AbortSignal.timeout(210000) }),
   // actorId = the logged-in user, so the backend can tell an owner "assigned to you by ..."
   saveLead: (v, id, actorId) =>
     apiRequest(id ? `/leads/${id}` : "/leads", {

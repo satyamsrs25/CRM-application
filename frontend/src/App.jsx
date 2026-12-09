@@ -5,6 +5,7 @@ import { api, setToken } from "./api";
 import { senderClosing } from "./domain";
 import { EmailComposer } from "./Email";
 import OutreachAgent from "./OutreachAgent";
+import { batchOf, recordOf } from "./recordDrafts";
 import IdleSignOut from "./IdleSession.jsx";
 import { clearActivityClock, idleNotice, idleState, lastActivityTime, startActivityClock } from "./idleSession";
 import Header, { Sidebar } from "./Header";
@@ -256,6 +257,7 @@ function Workspace({ user, onLogout, onSwitchAccount, onUserChanged }) {
   const [toast, setToast] = useState("");
   const [composer, setComposer] = useState(null);
   const [outreachOpen, setOutreachOpen] = useState(false);
+  const [outreachRecords, setOutreachRecords] = useState(null); // leads or opportunities whose stage emails the agent writes
   const [passwordOpen, setPasswordOpen] = useState(false);
   const [emailVersion, setEmailVersion] = useState(0);
   const [collapsed, setCollapsed] = useState(() => {
@@ -278,6 +280,7 @@ function Workspace({ user, onLogout, onSwitchAccount, onUserChanged }) {
     const onHash = () => {
       setRoute(readRoute());
       setOutreachOpen(false);
+      setOutreachRecords(null);
       window.scrollTo(0, 0);
     };
     addEventListener("hashchange", onHash);
@@ -312,7 +315,22 @@ function Workspace({ user, onLogout, onSwitchAccount, onUserChanged }) {
   };
   // Email composer: target = { type, field, id, name, email, firstName, noEmail }. The closing is "Best regards," and
   // the sender's name only (no role or email address), as the AI drafts end too.
-  const openEmail = (target) =>
+  // Leads and opportunities (one Email button, or { records } from the Send emails action) open the Outreach Agent,
+  // which writes the email for each record's stage to review and send by SMTP. Contacts and accounts keep the composer.
+  const openEmail = (target) => {
+    const picked = target.records || (["lead_id", "opportunity_id"].includes(target.field) ? [recordOf(target)] : null);
+    if (picked) {
+      const { records, dropped } = batchOf(picked);
+      if (dropped) notify(`The Outreach Agent drafts ${records.length} emails at a time. The other ${dropped} were left out: send them next.`);
+      if (records.length) {
+        setOutreachRecords(records);
+        setOutreachOpen(true);
+      }
+      return;
+    }
+    openComposer(target);
+  };
+  const openComposer = (target) =>
     setComposer({
       ...target,
       greeting: `Hi ${target.firstName || ""},\n\n\n\n${senderClosing(user.full_name)}`.replace("Hi ,", "Hello,"),
@@ -482,7 +500,7 @@ function Workspace({ user, onLogout, onSwitchAccount, onUserChanged }) {
         )}
       </main>
       {!outreachOpen && (
-        <button className="outreach-fab" aria-label="Open Outreach Agent" onClick={() => setOutreachOpen(true)}>
+        <button className="outreach-fab" aria-label="Open Outreach Agent" onClick={() => { setOutreachRecords(null); setOutreachOpen(true); }}>
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <path d="M20 4H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h4v3.5l4.5-3.5H20a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2z" />
             <path d="M7 9.5h10M7 13h6" />
@@ -492,7 +510,10 @@ function Workspace({ user, onLogout, onSwitchAccount, onUserChanged }) {
       )}
       <OutreachAgent
         open={outreachOpen}
-        onClose={() => setOutreachOpen(false)}
+        onClose={() => { setOutreachOpen(false); setOutreachRecords(null); }}
+        records={outreachRecords}
+        onBackToChat={() => setOutreachRecords(null)}
+        onEmailSent={() => setEmailVersion((v) => v + 1)}
         lead={section === "leads" && id ? data.leads.find((item) => String(item.id) === String(id)) || null : null}
         user={user}
       />

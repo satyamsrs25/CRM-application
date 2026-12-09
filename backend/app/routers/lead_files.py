@@ -722,8 +722,11 @@ def leads_page(
                       .order_by(*order, Lead.id.desc()).offset(offset).limit(limit)).all()
     in_stages = {lead_id: schemas.StageClockOut(**value)
                  for lead_id, value in stage_clocks(db, clock, [lead.id for lead in rows]).items()}
+    from app.routers.outreach_records import task_summaries  # the Tasks column (last done, next due, emails sent)
+    summaries = task_summaries(db, [lead.id for lead in rows])
     return {"total": total, "offset": offset, "limit": limit, **({"stalled": stalled} if with_stalled else {}),
-            "items": [lead_out(l).model_copy(update={"in_stage": in_stages.get(l.id)}) for l in rows]}
+            "items": [lead_out(l).model_copy(update={"in_stage": in_stages.get(l.id), "task_summary": summaries.get(l.id)})
+                      for l in rows]}
 
 
 def order_column(sort: str, direction: str, limited: bool):

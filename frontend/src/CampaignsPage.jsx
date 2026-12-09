@@ -65,6 +65,51 @@ const EMAIL_OK = /^[^@\s]+@[^@\s]+\.[A-Za-z]{2,}$/;
 
 // The "To" field: type an address and press Enter (or comma / space), or paste a list; each becomes a chip.
 // A pasted "Asha Rao <asha@acme.com>" keeps the name. Backspace in the empty box removes the last chip.
+// "Write with Outreach Agent": the agent's cold email as the campaign's template, with {first_name} and {company} filled
+// for each recipient. Asks before replacing a subject or message already written.
+function AgentTemplate({ subject, body, disabled, onApply }) {
+  const [busy, setBusy] = useState(false);
+  const [confirm, setConfirm] = useState(false);
+  const [error, setError] = useState("");
+  const write = async () => {
+    setConfirm(false);
+    setBusy(true);
+    setError("");
+    try {
+      let zone = "UTC";
+      try {
+        zone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+      } catch {
+        /* UTC */
+      }
+      const d = await api.outreachCampaignDraft({ timezone: zone });
+      onApply({ subject: d.subject, body: d.body });
+    } catch (err) {
+      setError(err.message || "The Outreach Agent couldn't write the template.");
+    } finally {
+      setBusy(false);
+    }
+  };
+  const start = () => (subject.trim() || body.trim() ? setConfirm(true) : write());
+  return (
+    <span className="agent-template">
+      {confirm ? (
+        <span className="agent-template-confirm" role="group" aria-label="Replace the subject and message?">
+          Replace the subject and message?
+          <button type="button" className="sf-button small brand" onClick={write}>Replace</button>
+          <button type="button" className="sf-button small" onClick={() => setConfirm(false)}>Keep mine</button>
+        </span>
+      ) : (
+        <button type="button" className="sf-button small" disabled={disabled || busy} onClick={start}>
+          {busy ? <span className="outreach-spinner" aria-hidden="true" /> : <Icon name="mail" size={14} />}
+          {busy ? " Writing…" : " Write with Outreach Agent"}
+        </button>
+      )}
+      {error && <span role="alert" className="error-text">{error}</span>}
+    </span>
+  );
+}
+
 function RecipientInput({ value, onChange, id, placeholder }) {
   const [draft, setDraft] = useState("");
   const inputRef = useRef(null);
@@ -446,9 +491,12 @@ export function NewCampaign({ user, users = [], leadIds = null, onClose, onCreat
           {/* the message with "Help me write" under it, as in New Email; the draft keeps the fields ({first_name},
               {company}, {sender_name}) that are filled in for each recipient */}
           <div className="field">
-            <label htmlFor="campaign-message">
-              Message <i>*</i>
-            </label>
+            <div className="campaign-message-head">
+              <label htmlFor="campaign-message">
+                Message <i>*</i>
+              </label>
+              <AgentTemplate subject={subject} body={body} disabled={busy || aiBusy} onApply={(d) => (setSubject(d.subject), setBody(d.body))} />
+            </div>
             <div className="email-editor">
               <textarea
                 id="campaign-message"

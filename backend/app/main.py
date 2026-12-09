@@ -21,7 +21,7 @@ from app import logs, mailer, scheduler, schemas
 from app.security import authenticate, ensure_default_admin, require_admin
 from app.routers import (accounts, activity, analytics, assistant, attachments, auth, campaigns, deleted_leads, emails,
                          home, lead_enrichment, lead_files, leads, opportunities, opportunity_files, saved_views,
-                         tasks, transfer_requests, user_files, outreach)
+                         tasks, transfer_requests, user_files, outreach, outreach_records)
 from app import campaigns as campaign_sender
 
 logs.configure()  # one format, request IDs and redaction for every log line (app/logs.py, docs/logging.md)
@@ -367,7 +367,8 @@ app.include_router(campaigns.public)
 for router in (user_files.router, emails.router, home.router, lead_files.router, lead_enrichment.router,
                lead_enrichment.contacts_router, campaigns.router, campaigns.leads_router, leads.router, opportunity_files.router,
                opportunities.router, attachments.router, tasks.router, accounts.router, activity.router, assistant.router,
-               transfer_requests.router, analytics.router, deleted_leads.router, saved_views.router, outreach.router):
+               transfer_requests.router, analytics.router, deleted_leads.router, saved_views.router, outreach.router,
+               outreach_records.router):
     app.include_router(router, dependencies=[Depends(authenticate)])
 
 

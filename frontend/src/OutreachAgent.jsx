@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { dateTime } from "./format";
+import OutreachRecordDrafts from "./OutreachRecordDrafts";
 import { Icon } from "./ui";
 
 const COMMANDS = [["AI1", "Cold email"], ["AI2", "Follow up email"], ["AI3", "LinkedIn message"], ["AI4", "LinkedIn follow up"], ["AI5", "Customer reply"]];
@@ -66,25 +67,21 @@ function ChatHistory({ items, loading, current, busy, command, onCommand, onOpen
   };
   return (
     <aside className="ai-history outreach-history" aria-label="Outreach chats">
-      <div className="outreach-side-top">
-        <span className="outreach-side-name">Outreach Agent</span>
-        <button className={`outreach-side-icon${searching ? " on" : ""}`} onClick={toggleSearch} aria-label="Search chats" aria-expanded={searching} title="Search chats">
-          <Icon name="search" size={18} />
-        </button>
-        <button className="outreach-side-icon" onClick={onHide} aria-label="Hide chats" title="Hide chats">
-          <Icon name="panel" size={18} />
-        </button>
-      </div>
-      <button className="outreach-new-chat" onClick={onNew} disabled={busy}>
-        <Icon name="edit" size={17} /> <span>New chat</span>
-      </button>
-      <div className="outreach-side-commands" role="group" aria-label="Message type">
-        {COMMANDS.map(([code, label]) => (
-          <button key={code} className={`outreach-side-command${command === code ? " on" : ""}`} disabled={busy} onClick={() => onCommand(code)}>
-            <span className="outreach-side-code">A{code.slice(2)}</span> {label}
+      {/* like the AI Assistant's chat history: the page title is only in the header */}
+      <div className="ai-history-head outreach-side-head">
+        <p className="ai-history-label">Chat history</p>
+        <span className="outreach-side-tools">
+          <button className={`icon-button${searching ? " on" : ""}`} onClick={toggleSearch} aria-label="Search chats" aria-expanded={searching} title="Search chats">
+            <Icon name="search" size={16} />
           </button>
-        ))}
+          <button className="icon-button ai-history-hide" onClick={onHide} aria-label="Hide chats" title="Hide chats">
+            <Icon name="panel" size={17} />
+          </button>
+        </span>
       </div>
+      <button className="sf-button brand ai-new" onClick={onNew} disabled={busy}>
+        <Icon name="plus" size={15} /> New chat
+      </button>
       {searching && (
         <label className="list-search ai-history-search outreach-side-search">
           <Icon name="search" size={14} />
@@ -93,7 +90,15 @@ function ChatHistory({ items, loading, current, busy, command, onCommand, onOpen
             placeholder="Search person or company" aria-label="Search chats by person or company" />
         </label>
       )}
-      <p className="ai-history-label">Chats</p>
+      <p className="ai-history-label">Message type</p>
+      <div className="outreach-side-commands" role="group" aria-label="Message type">
+        {COMMANDS.map(([code, label]) => (
+          <button key={code} className={`outreach-side-command${command === code ? " on" : ""}`} disabled={busy} onClick={() => onCommand(code)}>
+            <span className="outreach-side-code">A{code.slice(2)}</span> {label}
+          </button>
+        ))}
+      </div>
+      <p className="ai-history-label">Recent chats</p>
       {loading && !items.length && <p className="ai-history-empty">Loading…</p>}
       {!loading && !items.length && <p className="ai-history-empty">Your outreach chats appear here.</p>}
       {!!items.length && !shown.length && <p className="ai-history-empty">No chats match “{filter.trim()}”.</p>}
@@ -135,7 +140,8 @@ function ChatHistory({ items, loading, current, busy, command, onCommand, onOpen
   );
 }
 
-export default function OutreachAgent({ lead = null, user, open, onClose }) {
+// records: leads or opportunities from an Email button or the Send emails action; the agent writes their stage emails
+export default function OutreachAgent({ lead = null, user, open, onClose, records = null, onBackToChat, onEmailSent }) {
   const [command, setCommand] = useState("AI1");
   const [memory, setMemory] = useState(empty);
   const [previousMessage, setPreviousMessage] = useState("");
@@ -165,6 +171,13 @@ export default function OutreachAgent({ lead = null, user, open, onClose }) {
   const lastDraftRef = useRef(null);
   const uploadRef = useRef(null);
   const profileInputRef = useRef(null);
+  // the chat box is one line high and grows with what's typed or pasted (up to about 6 lines)
+  useEffect(() => {
+    const box = profileInputRef.current;
+    if (!box) return;
+    box.style.height = "auto";
+    box.style.height = `${Math.min(box.scrollHeight + 2, 150)}px`;
+  }, [composerText]);
 
   const setChatId = (id) => {
     chatIdRef.current = id;
@@ -423,6 +436,10 @@ export default function OutreachAgent({ lead = null, user, open, onClose }) {
   useEffect(() => {
     if (!open) return undefined;
     const onKey = (event) => {
+      if (records?.length) {
+        if (event.key === "Escape") onClose?.();
+        return;
+      }
       if (/^(INPUT|TEXTAREA|SELECT)$/.test(event.target?.tagName) || event.target?.isContentEditable || event.altKey || event.ctrlKey || event.metaKey) return;
       const number = Number(event.key);
       if (number >= 1 && number <= 4) {
@@ -599,6 +616,28 @@ export default function OutreachAgent({ lead = null, user, open, onClose }) {
   const previousCode = command === "AI2" ? "AI1" : command === "AI4" ? "AI3" : "";
   const hasSavedPrevious = !!memory.messages[previousCode]?.trim();
   if (!open) return null;
+  if (records?.length) {
+    const count = records.length;
+    return <div className="outreach-agent-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose?.(); }}>
+      <aside className="outreach-agent-panel outreach-chat-panel record-drafts-panel" role="dialog" aria-modal="true" aria-labelledby="outreach-agent-title">
+        <div className="outreach-main">
+          <header className="outreach-agent-header outreach-chat-header">
+            <div className="outreach-title-row">
+              <div>
+                <h2 id="outreach-agent-title">Outreach Agent</h2>
+                <p className="outreach-subtitle">{count === 1 ? `Email for ${records[0].name || "this record"}, based on its stage` : `Emails for ${count} records, each based on its stage`}</p>
+              </div>
+            </div>
+            <div className="outreach-header-actions">
+              <button className="sf-button" onClick={() => onBackToChat?.()}>Open chat</button>
+              <button className="sf-button" aria-label="Close Outreach Agent" onClick={() => onClose?.()}>Close</button>
+            </div>
+          </header>
+          <OutreachRecordDrafts key={records.map((r) => `${r.field}:${r.id}`).join(",")} records={records} onSent={onEmailSent} />
+        </div>
+      </aside>
+    </div>;
+  }
   return <div className="outreach-agent-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose?.(); }}>
       <aside className={`outreach-agent-panel outreach-chat-panel ${historyShown ? "with-history" : ""}`} role="dialog" aria-modal="true" aria-labelledby="outreach-agent-title" onPaste={pasteProfile}>
         {historyShown && <ChatHistory items={chats} loading={chatsLoading} current={chatId} busy={busy} command={command} onCommand={pickCommand} onOpen={openChat}
@@ -608,10 +647,13 @@ export default function OutreachAgent({ lead = null, user, open, onClose }) {
           <header className="outreach-agent-header outreach-chat-header">
             <div className="outreach-title-row">
               {!historyShown && <button className="icon-button outreach-history-show" onClick={toggleHistory} aria-label="Show chats" title="Show chats"><Icon name="panel" size={17} /></button>}
-              <h2 id="outreach-agent-title">Outreach Agent</h2>
+              <div>
+                <h2 id="outreach-agent-title">Outreach Agent</h2>
+                <p className="outreach-subtitle">Cold emails, LinkedIn messages and replies to customers</p>
+              </div>
             </div>
             <div className="outreach-header-actions">
-              {!historyShown && <button className="sf-button" onClick={() => { resetChat(); setComposerText(""); }} disabled={busy}>New chat</button>}
+              {!historyShown && <button className="sf-button brand" onClick={() => { resetChat(); setComposerText(""); }} disabled={busy}><Icon name="plus" size={14} /> New chat</button>}
               <button className="sf-button" aria-label="Close Outreach Agent" onClick={() => onClose?.()}>Close</button>
             </div>
           </header>
@@ -642,16 +684,18 @@ export default function OutreachAgent({ lead = null, user, open, onClose }) {
           </div>
           <footer className="outreach-chat-footer">
             {!historyShown && <div className="outreach-command-grid" role="group" aria-label="Message type">
-              {COMMANDS.map(([code, label]) => <button key={code} className={`sf-button ${command === code ? "brand" : ""}`} disabled={busy} onClick={() => pickCommand(code)}>{`A${code.slice(2)} ${label}`}</button>)}
+              {COMMANDS.map(([code, label]) => <button key={code} className={`outreach-chip${command === code ? " on" : ""}`} aria-pressed={command === code} disabled={busy} onClick={() => pickCommand(code)}><span className="outreach-side-code">A{code.slice(2)}</span>{label}</button>)}
             </div>}
             <div className="outreach-composer">
-              <div className="outreach-composer-field">
-                <input ref={uploadRef} type="file" accept="image/png,image/jpeg,image/webp" className="outreach-hidden-upload" onChange={(event) => { readProfileScreenshot(event.target.files?.[0]); event.target.value = ""; }} />
+              <input ref={uploadRef} type="file" accept="image/png,image/jpeg,image/webp" className="outreach-hidden-upload" onChange={(event) => { readProfileScreenshot(event.target.files?.[0]); event.target.value = ""; }} />
+              {((screenshot && !profileSubmitted) || replyShot) && <div className="outreach-attachments">
                 {screenshot && !profileSubmitted && <div className="outreach-composer-attachment"><img src={`data:${screenshot.mimeType};base64,${screenshot.data}`} alt="Screenshot ready to send" /><button className="outreach-image-remove" aria-label="Remove screenshot" title="Remove screenshot" onClick={() => setScreenshot(null)}>×</button></div>}
                 {replyShot && <div className="outreach-composer-attachment"><img src={`data:${replyShot.mimeType};base64,${replyShot.data}`} alt="Customer reply screenshot ready to send" /><button className="outreach-image-remove" aria-label="Remove screenshot" title="Remove screenshot" onClick={() => setReplyShot(null)}>×</button></div>}
-                <button className="outreach-icon-button outreach-plus-button" aria-label="Add screenshot" title="Add screenshot" disabled={busy} onClick={() => uploadRef.current?.click()}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
-                <textarea ref={profileInputRef} data-profile-input="true" rows={2} maxLength={12000} value={composerText} onChange={(event) => setComposerText(event.target.value)} placeholder={replyMode ? "Paste the customer's reply or add a screenshot of their email, then press Enter" : profileReady ? "Enter A1 to A5, or paste a new profile or the customer's reply (Alt+Enter, then A1 or A5)" : (screenshot ? "Type A1, A2, A3 or A4 and press the arrow" : "Paste the prospect profile or upload a screenshot. Alt+Enter for a new line, then A1 to A4")} onKeyDown={composerKey} />
-                <button className="outreach-icon-button outreach-submit-button" aria-label={busy ? "Drafting message" : "Generate draft"} title={busy ? "Drafting..." : "Generate draft"} disabled={busy} onClick={submitProfile}>{busy ? <span className="outreach-spinner" aria-hidden="true" /> : <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg>}</button>
+              </div>}
+              <div className="ai-input-row outreach-input-row">
+                <button type="button" className="ai-tool" aria-label="Attach a screenshot" title="Attach a screenshot (PNG, JPG or WEBP)" disabled={busy} onClick={() => uploadRef.current?.click()}><Icon name="clip" size={18} /></button>
+                <textarea ref={profileInputRef} data-profile-input="true" rows={1} maxLength={12000} value={composerText} onChange={(event) => setComposerText(event.target.value)} placeholder={replyMode ? "Paste the customer's reply or add a screenshot of it, then press Enter" : profileReady ? "Type A1 to A5, or paste a new profile or the customer's reply" : (screenshot ? "Type A1, A2, A3 or A4 and press Enter" : "Paste a LinkedIn profile or add a screenshot, then type A1 to A4")} aria-label="Message the Outreach Agent" onKeyDown={composerKey} />
+                <button className="ai-send outreach-send" aria-label={busy ? "Drafting message" : "Generate draft"} title={busy ? "Drafting..." : "Generate draft"} disabled={busy} onClick={submitProfile}>{busy ? <span className="outreach-spinner" aria-hidden="true" /> : <Icon name="up" size={18} />}</button>
               </div>
             </div>
           </footer>
