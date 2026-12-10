@@ -9,7 +9,7 @@ import { can } from "./permissions";
 import PermissionsTab from "./PermissionsPage";
 import { dateTime } from "./format";
 import { newPasswordProblems, PASSWORD_RULE } from "./domain";
-import { Avatar, Icon, Pagination, usePaged } from "./ui";
+import { Avatar, Icon, Pagination, usePaged, viewWidth } from "./ui";
 import { Th } from "./Filters";
 import { filterText } from "./listHelpers";
 import AdditionalPermissions from "./AdditionalPermissions";
@@ -170,7 +170,7 @@ export function ChangePassword({ close, notify }) {
 const EMAIL_SETTINGS = [
   ["email_stage_updates", "Stage changes", "When a lead or opportunity moves to a new stage"],
   ["email_assignments", "Assignments", "When a lead, opportunity or task is assigned to you"],
-  ["email_reminders", "Reminders", "Upcoming tasks, demos and close dates, and overdue items"],
+  ["email_reminders", "Reminders", "Upcoming tasks, demos and close dates (overdue tasks show on the bell only)"],
 ];
 
 // My Profile: its own page (#/profile), opened from the profile menu at the top right. Everyone can change their own
@@ -537,7 +537,7 @@ function RowMenu({ label, items }) {
           if (open) return setOpen(null);
           const r = e.currentTarget.getBoundingClientRect();
           const below = window.innerHeight - r.bottom > 260;
-          setOpen(below ? { top: r.bottom + 4, right: window.innerWidth - r.right } : { bottom: window.innerHeight - r.top + 4, right: window.innerWidth - r.right });
+          setOpen(below ? { top: r.bottom + 4, right: viewWidth() - r.right } : { bottom: window.innerHeight - r.top + 4, right: viewWidth() - r.right });
         }}
       >
         <MoreIcon />

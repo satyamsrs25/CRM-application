@@ -331,7 +331,7 @@ async def lifespan(app: FastAPI):
     except Exception:
         log.exception("startup failed step=%s database=%s", step, backend)
         raise
-    # Task reminders and overdue alerts (set CHECK_INTERVAL_SECONDS=0 to turn off)
+    # Task reminders (email + bell) and overdue alerts (bell only) (set CHECK_INTERVAL_SECONDS=0 to turn off)
     # and the email campaign sender (both off with CHECK_INTERVAL_SECONDS=0)
     loops = []
     interval = int(os.getenv("CHECK_INTERVAL_SECONDS", "60"))

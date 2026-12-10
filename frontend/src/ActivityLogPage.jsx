@@ -10,6 +10,80 @@ import { Icon, Pagination } from "./ui";
 
 const RETURN_REFRESH_MS = 60000;
 
+// Done by: one choice per person; two people with the same name are told apart by their email
+const people = (list = []) => {
+  const counts = {};
+  list.forEach((p) => (counts[p.name] = (counts[p.name] || 0) + 1));
+  return list.map((p) => [String(p.id), counts[p.name] > 1 && p.email ? `${p.name} (${p.email})` : p.name]);
+};
+
+// "Anyone ▾" and "Any action ▾": a dropdown whose list opens right under its own button, left edges lined up, so it
+// never covers the filter beside it (the browser's own select list did). Esc or a click outside closes it.
+function FilterSelect({ label, value, options, onChange }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef(null);
+  const list = useRef(null);
+  const current = options.find(([v]) => v === value) || options[0];
+  useEffect(() => {
+    if (!open) return undefined;
+    list.current?.querySelector('[aria-selected="true"]')?.focus();
+    const away = (e) => ref.current && !ref.current.contains(e.target) && setOpen(false);
+    const key = (e) => {
+      if (e.key === "Escape") {
+        setOpen(false);
+        ref.current?.querySelector("button")?.focus();
+        return;
+      }
+      if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+      e.preventDefault();
+      const buttons = [...(list.current?.querySelectorAll("button") || [])];
+      const at = buttons.indexOf(document.activeElement);
+      buttons[(at + (e.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length]?.focus();
+    };
+    document.addEventListener("mousedown", away);
+    document.addEventListener("keydown", key);
+    return () => {
+      document.removeEventListener("mousedown", away);
+      document.removeEventListener("keydown", key);
+    };
+  }, [open]);
+  return (
+    <div className="log-filter" ref={ref}>
+      <button
+        type="button"
+        className={`log-filter-button${value ? " on" : ""}`}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-label={`${label}: ${current[1]}`}
+        onClick={() => setOpen((o) => !o)}
+      >
+        <span>{current[1]}</span>
+        <Icon name="down" size={14} />
+      </button>
+      {open && (
+        <ul className="menu-pop log-filter-pop" role="listbox" aria-label={label} ref={list}>
+          {options.map(([v, text]) => (
+            <li key={v || "any"} role="none">
+              <button
+                type="button"
+                role="option"
+                aria-selected={v === value}
+                onClick={() => {
+                  onChange(v);
+                  setOpen(false);
+                }}
+              >
+                <span className="log-filter-check">{v === value && <Icon name="check" size={13} />}</span>
+                {text}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 export default function ActivityLogPage({ user }) {
   const [zone, setZone] = useState(activityZone);
   const [filters, setFilters] = useState(NO_FILTERS);
@@ -106,20 +180,18 @@ export default function ActivityLogPage({ user }) {
               aria-label="Search activity"
             />
           </label>
-          <select value={filters.person} onChange={(e) => set("person")(e.target.value)} aria-label="Done by">
-            <option value="">Anyone</option>
-            {(result?.people || []).map((p) => (
-              <option key={p.id} value={String(p.id)}>
-                {p.name}
-              </option>
-            ))}
-          </select>
-          <select value={filters.action} onChange={(e) => set("action")(e.target.value)} aria-label="Action">
-            <option value="">Any action</option>
-            {(result?.actions || []).map((a) => (
-              <option key={a}>{a}</option>
-            ))}
-          </select>
+          <FilterSelect
+            label="Done by"
+            value={filters.person}
+            onChange={set("person")}
+            options={[["", "Anyone"], ...people(result?.people)]}
+          />
+          <FilterSelect
+            label="Action"
+            value={filters.action}
+            onChange={set("action")}
+            options={[["", "Any action"], ...(result?.actions || []).map((a) => [a, a])]}
+          />
           <label className="date-range">
             From
             <input type="date" value={filters.from} max={filters.to || undefined} onChange={(e) => set("from")(e.target.value)} aria-label={`From date (${zone.label})`} />

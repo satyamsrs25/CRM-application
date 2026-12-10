@@ -119,7 +119,7 @@ class ProfileUpdate(BaseModel):
     full_name: UserFullName = Field(None, min_length=2, max_length=100)
     email_stage_updates: bool | None = None  # email me when my leads / deals move to the next stage
     email_assignments: bool | None = None    # email me when something is assigned to me
-    email_reminders: bool | None = None      # email me reminders (tasks, demos, close dates, overdue)
+    email_reminders: bool | None = None      # email me reminders (tasks, demos, close dates; overdue tasks are bell only)
 
 
 class TeamAccess(BaseModel):

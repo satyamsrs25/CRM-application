@@ -87,7 +87,7 @@ def test_records_idle_for_three_days_send_no_reminder_or_email_but_stay_listed(c
     assert {o["id"]: o["idle"] for o in client.get("/api/opportunities").json()}[deal] is True
 
 
-def test_task_reminders_and_overdue_tasks_still_email_while_idle_records_send_nothing(client, at_ten, mails):
+def test_task_reminders_still_email_overdue_tasks_go_on_the_bell_only_and_idle_records_send_nothing(client, at_ten, mails):
     quiet = lead("Quiet")
     with db() as s:
         s.add(Task(title="Synthetic follow-up", due_date=TEN_AM + timedelta(hours=2), reminder_at=TEN_AM - timedelta(minutes=5),
@@ -99,7 +99,8 @@ def test_task_reminders_and_overdue_tasks_still_email_while_idle_records_send_no
         titles = [n.title for n in s.query(Notification).filter_by(user_id=RAVI)]
     assert "Task reminder" in titles and "Task overdue" in titles and IDLE_TITLE not in titles
     subjects = [subject for to, subject in mails if to == ("ravi@crm.test",)]
-    assert len(subjects) == 2 and all("no activity" not in s.lower() for s in subjects)
+    # only the reminder is emailed: overdue tasks are on the bell only (no automatic overdue emails)
+    assert len(subjects) == 1 and "reminder" in subjects[0].lower() and "overdue" not in subjects[0].lower()
 
 
 def test_activity_of_any_kind_ends_idleness_in_the_list_view(client, at_ten):
