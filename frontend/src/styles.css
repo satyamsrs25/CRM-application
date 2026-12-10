@@ -9684,3 +9684,94 @@ select:not([multiple]):not([size]):disabled {
 .outreach-history .ai-history-list {
   overflow-y: scroll;
 }
+
+/* List view titles ("All Accounts ▾", "All Open Leads ▾", "All Tasks ▾"): the arrow sits right after the name instead
+   of at the far end of a fixed-width button. The list keeps a usable width of its own. */
+.view-picker {
+  width: auto;
+  min-width: 0;
+  max-width: 100%;
+}
+.view-picker .view-button {
+  display: inline-flex;
+  width: auto;
+  justify-content: flex-start;
+  gap: 8px;
+}
+.view-picker .menu-pop {
+  width: max-content;
+  min-width: 220px;
+  max-width: min(360px, calc(100vw - 32px));
+}
+
+/* Activity Log: Done by and Action filters (FilterSelect in ActivityLogPage.jsx) */
+.log-filter {
+  position: relative;
+  flex: 0 0 auto;
+}
+.log-filter-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 36px;
+  min-width: 150px;
+  max-width: 240px;
+  padding: 0 10px 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--white);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.log-filter-button > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.log-filter-button > svg {
+  flex: none;
+}
+.log-filter-button:hover,
+.log-filter-button[aria-expanded="true"] {
+  border-color: var(--brand);
+}
+.log-filter-button.on {
+  border-color: var(--brand);
+  background: var(--brand-light);
+  color: var(--brand-dark);
+  font-weight: 600;
+}
+.log-filter-pop {
+  left: 0;
+  right: auto;
+  top: calc(100% + 4px);
+  width: max-content;
+  min-width: 100%;
+  max-width: min(320px, calc(100vw - 32px));
+  max-height: min(360px, 60vh);
+  overflow-y: auto;
+}
+.log-filter-pop button {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+.log-filter-pop button[aria-selected="true"] {
+  color: var(--brand-dark);
+  font-weight: 600;
+}
+.log-filter-check {
+  display: inline-flex;
+  width: 14px;
+  flex: none;
+}
+@media (max-width: 720px) {
+  .log-filter,
+  .log-filter-button {
+    width: 100%;
+    max-width: none;
+  }
+}

@@ -25,7 +25,7 @@ class User(Base):
     # Which notifications also come by email (the bell always shows everything). Changed in My Profile.
     email_stage_updates: Mapped[bool] = mapped_column(default=False)   # lead / deal moved to the next stage
     email_assignments: Mapped[bool] = mapped_column(default=True)      # a record was assigned to me
-    email_reminders: Mapped[bool] = mapped_column(default=True)        # task, demo, close-date, overdue reminders
+    email_reminders: Mapped[bool] = mapped_column(default=True)        # task, demo and close-date reminders (overdue tasks: bell only)
     team_access: Mapped[bool] = mapped_column(default=False)           # a Manager let this user see the team's records
     role_changed_at: Mapped[datetime | None]    # last time the Admin changed the role
     access_changed_at: Mapped[datetime | None]  # last activate / deactivate / team access change

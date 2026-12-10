@@ -709,8 +709,9 @@ def activity_page(category: str | None = None, actor_id: int | None = None, acti
     if category:
         action_query = action_query.where(kind == category)
     actor_ids = select(ActivityLog.actor_id).where(*scoped).distinct()
-    people = [{"id": i, "name": n} for i, n in db.execute(select(User.id, User.full_name).where(User.id.in_(actor_ids))
-                                                           .order_by(User.full_name)).all()]
+    # the email tells apart two people with the same name in the Done by filter
+    people = [{"id": i, "name": n, "email": e} for i, n, e in db.execute(
+        select(User.id, User.full_name, User.email).where(User.id.in_(actor_ids)).order_by(User.full_name)).all()]
     if db.scalar(select(ActivityLog.id).where(ActivityLog.actor_id.is_(None), *scoped).limit(1)):  # System lines seen
         people.append({"id": 0, "name": "System"})
     return {

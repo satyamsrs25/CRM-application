@@ -223,7 +223,8 @@ def test_reminder_and_overdue_checks(client, outbox):
     assert sorted(n["title"] for n in bell) == ["Task overdue", "Task reminder"] and {n["kind"] for n in bell} == {"reminder"}
     titles = [n["title"] for n in client.get("/api/notifications", params={"user_id": 2, "unread_only": False}).json()]
     assert {"Task reminder", "Task overdue"} <= set(titles)
-    assert {m["subject"] for m in outbox} == {"[SalesTrack] Task Reminder", "[SalesTrack] Task Overdue"}
+    # the reminder is emailed; an overdue task is on the bell only (no automatic overdue emails)
+    assert [m["subject"] for m in outbox] == ["[SalesTrack] Task Reminder"]
     # second run on the same day: nothing new
     assert scheduler.run_checks(db) == {"reminders": 0, "overdue": 0}
     # a new reminder time sends a new reminder

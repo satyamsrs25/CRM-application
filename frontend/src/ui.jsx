@@ -361,6 +361,17 @@ export function Pagination({ page, pages, size, total, start, setPage, setSize, 
 // arrow keys move between items, Esc or a click outside closes it.
 // items: { label, onClick, danger, disabled, title, hint } or "-" (a divider). A disabled item stays reachable with the
 // arrow keys and says why under its label (hint), so keyboard and touch users see the reason too.
+// The width that position: fixed's "right" is measured from. It is not window.innerWidth: the page keeps room for a
+// scrollbar (scrollbar-gutter: stable), so innerWidth was 15px too wide and right-aligned menus sat 15px to the left.
+export const viewWidth = () => {
+  const probe = document.createElement("div");
+  probe.style.cssText = "position:fixed;left:0;right:0;top:0;height:0;visibility:hidden;pointer-events:none";
+  document.body.appendChild(probe);
+  const width = probe.getBoundingClientRect().width || window.innerWidth;
+  probe.remove();
+  return width;
+};
+
 export function ActionMenu({ items, label = "Actions", badge }) {
   const [open, setOpen] = React.useState(null);
   const ref = React.useRef(null);
@@ -409,7 +420,8 @@ export function ActionMenu({ items, label = "Actions", badge }) {
         onClick={(e) => {
           if (open) return setOpen(null);
           const r = e.currentTarget.getBoundingClientRect();
-          setOpen({ top: r.bottom + 6, right: Math.max(8, window.innerWidth - r.right), minWidth: r.width }); // at least as wide as its button
+          // the list's right edge on the button's right edge
+          setOpen({ top: r.bottom + 6, right: Math.max(8, viewWidth() - r.right), minWidth: r.width }); // at least as wide as its button
         }}
       >
         {label}

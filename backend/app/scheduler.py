@@ -2,7 +2,8 @@
 
 - Reminder: when a task's reminder time is reached, the owner gets a bell reminder and an email (once).
             This covers follow-ups, demo reminders ("Conduct demo", "Prepare for demo") and close-date reminders.
-- Overdue:  once a day, the owner of each open task that is past its due date gets an email and a bell reminder.
+- Overdue:  once a day, the owner of each open task that is past its due date gets a bell reminder. No email: overdue
+            tasks are on the bell and in Tasks (Overdue), and daily overdue emails were too many.
 - Demos:    "Conduct demo" and "Prepare for demo" are reminded before the demo only. Once the demo time has passed the
             task shows as overdue in Tasks, but no more bell reminders or emails are sent (DEMO_TASKS).
 - Deleted Leads: a deleted lead's copy is deleted for good after 90 days (app/routers/deleted_leads.py).
@@ -58,7 +59,8 @@ def run_checks(db: Session) -> dict:
         days = (today.date() - task.due_date.date()).days
         notify(db, task.owner_id, "Task overdue",
                f"{task.title} was due {task.due_date:%d %b %Y} ({days} day{'s' if days != 1 else ''} ago).",
-               task_id=task.id, link=record_link(lead_id=task.lead_id, opportunity_id=task.opportunity_id), kind="reminder")
+               task_id=task.id, link=record_link(lead_id=task.lead_id, opportunity_id=task.opportunity_id), kind="reminder",
+               email=False)  # the bell only: no automatic emails for overdue tasks
         count += 1
     expired = purge_expired(db)
     if expired:  # automatic: System
