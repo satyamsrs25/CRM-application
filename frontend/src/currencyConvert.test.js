@@ -17,7 +17,8 @@ test("Home currency: mixed $ and ₹ totals are shown in the one chosen currency
 
 test("Home currency: the dashboard has a Currency drop-down and converts every card", () => {
   const home = readFileSync(new URL("./SellerHome.jsx", import.meta.url), "utf8");
-  assert.match(home, /<select value=\{currency\} onChange=\{\(e\) => setCurrency\(e\.target\.value\)\} aria-label="Show amounts in">/);
+  assert.match(home, /<CurrencyPicker value=\{currency\} onChange=\{setCurrency\} \/>/); // the Currency pill and its list
+  assert.match(home, /role="listbox" aria-label="Show amounts in"/);
   assert.match(home, /<DisplayCurrency\.Provider value=\{currency\}>/);
   assert.doesNotMatch(home, /compactMoneyMix/); // no more "$167K + ₹600K"
   assert.match(home, /\{ value: sum\(pipeline\.by_currency\?\.open\), color: COLORS\.open \}/); // the ring adds converted amounts

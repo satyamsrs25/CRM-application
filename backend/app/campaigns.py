@@ -350,10 +350,19 @@ def classify_smtp(exc: Exception) -> Result:
             return Result("invalid", f"{code} {text}"[:300])
         return Result("retry" if 400 <= code < 500 else "failed", f"{code} {text}"[:300])
     if isinstance(exc, smtplib.SMTPAuthenticationError):
-        return Result("setup", "The mail server refused the login (check SMTP_USER / SMTP_PASSWORD)")
+        text = exc.smtp_error.decode(errors="replace") if isinstance(exc.smtp_error, bytes) else str(exc.smtp_error)
+        return Result("setup", mailer.smtp_problem(f"{exc.smtp_code} {text}")
+                      or "The mail server refused the login (check SMTP_USER / SMTP_PASSWORD)")
     if isinstance(exc, smtplib.SMTPResponseException):
         text = exc.smtp_error.decode(errors="replace") if isinstance(exc.smtp_error, bytes) else str(exc.smtp_error)
-        return Result("retry" if 400 <= exc.smtp_code < 500 else "failed", f"{exc.smtp_code} {text}"[:300])
+        full = f"{exc.smtp_code} {text}"
+        if mailer.is_quota(full):  # Outlook's sending limit: the rest wait, nothing is wrong with the address
+            return Result("retry", "Outlook's sending limit for this mailbox was reached; sending continues later",
+                          wait=900)
+        problem = mailer.smtp_problem(full)
+        if problem:  # the mail settings, not this email: pause the campaign
+            return Result("setup", problem)
+        return Result("retry" if 400 <= exc.smtp_code < 500 else "failed", full[:300])
     return Result("retry", (str(exc) or exc.__class__.__name__)[:300])  # network problems: try again later
 
 
@@ -376,6 +385,7 @@ def send_one(to: str, subject: str, body: str, *, sender_name: str, reply_to: st
         msg["Cc"] = ", ".join(cc)
     msg["Reply-To"] = reply_to
     msg["Subject"] = subject
+    mailer.stamp(msg, cfg["sender"])
     # one-click unsubscribe button in Outlook and Gmail (RFC 8058)
     msg["List-Unsubscribe"] = f"<{unsubscribe}>"
     msg["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
@@ -386,16 +396,13 @@ def send_one(to: str, subject: str, body: str, *, sender_name: str, reply_to: st
     # (Set after the body: Python 3.12 can't encode a body with max_line_length=None.)
     msg.policy = policy.SMTP.clone(max_line_length=None)
     try:
-        connect = smtplib.SMTP_SSL if cfg["port"] == 465 else smtplib.SMTP
-        with connect(cfg["host"], cfg["port"], timeout=20) as smtp:
-            if cfg["tls"] and cfg["port"] != 465:
-                smtp.starttls()
-            if cfg["user"]:
-                smtp.login(cfg["user"], cfg["password"])
+        with mailer.smtp_session(timeout=20) as smtp:  # TLS and the login (password or OAuth), as for notifications
             smtp.send_message(msg, to_addrs=mailer.envelope([to], cc))  # the recipient and the Cc addresses
         return Result("sent")
     except (OSError, smtplib.SMTPException) as exc:
         return classify_smtp(exc)
+    except (KeyError, ValueError) as exc:  # no OAuth token (SMTP_AUTH=oauth without the MS_* settings)
+        return Result("setup", (str(exc) or "Outlook OAuth is not set up")[:300])
 
 
 def _send_graph(to: str, subject: str, body: str, *, sender_name: str, reply_to: str, html: str | None = None,

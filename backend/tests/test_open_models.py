@@ -175,8 +175,10 @@ def test_lead_email_drafting_on_an_openai_compatible_server(client, record, draf
     assert body["response_format"]["type"] == "json_schema" and "authorization" not in headers
 
 
-def test_qwen_25_compatible_server_skips_slow_json_schema_mode(client, record, drafting, monkeypatch):
+def test_json_schema_mode_can_be_turned_off_for_a_server_that_stalls_on_it(client, record, drafting, monkeypatch):
+    # a setting, not the model's name: any model on a server that stalls compiling schemas (LLM_JSON_SCHEMA=off)
     monkeypatch.setenv("LLM_MODEL", "qwen2.5:7b-instruct")
+    monkeypatch.setenv("LLM_JSON_SCHEMA", "off")
     replies, sent = drafting
     replies.append((200, chat(model_reply("Demo availability", "Hi Jack,\n\nWhen would you be free for a demo?"))))
     response = client.post("/api/emails/draft", json=request(record))

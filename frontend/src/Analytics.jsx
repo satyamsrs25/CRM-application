@@ -10,7 +10,7 @@
 // - Send Report (the board, shown as charts) and Share as Excel (one chart): a dated snapshot with a note goes to the
 //   people picked (their Manager and the Admins; the Admin: anyone). They are notified and the link opens it here.
 // The server's backend/app/routers/analytics.py does the counting; analyticsCharts.js has the builder's rules.
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
 import { dateTime } from "./format";
 import { Dialog } from "./LeadFiles";
@@ -75,7 +75,7 @@ const WEAK = "#5c5c5c";
 const GRID = "#ececec";
 const AXIS = "#c9c9c9";
 const W = 560;
-const H = 220;
+const H = 190; // column and line charts: the drawing's height in pixels (drawn at the card's own width, not scaled)
 const PAD = { left: 52, right: 12, top: 18, bottom: 34 };
 const text = (size, fill = WEAK, weight = 400) => ({ fontFamily: FONT, fontSize: size, fill, fontWeight: weight });
 
@@ -264,11 +264,11 @@ function BarChart({ chart, fmt, onPick, filters, w: W = 560 }) {
 function DonutChart({ chart, fmt, onPick, filters, w: W = 560 }) {
   const slices = donutSlices(chart.points);
   const total = slices.reduce((s, p) => s + p.value, 0);
-  const height = Math.max(200, 30 + slices.length * 22);
+  const height = Math.max(160, 24 + slices.length * 22);
   const { show, hide, box } = useTip(W, height);
-  const R = 70;
-  const r = 44;
-  const cx = 110;
+  const R = 64;
+  const r = 40;
+  const cx = 90;
   const cy = height / 2;
   const dim = anyPicked(filters, slices);
   let angle = -Math.PI / 2;
@@ -280,7 +280,7 @@ function DonutChart({ chart, fmt, onPick, filters, w: W = 560 }) {
   const pct = (v) => `${Math.round((v / total) * 100)}%`;
   return (
     <div className="viz viz-donut">
-      <svg viewBox={`0 0 ${W} ${height}`} role="img" aria-label={`${chart.title}: donut chart`}>
+      <svg viewBox={`0 0 ${W} ${height}`} style={{ maxWidth: W }} role="img" aria-label={`${chart.title}: donut chart`}>
         {slices.length === 1 && (
           <circle cx={cx} cy={cy} r={(R + r) / 2} fill="none" stroke={slices[0].color} strokeWidth={R - r}
             onMouseEnter={() => show(cx, cy - R, slices[0].label, `${fmt(total)} (100%)`)} onMouseLeave={hide} {...clickable(onPick, slices[0])} />
@@ -304,12 +304,12 @@ function DonutChart({ chart, fmt, onPick, filters, w: W = 560 }) {
         </text>
         {/* the legend names every slice with its value: identity is never colour alone */}
         {slices.map((s, i) => (
-          <g key={s.label} transform={`translate(230, ${cy - (slices.length * 22) / 2 + 15 + i * 22})`} {...clickable(onPick, s)}>
+          <g key={s.label} transform={`translate(190, ${cy - (slices.length * 22) / 2 + 15 + i * 22})`} {...clickable(onPick, s)}>
             <rect width="10" height="10" rx="2" y="-9" fill={s.color} />
             <text x="16" style={text(12, INK, isPicked(filters, s) ? 700 : 400)}>
               {s.label.length > 26 ? `${s.label.slice(0, 25)}…` : s.label}
             </text>
-            <text x={W - 240} textAnchor="end" style={text(12)}>
+            <text x={W - 200} textAnchor="end" style={text(12)}>
               {fmt(s.value)} • {pct(s.value)}
             </text>
           </g>
@@ -322,21 +322,26 @@ function DonutChart({ chart, fmt, onPick, filters, w: W = 560 }) {
 
 function NumberTile({ chart, fmt }) {
   const empty = chart.total === null || chart.total === undefined;
+  // the label under the number only when it says something the card's title doesn't ("Active leads" twice is noise)
+  const same = (a, b) => String(a || "").trim().toLowerCase() === String(b || "").trim().toLowerCase();
+  const label = empty || same(chart.metric_label, chart.title) ? "" : chart.metric_label;
   return (
     <div className="viz">
-      <svg viewBox="0 0 280 96" className="viz-num" role="img" aria-label={`${chart.title}: ${empty ? "no value" : fmt(chart.total)}`}>
+      <svg viewBox={`0 0 280 ${label ? 78 : 56}`} className="viz-num" role="img" aria-label={`${chart.title}: ${empty ? "no value" : fmt(chart.total)}`}>
         {empty ? (
-          <text x="0" y="52" style={text(13)}>
+          <text x="0" y="32" style={text(13)}>
             {chart.unit === "percent" ? "No deals won or lost in this period yet." : chart.period_label === "As of now" ? "None right now." : "Nothing in this period yet."}
           </text>
         ) : (
           <>
-            <text x="0" y="58" style={text(42, INK, 700)}>
+            <text x="0" y="44" style={text(40, INK, 700)}>
               {fmt(chart.total)}
             </text>
-            <text x="0" y="84" style={text(13)}>
-              {chart.metric_label}
-            </text>
+            {label && (
+              <text x="0" y="70" style={text(13)}>
+                {label}
+              </text>
+            )}
           </>
         )}
       </svg>
@@ -367,27 +372,69 @@ function Table({ chart, fmt, onPick, filters }) {
   );
 }
 
-const DRAW_WIDTH = { quarter: 340, half: 560, full: 1160 }; // the drawing's width for the card's width: text stays the same size
+const DRAW_WIDTH = { quarter: 340, half: 560, full: 1160 }; // before the card is measured
+
+// The card body's width in pixels (it follows the window): charts are drawn at that width, so a wide card no longer
+// scales the drawing (and its text) up into a tall picture with little in it.
+function useWidth() {
+  const ref = useRef(null);
+  const [width, setWidth] = useState(0);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return undefined;
+    setWidth(Math.round(el.getBoundingClientRect().width));
+    if (typeof ResizeObserver === "undefined") return undefined;
+    const watch = new ResizeObserver(([entry]) => setWidth(Math.round(entry.contentRect.width)));
+    watch.observe(el);
+    return () => watch.disconnect();
+  }, []);
+  return [ref, width];
+}
 
 export function ChartView({ chart, table = false, onPick, filters = {} }) {
+  const [ref, measured] = useWidth();
   const fmt = (v) => formatValue(v, chart.unit, chart.currency);
   const empty = chart.chart_type !== "number" && !chart.points.some((p) => p.value);
-  if (table) return <Table chart={chart} fmt={fmt} onPick={onPick} filters={filters} />;
   const nothing = chart.period_label === "As of now" ? "None right now." : "Nothing in this period yet.";
-  if (empty)
-    return (
-      <div className="viz">
-        <svg viewBox="0 0 280 60" className="viz-num" role="img" aria-label={nothing}>
-          <text x="140" y="34" textAnchor="middle" style={text(12)}>
-            {nothing}
-          </text>
-        </svg>
-      </div>
-    );
+  return (
+    <div ref={ref} className="viz-fit">
+      {table ? (
+        <Table chart={chart} fmt={fmt} onPick={onPick} filters={filters} />
+      ) : empty ? (
+        <p className="viz-empty">{nothing}</p> /* one short line, not a drawing scaled up to the card */
+      ) : (
+        <Drawing chart={chart} fmt={fmt} onPick={onPick} filters={filters} measured={measured} />
+      )}
+    </div>
+  );
+}
+
+function Drawing({ chart, fmt, onPick, filters, measured }) {
   const View = { column: ColumnChart, line: LineChart, bar: BarChart, donut: DonutChart, number: NumberTile }[chart.chart_type] || ColumnChart;
   const width = chart.width || (chart.chart_type === "number" ? "quarter" : "half");
-  const w = chart.chart_type === "donut" ? 560 : DRAW_WIDTH[width] || 560; // a donut's legend needs its room
+  const fallback = DRAW_WIDTH[width] || 560;
+  // drawn at the card's width (at least 300px: a narrower card scales it down); a donut stays 420-520px wide so its
+  // legend sits next to the ring instead of across the card
+  const w = chart.chart_type === "donut"
+    ? Math.min(520, Math.max(420, measured || 520))
+    : Math.max(300, measured || fallback);
   return <View chart={chart} fmt={fmt} onPick={onPick} filters={filters} w={w} />;
+}
+
+// A board: its single-number charts (Active leads, Win rate...) as a compact row of tiles first, then the charts.
+// A number next to a donut used to stretch to the donut's height: a big card holding one number. The board's own
+// order is kept within each part. gridRef wraps both (the PNG download reads every card inside it).
+function BoardLayout({ charts, gridRef, busy = false, children }) {
+  const number = (c) => c.chart_type === "number";
+  const cards = charts.map((c, i) => ({ c, card: children(c, i) }));
+  const kpis = cards.filter(({ c }) => number(c));
+  const rest = cards.filter(({ c }) => !number(c));
+  return (
+    <div className={`analytics-board${busy ? " refreshing" : ""}`} ref={gridRef}>
+      {kpis.length > 0 && <div className="analytics-kpis">{kpis.map(({ card }) => card)}</div>}
+      {rest.length > 0 && <div className="analytics-grid">{rest.map(({ card }) => card)}</div>}
+    </div>
+  );
 }
 
 function ChartCard({ chart, editing, onEdit, onMove, onRemove, first, last, groups, onPick, filters, onExcel, onShare }) {
@@ -961,11 +1008,9 @@ function ReportDialog({ id, groups, onClose, onChanged }) {
             )
           )}
           <p className="muted small">The numbers as they were when it was sent.</p>
-          <div className="analytics-grid" ref={grid}>
-            {report.charts.map((c) => (
-              <ChartCard key={c.id} chart={c} groups={groups} editing={false} />
-            ))}
-          </div>
+          <BoardLayout charts={report.charts} gridRef={grid}>
+            {(c) => <ChartCard key={c.id} chart={c} groups={groups} editing={false} />}
+          </BoardLayout>
         </div>
       )}
     </Dialog>
@@ -1189,10 +1234,17 @@ function AnalyticsBoard({ user, query }) {
       {error && <p className="form-error">{error}</p>}
 
       {!board && !error && (
-        <div className="analytics-grid" aria-busy="true" aria-label="Loading the board">
-          {["quarter", "quarter", "half", "half", "half"].map((w, i) => (
-            <section key={i} className={`card analytics-card analytics-skeleton w-${w}`} />
-          ))}
+        <div className="analytics-board" aria-busy="true" aria-label="Loading the board">
+          <div className="analytics-kpis">
+            {[0, 1].map((i) => (
+              <section key={i} className="card analytics-card analytics-skeleton w-quarter" />
+            ))}
+          </div>
+          <div className="analytics-grid">
+            {[0, 1, 2].map((i) => (
+              <section key={i} className="card analytics-card analytics-skeleton w-half" />
+            ))}
+          </div>
         </div>
       )}
       {board && (
@@ -1245,8 +1297,8 @@ function AnalyticsBoard({ user, query }) {
             </div>
           </div>
           {hasCharts ? (
-            <div className={`analytics-grid${loading ? " refreshing" : ""}`} ref={gridRef}>
-              {board.charts.map((c, i) => (
+            <BoardLayout charts={board.charts} gridRef={gridRef} busy={loading}>
+              {(c, i) => (
                 <ChartCard
                   key={c.id}
                   chart={c}
@@ -1262,8 +1314,8 @@ function AnalyticsBoard({ user, query }) {
                   onExcel={() => excel(c)}
                   onShare={own && board.can_send ? () => setSending(c) : null}
                 />
-              ))}
-            </div>
+              )}
+            </BoardLayout>
           ) : own ? (
             <section className="card analytics-empty">
               <EmptyState text="Your board is empty. Add charts that show your work, or start with a few suggested ones." />

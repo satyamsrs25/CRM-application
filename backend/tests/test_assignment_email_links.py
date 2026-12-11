@@ -35,9 +35,10 @@ def mails(monkeypatch):
 
 
 def button(mail):
-    """The href of the email's link (the HTML version shows the address itself) and the link in its plain text."""
+    """The href of the email's link (the HTML version shows "Click here to view ..." as the link) and the link in its
+    plain text."""
     [(href, shown)] = re.findall(r'<a href="([^"]+)"[^>]*>([^<]+)</a>', mail["html"])
-    assert shown == href
+    assert shown.startswith("Click here to view") and "://" not in shown
     [text] = re.findall(r"Open in SalesTrack: (\S+)", mail["body"])
     return href, text
 
