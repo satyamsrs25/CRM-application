@@ -298,9 +298,9 @@ export function usePaged(rows, resetKey = "", initialSize = 15) {
   };
 }
 
-// noun (e.g. "lead"): the labelled footer the Leads list uses: "Showing 16–30 of 42 leads", Previous / Next with their
-// names on the buttons, shown on every page (even a single one) and saying so when the list is empty. Without it the
-// bar stays as the other lists have it.
+// noun (e.g. "lead"): the labelled footer the Leads list uses: "Showing 16–30 of 42 leads", shown on every page (even a
+// single one) and saying so when the list is empty. Without it the bar stays as the other lists have it. Every page
+// bar shows « < > » (first, previous, next, last); each button keeps its name and tooltip ("Previous page", ...).
 export function Pagination({ page, pages, size, total, start, setPage, setSize, noun, nouns, label = "Pages", busy = false, note = "" }) {
   const labelled = !!noun;
   if (!labelled && total <= PAGE_SIZES[0]) return null; // short lists fit on one page: no paging bar
@@ -332,21 +332,19 @@ export function Pagination({ page, pages, size, total, start, setPage, setSize, 
             </select>
           </label>
           <div className="pagination-buttons">
-            <button type="button" onClick={() => go(1)} disabled={page === 1} aria-label="First page" title={labelled ? "First page" : undefined}>
+            <button type="button" onClick={() => go(1)} disabled={page === 1} aria-label="First page" title="First page">
               «
             </button>
-            <button type="button" className={labelled ? "page-step" : undefined} onClick={() => go(page - 1)} disabled={page === 1} aria-label="Previous page">
-              <Icon name="left" size={14} />
-              {labelled && <span>Previous</span>}
+            <button type="button" onClick={() => go(page - 1)} disabled={page === 1} aria-label="Previous page" title="Previous page">
+              {"<"}
             </button>
             <span>
               Page {labelled ? page.toLocaleString("en-US") : page} of {labelled ? pages.toLocaleString("en-US") : pages}
             </span>
-            <button type="button" className={labelled ? "page-step" : undefined} onClick={() => go(page + 1)} disabled={page === pages} aria-label="Next page">
-              {labelled && <span>Next</span>}
-              <Icon name="right" size={14} />
+            <button type="button" onClick={() => go(page + 1)} disabled={page === pages} aria-label="Next page" title="Next page">
+              {">"}
             </button>
-            <button type="button" onClick={() => go(pages)} disabled={page === pages} aria-label="Last page" title={labelled ? "Last page" : undefined}>
+            <button type="button" onClick={() => go(pages)} disabled={page === pages} aria-label="Last page" title="Last page">
               »
             </button>
           </div>

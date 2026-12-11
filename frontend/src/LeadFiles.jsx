@@ -49,7 +49,7 @@ const OBJECTS = {
       ["Opportunity", (o) => o.name],
       ["Company", (o) => o.company],
       ["Stage", (o) => o.stage],
-      ["Amount", (o) => amount(o.amount, o.currency || "USD")],
+      ["Amount", (o) => amount(o.amount, o.currency || "USD"), "num"], // right-aligned, as in the Opportunities list
       ["Close Date", (o) => o.close_date],
       ["Contact", (o) => o.contact],
     ],
@@ -353,16 +353,16 @@ export function UploadLeads({ object = "leads", user, data, onClose, onDone, not
               <table className="sf-table upload-preview">
                 <thead>
                   <tr>
-                    {info.columns.map(([label]) => (
-                      <th key={label}>{label}</th>
+                    {info.columns.map(([label, , cls]) => (
+                      <th key={label} className={cls}>{label}</th>
                     ))}
                   </tr>
                 </thead>
                 <tbody>
                   {check.preview.map((row, i) => (
                     <tr key={i}>
-                      {info.columns.map(([label, get]) => (
-                        <td key={label}>{get(row)}</td>
+                      {info.columns.map(([label, get, cls]) => (
+                        <td key={label} className={cls}>{get(row)}</td>
                       ))}
                     </tr>
                   ))}

@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { api } from "./api";
 import { BrandMark } from "./Login";
 import { can, canManageAccess } from "./permissions";
@@ -147,9 +148,42 @@ const POLL_MS = 15000;
 const iconFor = (n) =>
   n.kind === "reminder" ? "task" : /^(New )?leads?\b/i.test(n.title) ? "lead" : n.title.startsWith("Opportunity") ? "opportunity" : "task";
 
+// A corner pop-up: it has its own timer from the moment it appears (newer pop-ups don't restart it), goes after four
+// seconds, or at once with its close button, and slides out briefly. Going (by itself or dismissed) only removes the
+// pop-up: the notification stays in the bell, unread. Clicking the pop-up opens the notification, which marks it read.
+const POPUP_MS = 4000;
+const POPUP_EXIT_MS = 200;
+function Popup({ n, onOpen, onGone }) {
+  const [leaving, setLeaving] = useState(false);
+  useEffect(() => {
+    const t = setTimeout(() => setLeaving(true), POPUP_MS);
+    return () => clearTimeout(t);
+  }, []);
+  useEffect(() => {
+    if (!leaving) return undefined;
+    const t = setTimeout(onGone, POPUP_EXIT_MS); // the exit animation's length
+    return () => clearTimeout(t);
+  }, [leaving]);
+  return (
+    <div className={`popup ${n.kind === "reminder" ? "reminder" : ""} ${leaving ? "leaving" : ""}`}>
+      <button className="popup-body" onClick={onOpen} tabIndex={leaving ? -1 : undefined}>
+        <ObjectIcon type={iconFor(n)} size={28} />
+        <span>
+          <small>{n.kind === "reminder" ? "Reminder" : "Update"}</small>
+          <b>{n.title}</b>
+          <span>{shortNotification(n.message).split("\n")[0]}</span>
+        </span>
+      </button>
+      <button className="popup-close" aria-label="Dismiss" onClick={() => setLeaving(true)} tabIndex={leaving ? -1 : undefined}>
+        <Icon name="close" size={12} />
+      </button>
+    </div>
+  );
+}
+
 // The bell. Two kinds of notifications:
-//  - updates (stage changes, assignments): pop up in the corner when they arrive (the pop-up goes away by
-//    itself) and stay in the bell list for 30 days; unread ones have a blue dot and count in the red badge
+//  - updates (stage changes, assignments): pop up in the corner when they arrive (each pop-up goes away by
+//    itself after four seconds) and stay in the bell list for 30 days; unread ones have a blue dot and count in the red badge
 //  - reminders (tasks, demos, close dates, overdue): stay on the bell until the task is done
 // Clicking a notification or "Mark all read" only clears the dot; nothing is removed from the list.
 function Bell({ data, open, setOpen, notify }) {
@@ -175,12 +209,6 @@ function Bell({ data, open, setOpen, notify }) {
     }, POLL_MS);
     return () => clearInterval(timer);
   }, []);
-  useEffect(() => {
-    if (!popups.length) return;
-    const t = setTimeout(() => setPopups((p) => p.slice(0, -1)), 7000);
-    return () => clearTimeout(t);
-  }, [popups]);
-
   const unread = items.filter((n) => !n.is_read);
   const markAllRead = () => {
     setItems((list) => list.map((n) => ({ ...n, is_read: true })));
@@ -262,19 +290,7 @@ function Bell({ data, open, setOpen, notify }) {
       {popups.length > 0 && !open && (
         <div className="popups" role="status" aria-live="polite">
           {popups.map((n) => (
-            <div key={n.id} className={`popup ${n.kind === "reminder" ? "reminder" : ""}`}>
-              <button className="popup-body" onClick={() => go(n)}>
-                <ObjectIcon type={iconFor(n)} size={28} />
-                <span>
-                  <small>{n.kind === "reminder" ? "Reminder" : "Update"}</small>
-                  <b>{n.title}</b>
-                  <span>{shortNotification(n.message).split("\n")[0]}</span>
-                </span>
-              </button>
-              <button className="popup-close" aria-label="Dismiss" onClick={() => setPopups((p) => p.filter((x) => x.id !== n.id))}>
-                <Icon name="close" size={12} />
-              </button>
-            </div>
+            <Popup key={n.id} n={n} onOpen={() => go(n)} onGone={() => setPopups((p) => p.filter((x) => x.id !== n.id))} />
           ))}
         </div>
       )}
@@ -282,8 +298,63 @@ function Bell({ data, open, setOpen, notify }) {
   );
 }
 
+// Log Out asks first. Cancel (or Escape, or a click beside the dialog) keeps the session as it is; Log Out signs out the
+// usual way. Only the menu's Log Out asks: the automatic sign-out after inactivity and an expired session sign out
+// directly. Shown over the whole page (outside the header, whose stacking would put it under the page).
+function LogoutConfirm({ onCancel, onConfirm }) {
+  const box = useRef(null);
+  const cancel = useRef(null);
+  useEffect(() => {
+    cancel.current?.focus();
+    const key = (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onCancel();
+      }
+      if (e.key !== "Tab") return;
+      // keep the keyboard in the dialog: Tab goes round its two buttons
+      const buttons = [...(box.current?.querySelectorAll("button") || [])];
+      const at = buttons.indexOf(document.activeElement);
+      const next = buttons[(at + (e.shiftKey ? -1 : 1) + buttons.length) % buttons.length];
+      if (next) {
+        e.preventDefault();
+        next.focus();
+      }
+    };
+    document.addEventListener("keydown", key);
+    return () => document.removeEventListener("keydown", key);
+  }, [onCancel]);
+  return createPortal(
+    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onCancel()}>
+      <section ref={box} className="modal small-modal logout-confirm" role="alertdialog" aria-modal="true" aria-labelledby="logout-title" aria-describedby="logout-text">
+        <header className="modal-header">
+          <h2 id="logout-title">Log Out</h2>
+        </header>
+        <div className="modal-body">
+          <p id="logout-text">Are you sure you want to log out?</p>
+        </div>
+        <footer className="modal-footer">
+          <button type="button" ref={cancel} className="sf-button" onClick={onCancel}>
+            Cancel
+          </button>
+          <button type="button" className="sf-button brand" onClick={onConfirm}>
+            Log Out
+          </button>
+        </footer>
+      </section>
+    </div>,
+    document.body
+  );
+}
+
 export default function Header({ section, user, data, onLogout, openNew, notify, toggleSidebar, navCollapsed = false }) {
   const [menu, setMenu] = useState(null); // "apps" (App Launcher, hidden for now) | "bell" | "user"
+  const [confirmLogout, setConfirmLogout] = useState(false);
+  const userButton = useRef(null);
+  const cancelLogout = React.useCallback(() => {
+    setConfirmLogout(false);
+    userButton.current?.focus(); // back where the person was
+  }, []);
   const toggle = (name) => setMenu((m) => (m === name ? null : name));
   const ref = useDismiss(!!menu, () => setMenu(null));
   useEffect(() => setMenu(null), [section]);
@@ -326,7 +397,7 @@ export default function Header({ section, user, data, onLogout, openNew, notify,
             <Bell data={data} open={menu === "bell"} setOpen={(v) => setMenu(v ? "bell" : null)} notify={notify} />
           </div>
           <div className="pop-wrap">
-            <button className="avatar-button header-user" aria-label="View profile" aria-expanded={menu === "user"} onClick={() => toggle("user")}>
+            <button ref={userButton} className="avatar-button header-user" aria-label="View profile" aria-expanded={menu === "user"} onClick={() => toggle("user")}>
               <Avatar name={user.full_name} size={32} />
               <span className="header-user-text">
                 <b>{user.full_name}</b>
@@ -348,7 +419,7 @@ export default function Header({ section, user, data, onLogout, openNew, notify,
                   <Icon name="user" size={16} /> My Profile
                 </a>
                 {/* Manage Access is in the side panel and Change Password on My Profile, so the menu stays short */}
-                <button onClick={onLogout}>
+                <button onClick={() => (setMenu(null), setConfirmLogout(true))}>
                   <Icon name="logout" size={16} /> Log Out
                 </button>
               </div>
@@ -356,6 +427,7 @@ export default function Header({ section, user, data, onLogout, openNew, notify,
           </div>
         </div>
       </div>
+      {confirmLogout && <LogoutConfirm onCancel={cancelLogout} onConfirm={onLogout} />}
     </header>
   );
 }

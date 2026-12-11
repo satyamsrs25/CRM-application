@@ -1,6 +1,6 @@
 // Email campaigns: one email to many people (leads, or typed-in addresses), sent a few at a time under the Outlook limits (backend/app/campaigns.py).
-// - Campaigns page: the totals (Sent, Queued, Bounced, Failed, Unsubscribed, Not sent) and every campaign with its
-//   progress; open one to see who got it, who wasn't sent it and why.
+// - Campaigns page: every campaign with its progress, and a tab per email status (Sent, Queued, Bounced, Failed,
+//   Unsubscribed, Not sent) with its count; open a campaign to see who got it, who wasn't sent it and why.
 // - New Campaign: from this page (typed-in email addresses, also people not in the CRM) or from
 //   Leads > tick leads > Email Campaign (in the selection bar).
 // Unsubscribed and bounced addresses are never emailed again, and every email ends with an unsubscribe link.
@@ -1042,14 +1042,14 @@ function CampaignDetail({ id, user, notify }) {
         </div>
         {pages > 1 && (
           <div className="pager">
-            <button className="sf-button small" disabled={page === 0} onClick={() => setPage(page - 1)}>
-              Previous
+            <button className="sf-button small" disabled={page === 0} onClick={() => setPage(page - 1)} aria-label="Previous page" title="Previous page">
+              {"<"}
             </button>
             <span>
               Page {page + 1} of {pages}
             </span>
-            <button className="sf-button small" disabled={page + 1 >= pages} onClick={() => setPage(page + 1)}>
-              Next
+            <button className="sf-button small" disabled={page + 1 >= pages} onClick={() => setPage(page + 1)} aria-label="Next page" title="Next page">
+              {">"}
             </button>
           </div>
         )}
@@ -1058,7 +1058,7 @@ function CampaignDetail({ id, user, notify }) {
   );
 }
 
-// One dashboard number opened as a tab on the page: every email with that status, across the campaigns this user can
+// One status tab on the page: every email with that status, across the campaigns this user can
 // see, with search and pages (works for any number of emails)
 function RecipientsList({ status, label }) {
   const [page, setPage] = useState(0);
@@ -1130,14 +1130,14 @@ function RecipientsList({ status, label }) {
           </div>
           {pages > 1 && (
             <div className="pager">
-              <button className="sf-button small" disabled={page === 0} onClick={() => setPage(page - 1)}>
-                Previous
+              <button className="sf-button small" disabled={page === 0} onClick={() => setPage(page - 1)} aria-label="Previous page" title="Previous page">
+                {"<"}
               </button>
               <span>
                 Page {page + 1} of {n(pages)}
               </span>
-              <button className="sf-button small" disabled={page + 1 >= pages} onClick={() => setPage(page + 1)}>
-                Next
+              <button className="sf-button small" disabled={page + 1 >= pages} onClick={() => setPage(page + 1)} aria-label="Next page" title="Next page">
+                {">"}
               </button>
             </div>
           )}
@@ -1147,49 +1147,24 @@ function RecipientsList({ status, label }) {
   );
 }
 
-// Email dashboard: the standard campaign numbers, across the campaigns this user can see. Each is a tab on the page
-// (Campaigns is the first tab) that lists those emails with search and pages.
+// The standard campaign numbers, across the campaigns this user can see. Each is a tab on the page (Campaigns is the
+// first tab) with its count, listing those emails with search and pages.
 //   Sent          delivered to the mail server
 //   Queued        waiting to be sent
 //   Bounced       the address doesn't work (no mail server, or the server rejected it): never emailed again
 //   Failed        not delivered after 3 tries (temporary problems)
 //   Unsubscribed  people who got a campaign and then unsubscribed
 //   Not sent      excluded when it was their turn: unsubscribed, bounced before, or no email
-const pct = (part, whole) => (whole ? `${((part / whole) * 100).toFixed(part && part / whole < 0.1 ? 1 : 0)}%` : "0%");
-
-function dashboardTiles(totals) {
-  const e = totals.emails;
-  const attempted = e.sent + e.invalid; // emails that reached a mail server, or bounced
+function statusTabs(totals) {
+  const e = totals.emails; // [tab label, count, the recipients' status it lists]
   return [
-    ["Sent", e.sent, "Sent", "ok", `to ${plural(e.people || 0, "recipient")}`],
-    ["Queued", e.queued, "Queued", "info", e.queued ? "waiting to send" : "nothing waiting"],
-    ["Bounced", e.invalid, "Invalid", "bad", `${pct(e.invalid, attempted)} bounce rate`],
-    ["Failed", e.failed, "Failed", "bad", "after 3 tries"],
-    ["Unsubscribed", e.unsubscribed || 0, "Unsubscribed", "warn", `${pct(e.unsubscribed || 0, e.people)} of recipients`],
-    ["Not sent", e.left_out, "Skipped", "muted", "excluded at send time"],
+    ["Sent", e.sent, "Sent"],
+    ["Queued", e.queued, "Queued"],
+    ["Bounced", e.invalid, "Invalid"],
+    ["Failed", e.failed, "Failed"],
+    ["Unsubscribed", e.unsubscribed || 0, "Unsubscribed"],
+    ["Not sent", e.left_out, "Skipped"],
   ];
-}
-
-function EmailDashboard({ totals, tab, setTab }) {
-  return (
-    <section className="campaign-metrics" role="tablist" aria-label={`Email campaign totals, ${plural(totals.campaigns, "campaign")}`}>
-      {dashboardTiles(totals).map(([label, value, status, tone, note]) => (
-        <button
-          key={label}
-          type="button"
-          role="tab"
-          aria-selected={tab === status}
-          className={`metric ${tone} ${tab === status ? "on" : ""}`}
-          onClick={() => setTab(tab === status ? "campaigns" : status)}
-          title={tab === status ? "Back to the campaigns" : `Show ${label.toLowerCase()} emails`}
-        >
-          <span className="metric-label">{label}</span>
-          <b>{n(value)}</b>
-          <small>{note}</small>
-        </button>
-      ))}
-    </section>
-  );
 }
 
 // After New Campaign: how many emails were queued and when sending finishes (the backend paces them)
@@ -1418,13 +1393,12 @@ export default function CampaignsPage({ id, user, data, notify }) {
             )}
           </div>
         </header>
-        {totals && <EmailDashboard totals={totals} tab={tab} setTab={setTab} />}
         <nav className="campaign-tabs" role="tablist" aria-label="Email Campaigns">
           <button role="tab" aria-selected={tab === "campaigns"} className={tab === "campaigns" ? "on" : ""} onClick={() => setTab("campaigns")}>
             Campaigns{list ? ` (${n(list.items.length)})` : ""}
           </button>
           {totals &&
-            dashboardTiles(totals).map(([label, value, status]) => (
+            statusTabs(totals).map(([label, value, status]) => (
               <button key={status} role="tab" aria-selected={tab === status} className={tab === status ? "on" : ""} onClick={() => setTab(status)}>
                 {label} ({n(value)})
               </button>
@@ -1434,7 +1408,7 @@ export default function CampaignsPage({ id, user, data, notify }) {
           <RecipientsList
             key={tab}
             status={tab}
-            label={(dashboardTiles(totals).find((t) => t[2] === tab) || [tab])[0] + (tab === "Unsubscribed" ? "" : " emails")}
+            label={(statusTabs(totals).find((t) => t[2] === tab) || [tab])[0] + (tab === "Unsubscribed" ? "" : " emails")}
           />
         )}
         {error && <p className="form-error pad">{error}</p>}

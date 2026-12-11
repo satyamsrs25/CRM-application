@@ -280,9 +280,31 @@ export default function LeadsTable({
   const preview = useRef(null);
   const tableRef = useRef(null);
   const [scrolled, setScrolled] = useState(false); // the table is scrolled sideways (shadow beside the Name column)
+  // the shadow beside the sticky Name column is one strip over the visible header and rows (never broken between rows):
+  // where the column ends inside the scroll box, and how tall the visible part of the table is
+  const scrollBox = useRef(null);
+  const [nameEdge, setNameEdge] = useState(null);
   const [again, setAgain] = useState(0); // reloads the list after a bulk action, or on Try again
   const selectAll = useRef(null);
   const kanban = mode === "kanban";
+  useLayoutEffect(() => {
+    const box = scrollBox.current;
+    const table = tableRef.current;
+    if (kanban || !box || !table || typeof ResizeObserver === "undefined") return undefined;
+    const measure = () => {
+      const th = table.querySelector("thead th.col-name");
+      if (!th) return;
+      // the header cell is sticky, so its right edge sits at the same place in the box however far it is scrolled
+      const left = Math.round(th.getBoundingClientRect().right - box.getBoundingClientRect().left - box.clientLeft);
+      const height = Math.floor(Math.min(box.clientHeight, table.getBoundingClientRect().height));
+      setNameEdge((old) => (old && old.left === left && old.height === height ? old : { left, height }));
+    };
+    const watch = new ResizeObserver(measure);
+    watch.observe(box);
+    watch.observe(table);
+    measure();
+    return () => watch.disconnect();
+  }, [kanban]);
   const columns = leadBoardColumns(view, stage || filters.stage, filters.owner, { poolContacts: seesPoolContacts(user) });
 
   useEffect(() => {
@@ -694,6 +716,7 @@ export default function LeadsTable({
         ) : (
           <>
             <div
+              ref={scrollBox}
               className={`table-scroll leads-scroll ${scrolled ? "scrolled" : ""} ${loading && result ? "is-loading" : ""}`}
               role="region"
               aria-label="Leads table"
@@ -703,6 +726,9 @@ export default function LeadsTable({
                 if (sideways !== scrolled) setScrolled(sideways);
               }}
             >
+              <div className="name-col-shadow" aria-hidden="true">
+                {nameEdge && <span style={{ left: nameEdge.left, height: nameEdge.height }} />}
+              </div>
               <table ref={tableRef} className="sf-table leads-table" aria-busy={loading || undefined}>
                 <caption className="sr-only">
                   {viewName || "Leads"}. {result ? summary : "Loading"}. Select a column name to sort; the arrow beside it filters.
