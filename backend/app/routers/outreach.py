@@ -536,25 +536,32 @@ async def ask_json(instruction: str, fields: tuple[str, ...], purpose: str, *, t
               "required": list(fields), "additionalProperties": False}
     if local:
         model_name = cfg.open_model()
+        # the same request for every model: Ollama constrains the reply to the schema (any model), and an
+        # OpenAI-compatible server gets it as response_format unless LLM_JSON_SCHEMA=off (ai_email.compatible_text)
         payload = {"model": model_name, "messages": cfg.local_messages(instruction, "Write the JSON object now."),
-                   "stream": False, "think": False,
+                   "format": schema, "stream": False, "think": False, "keep_alive": local_ai.keep_alive(),
                    "options": {"num_ctx": local_ai.num_ctx(), "num_predict": max_tokens, "temperature": temperature}}
-        # Qwen 2.5 OpenAI compatible servers often stall or fail on JSON schema constraints; the prompt asks for JSON.
-        if not model_name.casefold().startswith("qwen2.5"):
-            payload["format"] = schema
     else:
         payload = {"model": "gpt-4.1-mini", "store": False, "instructions": instruction,
                    "input": [{"role": "user", "content": [{"type": "input_text", "text": "Write the JSON object now."}]}],
                    "max_output_tokens": max_tokens * 2, "temperature": temperature,
                    "text": {"format": {"type": "json_schema", "name": purpose, "strict": True, "schema": schema}}}
-    # Each answer takes about a second, so a request with no answer after OUTREACH_TIMEOUT_SECONDS is stuck on the
-    # model server (for example a proxy sending every other request to a copy that never replies). It is sent again
-    # instead of waiting minutes for it.
-    attempts = max(1, outreach_int("OUTREACH_ATTEMPTS", 3))
+    # OpenAI answers in about a second, so a request with no answer after 20 seconds is stuck (for example a proxy
+    # sending every other request to a copy that never replies) and is sent again. An open model on your own computer
+    # can take a minute or more: cutting it off would only start the same work again, so it gets the email timeout
+    # (OLLAMA_EMAIL_TIMEOUT_SECONDS / LLM_EMAIL_TIMEOUT_SECONDS) and one attempt. OUTREACH_TIMEOUT_SECONDS and
+    # OUTREACH_ATTEMPTS override both.
+    if local:
+        default_timeout = local_ai.llm_email_timeout() if mode == "openai_compatible" else local_ai.ollama_email_timeout()
+        default_attempts = 1
+    else:
+        default_timeout, default_attempts = 20, 3
+    wait = outreach_int("OUTREACH_TIMEOUT_SECONDS", int(default_timeout))
+    attempts = max(1, outreach_int("OUTREACH_ATTEMPTS", default_attempts))
     for attempt in range(attempts):
         try:
             raw = await cfg.provider_text(cfg.provider_endpoint(local), payload, cfg.api_key(), local, purpose,
-                                          timeout=outreach_int("OUTREACH_TIMEOUT_SECONDS", 20))
+                                          timeout=wait)
             break
         except HTTPException as exc:
             if exc.detail == cfg.UNUSABLE:

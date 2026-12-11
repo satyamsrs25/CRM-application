@@ -301,7 +301,7 @@ export function usePaged(rows, resetKey = "", initialSize = 15) {
 // noun (e.g. "lead"): the labelled footer the Leads list uses: "Showing 16–30 of 42 leads", Previous / Next with their
 // names on the buttons, shown on every page (even a single one) and saying so when the list is empty. Without it the
 // bar stays as the other lists have it.
-export function Pagination({ page, pages, size, total, start, setPage, setSize, noun, label = "Pages", busy = false, note = "" }) {
+export function Pagination({ page, pages, size, total, start, setPage, setSize, noun, nouns, label = "Pages", busy = false, note = "" }) {
   const labelled = !!noun;
   if (!labelled && total <= PAGE_SIZES[0]) return null; // short lists fit on one page: no paging bar
   const go = (p) => setPage(Math.min(Math.max(1, p), pages));
@@ -310,7 +310,7 @@ export function Pagination({ page, pages, size, total, start, setPage, setSize, 
       {labelled ? (
         <div className="pagination-info">
           <span className="pagination-count" aria-live="polite">
-            {pageSummary({ start, size, total, noun })}
+            {pageSummary({ start, size, total, noun, ...(nouns ? { nouns } : {}) })}
           </span>
           {note && <small className="pagination-note">{note}</small>}
         </div>

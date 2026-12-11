@@ -6901,8 +6901,8 @@ a.email-off {
 .leads-scroll.scrolled .leads-table .col-name {
   box-shadow: 8px 0 8px -8px rgba(16, 24, 40, 0.28);
 }
-/* long values stay on one line ("…"); ⋯ shows on a cut-off value (always on touch screens, on row hover or focus
-   with a mouse) and opens the full value in .cell-preview (CellPreview.jsx) */
+/* long values stay on one line ("…"); ⋯ shows on a cut-off value (always on touch screens, on hovering that cell or
+   focus with a mouse) and opens the full value in .cell-preview (CellPreview.jsx) */
 .leads-table .cell-line {
   display: flex;
   align-items: center;
@@ -6944,7 +6944,8 @@ a.email-off {
   .leads-table .cell-more {
     opacity: 0;
   }
-  .leads-table tbody tr:hover .cell-more,
+  /* only the cell under the pointer: on the whole row, a row with a cut-off company and email showed two ⋯ */
+  .leads-table .cell-line:hover .cell-more,
   .leads-table .cell-more:focus-visible,
   .leads-table .cell-more[aria-expanded="true"] {
     opacity: 1;

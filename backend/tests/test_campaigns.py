@@ -375,7 +375,7 @@ def test_a_real_email_is_built_and_handed_to_the_mail_server(monkeypatch):
         def __exit__(self, *exc):
             return False
 
-        def starttls(self):
+        def starttls(self, **kw):  # smtplib's: starttls(context=...)
             pass
 
         def login(self, *a):

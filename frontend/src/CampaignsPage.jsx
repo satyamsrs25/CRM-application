@@ -10,7 +10,7 @@ import { CAMPAIGN_SUCCESS_CLOSE_MS, campaignProgress, emailBodyText, LEAD_OPEN_S
 import { can } from "./permissions";
 import { Th } from "./Filters";
 import { CampaignDraftAssistant } from "./EmailDraftAssistant";
-import { Icon, ObjectIcon } from "./ui";
+import { Icon, ObjectIcon, Pagination, usePaged } from "./ui";
 import { useDismiss } from "./Header";
 import { campaignRefreshMs, createCampaignRefresher, reachNote, rateText, signalText, TRACKING_FACTS } from "./campaignTracking";
 
@@ -1386,6 +1386,7 @@ export default function CampaignsPage({ id, user, data, notify }) {
     const timer = setInterval(() => setTick((t) => t + 1), 15000);
     return () => clearInterval(timer);
   }, [id, list]);
+  const { pageRows: campaignRows, pager: campaignPager } = usePaged(list?.items || [], "campaigns");
   if (id) return <CampaignDetail key={id} id={id} user={user} notify={notify} />;
   const canSend = can(user, "send_campaigns");
   return (
@@ -1453,7 +1454,7 @@ export default function CampaignsPage({ id, user, data, notify }) {
               </tr>
             </thead>
             <tbody>
-              {list?.items.map((c) => (
+              {campaignRows.map((c) => (
                 <tr key={c.id}>
                   <td title={c.name}>
                     <a href={`#/campaigns/${c.id}`}>{c.name}</a>
@@ -1493,6 +1494,7 @@ export default function CampaignsPage({ id, user, data, notify }) {
           )}
           {!list && !error && <p className="table-empty">Loading…</p>}
         </div>
+        {tab === "campaigns" && list?.items.length > 0 && <Pagination {...campaignPager} noun="campaign" label="Campaign pages" />}
         <p className="campaign-rules">
           <Icon name="mail" size={14} /> Unsubscribed and bounced addresses are never emailed again. Every email has an Unsubscribe link,
           and a Subscribe link until the recipient subscribes.
