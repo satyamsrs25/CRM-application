@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { dateTime } from "./format";
 import { Icon } from "./ui";
+import { copyText } from "./clipboard";
 
 const COMMANDS = [["AI1", "Cold email"], ["AI2", "Follow up email"], ["AI3", "LinkedIn message"], ["AI4", "LinkedIn follow up"], ["AI5", "Customer reply"]];
 const LABELS = Object.fromEntries(COMMANDS);
@@ -163,6 +164,10 @@ export default function OutreachAgent({ lead = null, user, open, onClose }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const lastDraftRef = useRef(null);
+  // Copy feedback for the response whose Copy was clicked: { id, ok }. A tick for two seconds once copied, or an error.
+  const [copyResult, setCopyResult] = useState(null);
+  const copyTimer = useRef(null);
+  useEffect(() => () => clearTimeout(copyTimer.current), []);
   const uploadRef = useRef(null);
   const profileInputRef = useRef(null);
 
@@ -439,16 +444,19 @@ export default function OutreachAgent({ lead = null, user, open, onClose }) {
     return () => window.removeEventListener("keydown", onKey);
   });
 
-  const copy = async (draft) => {
+  // Copies the email's subject and body, or the LinkedIn message (never the research notes). LinkedIn opens only after the
+  // copy worked: opening it first moved the focus to the new tab, and the browser then refused the clipboard.
+  const copy = async (draft, button) => {
     const isEmail = emailDraft(draft);
-    const text = isEmail ? `Subject: ${draft.subject}\n\n${draft.body}` : draft.body;
+    const subject = (draft.subject || "").trim();
+    const text = isEmail && subject ? `Subject: ${subject}\n\n${draft.body}` : draft.body;
     const linkedinUrl = /^https?:\/\/(?:[a-z0-9-]+\.)*linkedin\.com\//i.test(profileUrl || "") ? profileUrl : "";
+    const ok = await copyText(text, { host: button?.parentElement });
+    clearTimeout(copyTimer.current); // after the copy, so an earlier click's timer can't end this tick early
+    setCopyResult({ id: draft.id, ok });
+    if (!ok) return;
+    copyTimer.current = setTimeout(() => setCopyResult((now) => (now?.id === draft.id ? null : now)), 2000);
     if (!isEmail && linkedinUrl) window.open(linkedinUrl, "_blank", "noopener,noreferrer");
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch {
-      setError("Clipboard access was blocked. Select and copy the message manually.");
-    }
   };
 
   // Splits "profile text ... A1" into the profile and the command on its last line (if any).
@@ -623,13 +631,16 @@ export default function OutreachAgent({ lead = null, user, open, onClose }) {
             {drafts.map((draft, index) => {
               const isEmail = emailDraft(draft);
               const linkedin = !isEmail;
+              const copied = copyResult?.id === draft.id ? copyResult.ok : null; // true: just copied; false: copying failed
               return <React.Fragment key={draft.id}>{draft.reply ? <div className="outreach-user-message">{draft.reply}</div> : null}<div ref={index === drafts.length - 1 ? lastDraftRef : undefined} className="outreach-chat-draft" aria-live="polite">
                 <p className="outreach-draft-meta">{LABELS[draft.command_code] || draft.command_code}{draft.command_code === "AI5" ? (draft.situation ? ` · ${SITUATIONS[draft.situation] || draft.situation}` : "") : (draft.angle ? ` · ${draft.angle}` : "")}</p>
                 {isEmail && <div className="outreach-draft-subject"><strong>Subject</strong><div>{draft.subject}</div></div>}
                 {draft.body ? <div className="outreach-draft-body">{draft.body}</div> : null}
                 {draft.notes?.map((note) => <p key={note} className="outreach-draft-note" role="note">{note}</p>)}
                 {draft.missing_site && <MissingSite busy={busy} onSubmit={(site) => generate(draft.command_code, { redo: draft, site })} />}
-                {draft.body ? <button className="outreach-icon-button outreach-copy-button" aria-label={linkedin ? "Copy message and open LinkedIn" : "Copy draft"} title={linkedin ? "Copy and open LinkedIn" : "Copy draft"} onClick={() => copy(draft)}><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h2"/></svg></button> : null}
+                {draft.body ? <button className={`outreach-icon-button outreach-copy-button${copied ? " copied" : ""}`} aria-label={copied ? "Copied" : linkedin ? "Copy message and open LinkedIn" : "Copy draft"} title={copied ? "Copied" : linkedin ? "Copy and open LinkedIn" : "Copy draft"} onClick={(event) => copy(draft, event.currentTarget)}>{copied ? <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg> : <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h2"/></svg>}</button> : null}
+                {draft.body ? <span className="sr-only" role="status">{copied ? "Copied to the clipboard" : ""}</span> : null}
+                {copied === false && <p role="alert" className="outreach-copy-error">Couldn't copy this draft: the browser blocked access to the clipboard. Select the text and press Ctrl+C to copy it.</p>}
               </div></React.Fragment>;
             })}
             {error && <p role="alert" className="error-text outreach-chat-error">{error}</p>}

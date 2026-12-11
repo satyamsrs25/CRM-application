@@ -9,6 +9,9 @@ import "./idleSession.test.js"; // automatic sign-out after inactivity
 import "./campaignRefresh.test.js"; // a campaign page that refreshes itself
 import "./campaignSample.test.js"; // campaign starting example = backend copy
 import "./permissionGrants.test.js";
+import "./clipboard.test.js"; // Outreach Agent: Copy
+import "./pagination.test.js"; // page controls: « < > »
+import "./logoutConfirm.test.js"; // Log Out asks first
 import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";

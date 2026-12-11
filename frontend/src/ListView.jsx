@@ -27,7 +27,7 @@ import {
   UPLOAD_SOURCE,
   initials,
 } from "./domain";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { amount, compactMoneyMix, CURRENCIES, dateTime, DEFAULT_CURRENCY, maskPhone, shortDate } from "./format";
 import { ActionMenu, DateCell, Icon, ObjectIcon, Pagination, PhoneReveal, StageBadge, usePaged } from "./ui";
 import { bulkResultMessage, OpportunityBulkDialog } from "./OpportunityBulk";
@@ -557,6 +557,32 @@ export default function ListView({ collection, data, user, openNew, setModal, qu
     };
   }, [pickerOpen]);
   const [mode, setMode] = useState(params.get("view") === "kanban" ? "kanban" : "table");
+  const opportunityScroll = useRef(null);
+  const opportunityTable = useRef(null);
+  const [opportunityEdge, setOpportunityEdge] = useState(null);
+  const [opportunityScrolled, setOpportunityScrolled] = useState(false);
+  useLayoutEffect(() => {
+    const box = opportunityScroll.current;
+    const table = opportunityTable.current;
+    if (!opps || mode === "kanban" || !box || !table || typeof ResizeObserver === "undefined") return;
+    const measure = () => {
+      const cells = table.tHead?.rows[0]?.cells;
+      if (!cells || cells.length < 3) return;
+      const numberLeft = cells[0].getBoundingClientRect().width;
+      const nameLeft = numberLeft + cells[1].getBoundingClientRect().width;
+      const left = nameLeft + cells[2].getBoundingClientRect().width;
+      const height = Math.min(box.clientHeight, table.getBoundingClientRect().height);
+      setOpportunityEdge((old) => old && old.left === left && old.height === height && old.numberLeft === numberLeft && old.nameLeft === nameLeft
+        ? old : { left, height, numberLeft, nameLeft });
+      setOpportunityScrolled(box.scrollLeft > 0);
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(box);
+    observer.observe(table);
+    Array.from(table.tHead?.rows[0]?.cells || []).slice(0, 3).forEach((cell) => observer.observe(cell));
+    measure();
+    return () => observer.disconnect();
+  }, [opps, mode]);
   // the workspace is loaded again only after a saved change (e.g. a stage popup): the Leads list then reloads too
   const [saved, setSaved] = useState(0);
   const firstData = useRef(data);
@@ -987,8 +1013,14 @@ export default function ListView({ collection, data, user, openNew, setModal, qu
         />
       ) : (
         <section className="card table-card">
-          <div className="table-scroll">
-            <table className="sf-table">
+          <div ref={opps ? opportunityScroll : undefined}
+            className={`table-scroll${opps ? ` opportunities-scroll${opportunityScrolled ? " scrolled" : ""}` : ""}`}
+            style={opps && opportunityEdge ? { "--opportunity-number-left": `${opportunityEdge.numberLeft}px`, "--opportunity-name-left": `${opportunityEdge.nameLeft}px` } : undefined}
+            onScroll={opps ? (e) => setOpportunityScrolled(e.currentTarget.scrollLeft > 0) : undefined}>
+            {opps && <div className="name-col-shadow" aria-hidden="true">
+              {opportunityEdge && <span style={{ left: opportunityEdge.left, height: opportunityEdge.height }} />}
+            </div>}
+            <table ref={opps ? opportunityTable : undefined} className={`sf-table${opps ? " opportunities-table" : ""}`}>
               <thead>
                 <tr>
                   {ticks && (

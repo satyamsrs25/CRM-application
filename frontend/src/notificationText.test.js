@@ -50,3 +50,20 @@ test("Bell: the time a notification came, in the viewer's own time zone", () => 
   assert.match(header, /<small className="when" title=\{notificationTimeFull\(n\.created_at\)\}>\s*\{notificationTime\(n\.created_at\)\}/);
   assert.doesNotMatch(header, /timeAgo/);
 });
+
+test("corner pop-ups: each has its own four-second timer and a short exit; dismissing keeps the notification in the bell, unread", () => {
+  const header = readFileSync(new URL("./Header.jsx", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const css = readFileSync(new URL("./styles.css", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  assert.match(header, /const POPUP_MS = 4000;/);
+  assert.match(header, /const POPUP_EXIT_MS = 200;/);
+  const popup = header.slice(header.indexOf("function Popup("), header.indexOf("// The bell."));
+  // the timer starts once, when this pop-up appears: newer pop-ups (or any re-render) don't restart it
+  assert.match(popup, /useEffect\(\(\) => \{\n\s+const t = setTimeout\(\(\) => setLeaving\(true\), POPUP_MS\);\n\s+return \(\) => clearTimeout\(t\);\n\s+\}, \[\]\);/);
+  assert.match(popup, /setTimeout\(onGone, POPUP_EXIT_MS\)/);
+  assert.match(popup, /className="popup-close" aria-label="Dismiss" onClick=\{\(\) => setLeaving\(true\)\}/);
+  assert.doesNotMatch(popup, /readNotification|is_read|setItems/, "going away never marks it read or removes it from the bell");
+  const bell = header.slice(header.indexOf("function Bell("), header.indexOf("export default function Header"));
+  assert.match(bell, /<Popup key=\{n\.id\} n=\{n\} onOpen=\{\(\) => go\(n\)\} onGone=\{\(\) => setPopups\(\(p\) => p\.filter\(\(x\) => x\.id !== n\.id\)\)\} \/>/);
+  assert.doesNotMatch(bell, /setTimeout/, "no shared timer that new pop-ups would restart");
+  assert.match(css, /\.popup\.leaving \{\n\s+pointer-events: none;\n\s+animation: popup-out 0\.2s ease-in forwards;/);
+});

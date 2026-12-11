@@ -196,8 +196,9 @@ export default function LeadsKanban({ columns, board, user, setModal, size, page
                       onClick={(e) => turn(e, stage, page - 1)}
                       disabled={page === 0 || loading}
                       aria-label={`Previous page of ${stage}`}
+                      title="Previous page"
                     >
-                      <Icon name="left" size={12} /> Previous
+                      {"<"}
                     </button>
                     <button
                       type="button"
@@ -205,8 +206,9 @@ export default function LeadsKanban({ columns, board, user, setModal, size, page
                       onClick={(e) => turn(e, stage, page + 1)}
                       disabled={page >= range.pages - 1 || loading}
                       aria-label={`Next page of ${stage}`}
+                      title="Next page"
                     >
-                      Next <Icon name="right" size={12} />
+                      {">"}
                     </button>
                   </div>
                 )}
