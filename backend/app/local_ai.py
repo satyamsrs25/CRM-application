@@ -6,7 +6,9 @@ Two ways to run an open-source model (any model, not only Qwen):
   OLLAMA_BASE_URL     default http://host.docker.internal:11434 (the API container reaching Ollama on your computer)
   OLLAMA_MODEL        the AI Assistant's model, e.g. qwen3.5:9b, llama3.1:8b, mistral-nemo (it must support tools)
   OLLAMA_EMAIL_MODEL  email drafting's model; when not set, OLLAMA_MODEL, then qwen3.5:9b
-  OLLAMA_KEEP_ALIVE   default 30m
+  OLLAMA_KEEP_ALIVE   default 30m (every request sends it, so the model stays loaded between drafts)
+  OLLAMA_TIMEOUT_SECONDS        default 300: how long a request may take (a large model on a CPU is slow)
+  OLLAMA_EMAIL_TIMEOUT_SECONDS  email drafts and AI Outreach; defaults to OLLAMA_TIMEOUT_SECONDS
 2. Any OpenAI-compatible server: vLLM, LM Studio, llama.cpp server, LocalAI, TGI, or a hosted open-model API
    (ASSISTANT_PROVIDER=openai_compatible, EMAIL_DRAFT_MODE=openai_compatible)
   LLM_BASE_URL        the server's /v1 address, e.g. http://host.docker.internal:1234/v1 (LM Studio),
@@ -16,6 +18,12 @@ Two ways to run an open-source model (any model, not only Qwen):
   LLM_API_KEY         only if the server needs one (local servers usually don't)
   LLM_TIMEOUT_SECONDS default 300 for assistant requests
   LLM_EMAIL_TIMEOUT_SECONDS email draft timeout; defaults to LLM_TIMEOUT_SECONDS
+  LLM_JSON_SCHEMA     auto (default): send the JSON schema as response_format and send again without it when the server
+                      refuses it; off: never send it (for a server that stalls compiling schemas, e.g. some vLLM / TGI
+                      builds); on: always send it
+
+Lead emails, campaign drafts and AI Outreach use the same email model and the same request settings whatever the model
+is: no setting depends on the model's name, so any model that `ollama list` or the server's /v1/models shows works.
 
 Open models answer in different ways, and these are handled for all of them:
 - reasoning left in the reply (<think>, <thinking>, <reasoning>, or text ending in a lone closing tag): removed.
@@ -100,7 +108,41 @@ def llm_timeout() -> float:
 
 
 def llm_email_timeout() -> float:
-    return float(os.getenv("LLM_EMAIL_TIMEOUT_SECONDS", str(llm_timeout())) or llm_timeout())
+    return _seconds("LLM_EMAIL_TIMEOUT_SECONDS", llm_timeout())
+
+
+def _seconds(name: str, default: float) -> float:
+    try:
+        value = float(os.getenv(name, "") or default)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def ollama_timeout() -> float:
+    """How long an Ollama request may take (OLLAMA_TIMEOUT_SECONDS, default 300)."""
+    return _seconds("OLLAMA_TIMEOUT_SECONDS", 300.0)
+
+
+def ollama_email_timeout() -> float:
+    """Email drafts and AI Outreach on Ollama (OLLAMA_EMAIL_TIMEOUT_SECONDS, else OLLAMA_TIMEOUT_SECONDS)."""
+    return _seconds("OLLAMA_EMAIL_TIMEOUT_SECONDS", ollama_timeout())
+
+
+def keep_alive() -> str:
+    """Sent with every Ollama request: a request without it falls back to Ollama's 5 minutes, after which the model is
+    unloaded and the next draft waits for it to load again."""
+    return os.getenv("OLLAMA_KEEP_ALIVE", "").strip() or "30m"
+
+
+def json_schema_mode() -> str:
+    """LLM_JSON_SCHEMA for OpenAI-compatible servers: "auto" (default), "on" or "off"."""
+    value = os.getenv("LLM_JSON_SCHEMA", "").strip().casefold()
+    if value in ("off", "false", "0", "no"):
+        return "off"
+    if value in ("on", "true", "1", "yes"):
+        return "on"
+    return "auto"
 
 
 def without_thinking(text: str | None) -> str:

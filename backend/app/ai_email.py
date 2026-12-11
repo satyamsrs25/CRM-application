@@ -726,7 +726,7 @@ async def generate_draft(data: DraftRequest, context: dict, sender_name: str, se
             "format": DRAFT_SCHEMA,
             "stream": False,
             "think": False,
-            "keep_alive": os.getenv("OLLAMA_KEEP_ALIVE", "30m"),
+            "keep_alive": local_ai.keep_alive(),
             "options": {"num_ctx": local_ai.num_ctx(), "num_predict": 1400, "temperature": 0.2},
         }
     endpoint = provider_endpoint(local)
@@ -805,7 +805,7 @@ async def check_scope(question: dict, endpoint: str, key: str, local: bool) -> N
             "format": SCOPE_SCHEMA,
             "stream": False,
             "think": False,
-            "keep_alive": os.getenv("OLLAMA_KEEP_ALIVE", "30m"),
+            "keep_alive": local_ai.keep_alive(),
             "options": {"num_ctx": local_ai.num_ctx(), "num_predict": 60, "temperature": 0},  # one size: the model stays loaded
         }
     else:
@@ -838,9 +838,10 @@ async def compatible_text(payload: dict, purpose: str, timeout: float | None = N
     options = payload.get("options", {})
     body = {"model": model, "messages": payload["messages"], "temperature": options.get("temperature", 0.2),
             "max_tokens": options.get("num_predict", 1200), "stream": False}
-    # Qwen 2.5 compatible servers can stall while compiling JSON-schema constraints for a long outreach prompt.
-    # The prompt already asks for one JSON object, and json_text() handles common wrappers, so leave schema mode off.
-    if not model.casefold().startswith("qwen2.5"):
+    # The schema goes as response_format unless LLM_JSON_SCHEMA=off (some servers stall compiling it); the prompt asks
+    # for one JSON object anyway and json_text() handles the usual wrappers. A server that refuses it is asked again
+    # without it (below), whatever the model.
+    if payload.get("format") and local_ai.json_schema_mode() != "off":
         body["response_format"] = {
             "type": "json_schema", "json_schema": {"name": f"crm_{purpose}", "schema": payload["format"]}
         }
@@ -859,7 +860,8 @@ async def compatible_text(payload: dict, purpose: str, timeout: float | None = N
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(timeout or local_ai.llm_email_timeout(), connect=10.0)) as client:
             response = await client.post(url, headers=headers, json=body)
-            if response.status_code in (400, 422) and "response_format" in body:  # no JSON-schema support
+            if (response.status_code in (400, 422) and "response_format" in body
+                    and local_ai.json_schema_mode() != "on"):  # no JSON-schema support
                 body = {k: v for k, v in body.items() if k != "response_format"}
                 response = await client.post(url, headers=headers, json=body)
             if response.is_success and reply_json(response) is None:
@@ -906,16 +908,22 @@ async def provider_text(endpoint: str, payload: dict, key: str, local: bool, pur
         raise HTTPException(503, "AI provider URL is invalid. Ask your administrator to check the backend configuration.") from None
     started = time.monotonic()
     try:
-        # a local model may take two minutes to answer, but has 10 seconds to accept the connection
-        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout or 120.0, connect=10.0) if local or custom_gateway()
-                                     else (timeout or 40.0)) as client:
+        # a local model may take minutes to answer (OLLAMA_EMAIL_TIMEOUT_SECONDS / OLLAMA_TIMEOUT_SECONDS), but has 10
+        # seconds to accept the connection
+        if local:
+            limit = httpx.Timeout(timeout or local_ai.ollama_email_timeout(), connect=10.0)
+        elif custom_gateway():
+            limit = httpx.Timeout(timeout or local_ai.llm_email_timeout(), connect=10.0)
+        else:
+            limit = timeout or 40.0
+        async with httpx.AsyncClient(timeout=limit) as client:
             # Local inference never receives the OpenAI key, including in request headers.
             response = await client.post(endpoint, headers={} if local else {"Authorization": f"Bearer {key}"}, json=payload)
             if local and local_ai.refuses_think(response):  # a model without a thinking switch
                 payload = {k: v for k, v in payload.items() if k != "think"}
                 response = await client.post(endpoint, json=payload)
             if local and response.is_success and not local_reply_is_json(response):
-                # some models (e.g. Qwen 3.5) ignore the JSON format with thinking off: asked once more, more strictly
+                # some models ignore the JSON format (e.g. Qwen 3.5 with thinking off): asked once more, more strictly
                 payload = {**payload, "options": {**payload.get("options", {}), "temperature": 0}}
                 response = await client.post(endpoint, json=payload)
     except httpx.ConnectTimeout:
@@ -1221,7 +1229,7 @@ async def generate_campaign_draft(data: CampaignDraftRequest) -> EmailDraft:
     if local:  # the same open-source model as lead emails, with its JSON fixes (app/local_ai.py)
         payload = {"model": open_model(), "messages": local_messages(CAMPAIGN_INSTRUCTIONS, request_input),
                    "format": DRAFT_SCHEMA, "stream": False, "think": False,
-                   "keep_alive": os.getenv("OLLAMA_KEEP_ALIVE", "30m"),
+                   "keep_alive": local_ai.keep_alive(),
                    "options": {"num_ctx": local_ai.num_ctx(), "num_predict": 1200, "temperature": 0.2}}
     else:
         payload = {"model": os.getenv("OPENAI_EMAIL_MODEL", "gpt-4.1-mini"), "store": False, "max_output_tokens": 1200,

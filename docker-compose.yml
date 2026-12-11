@@ -45,6 +45,7 @@ services:
       SMTP_USER: ${SMTP_USER:-}
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
       SMTP_TLS: ${SMTP_TLS:-false}
+      SMTP_AUTH: ${SMTP_AUTH:-password}   # oauth: sign in to Outlook's SMTP with the MS_* app below (XOAUTH2)
       MAIL_FROM: ${MAIL_FROM:-crm@salestrack.local}
       COMPANY_NAME: ${COMPANY_NAME:-}   # used in email wording and at the bottom of campaign emails
       # Outlook / Microsoft 365 with OAuth instead of an SMTP password (see .env.example)
@@ -97,6 +98,12 @@ services:
       # empty: the assistant's OLLAMA_MODEL, then qwen3.5:9b (lead emails and campaign drafts use the same model)
       OLLAMA_EMAIL_MODEL: ${OLLAMA_EMAIL_MODEL:-}
       OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:-30m}
+      # Email drafts, campaign drafts and AI Outreach with an open model: how long one answer may take (empty: the
+      # timeouts above), and whether OpenAI-compatible servers get the JSON schema (auto, on, off)
+      OLLAMA_EMAIL_TIMEOUT_SECONDS: ${OLLAMA_EMAIL_TIMEOUT_SECONDS:-}
+      LLM_JSON_SCHEMA: ${LLM_JSON_SCHEMA:-auto}
+      OUTREACH_TIMEOUT_SECONDS: ${OUTREACH_TIMEOUT_SECONDS:-}   # empty: 20 s for OpenAI, the email timeout for open models
+      OUTREACH_ATTEMPTS: ${OUTREACH_ATTEMPTS:-}                 # empty: 3 for OpenAI, 1 for open models
       OPENAI_ENV_FILE: /run/secrets/ai_settings
       OPENAI_EMAIL_MODEL: ${OPENAI_EMAIL_MODEL:-gpt-4.1-mini}
       # Email campaigns: sending pace (Outlook allows 30 a minute and 2,000 external recipients a day per mailbox)

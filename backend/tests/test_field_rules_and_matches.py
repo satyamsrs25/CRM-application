@@ -250,7 +250,7 @@ def test_cc_is_in_the_email_header(monkeypatch):
         def __exit__(self, *a):
             return False
 
-        def starttls(self):
+        def starttls(self, **kw):  # smtplib's: starttls(context=...)
             pass
 
         def login(self, *a):

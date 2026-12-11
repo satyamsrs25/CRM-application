@@ -6901,8 +6901,8 @@ a.email-off {
 .leads-scroll.scrolled .leads-table .col-name {
   box-shadow: 8px 0 8px -8px rgba(16, 24, 40, 0.28);
 }
-/* long values stay on one line ("…"); ⋯ shows on a cut-off value (always on touch screens, on row hover or focus
-   with a mouse) and opens the full value in .cell-preview (CellPreview.jsx) */
+/* long values stay on one line ("…"); ⋯ shows on a cut-off value (always on touch screens, on hovering that cell or
+   focus with a mouse) and opens the full value in .cell-preview (CellPreview.jsx) */
 .leads-table .cell-line {
   display: flex;
   align-items: center;
@@ -6944,7 +6944,8 @@ a.email-off {
   .leads-table .cell-more {
     opacity: 0;
   }
-  .leads-table tbody tr:hover .cell-more,
+  /* only the cell under the pointer: on the whole row, a row with a cut-off company and email showed two ⋯ */
+  .leads-table .cell-line:hover .cell-more,
   .leads-table .cell-more:focus-visible,
   .leads-table .cell-more[aria-expanded="true"] {
     opacity: 1;
@@ -7309,6 +7310,87 @@ p.list-state {
   font-weight: 600;
   cursor: pointer;
 }
+/* Home > Dashboard: the Currency pill ("USD") and its list of codes */
+.currency-picker {
+  position: relative;
+}
+.currency-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 40px;
+  padding: 0 12px 0 16px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--white);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.currency-pill:hover {
+  border-color: var(--border-strong);
+}
+.currency-pill[aria-expanded="true"],
+.currency-pill:focus-visible {
+  border-color: var(--brand);
+  box-shadow: 0 0 0 1px var(--brand);
+  outline: 0;
+}
+.currency-pill > svg {
+  color: var(--text-weak);
+}
+.currency-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 60;
+  min-width: 100%;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--white);
+  box-shadow: 0 8px 24px rgba(16, 24, 40, 0.16);
+}
+.currency-menu ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.currency-menu button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.currency-menu button:hover,
+.currency-menu button:focus-visible {
+  background: #f3f6fa;
+  outline: 0;
+}
+.currency-menu button.on {
+  background: var(--brand-light);
+  color: var(--brand-dark);
+  font-weight: 600;
+}
+.currency-menu button > svg {
+  color: var(--brand);
+}
+
 /* Home > Dashboard: the currency every amount is shown in (a pill like the period's) */
 .home-currency {
   display: inline-flex;
@@ -7773,11 +7855,40 @@ p.list-state {
   color: var(--success);
   font-weight: 600;
 }
+/* the board: a compact row of number tiles (KPIs), then the charts */
+.analytics-board {
+  display: grid;
+  gap: 16px;
+  margin-bottom: 16px;
+}
+.analytics-board.refreshing {
+  opacity: 0.6;
+  transition: opacity 0.15s;
+}
+.analytics-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 16px;
+}
+.analytics-kpis .analytics-card {
+  grid-column: auto; /* a tile's Width doesn't stretch it across the row */
+}
+.analytics-kpis .analytics-card .card-header {
+  padding-bottom: 0;
+}
+.analytics-kpis .analytics-card .card-body {
+  padding: 6px 16px 14px;
+}
+.analytics-kpis .viz svg.viz-num {
+  max-width: 220px;
+}
+.analytics-kpis .analytics-skeleton {
+  min-height: 120px;
+}
 .analytics-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 16px;
-  margin-bottom: 16px;
 }
 /* each chart's width on the board's row (Edit > Width) */
 .analytics-card.w-quarter {
@@ -7990,7 +8101,8 @@ p.list-state {
   color: var(--text-weak);
 }
 .viz-empty {
-  padding: 32px 0;
+  margin: 0;
+  padding: 18px 0;
   text-align: center;
   color: var(--text-weak);
 }
@@ -8067,7 +8179,7 @@ p.list-state {
   margin: 0 0 4px;
   font-size: 14px;
 }
-.analytics-report .analytics-grid {
+.analytics-report .analytics-board {
   margin-top: 8px;
 }
 .analytics-note {
@@ -9297,8 +9409,9 @@ select:not([multiple]):not([size]):disabled {
   select:not([multiple]):not([size])::picker(select) {
     box-sizing: border-box;
     width: anchor-size(width);
-    min-width: min-content;
-    max-width: calc(100vw - 16px);
+    /* at least as wide as its field; short choices ("CAD (CA$)", "100") on one line, long ones wrap past 320px */
+    min-width: max-content;
+    max-width: min(max(anchor-size(width), 320px), calc(100vw - 16px));
     max-height: min(360px, 70vh);
     overflow-x: hidden;
     overflow-y: auto;

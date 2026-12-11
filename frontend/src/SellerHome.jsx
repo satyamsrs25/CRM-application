@@ -1,7 +1,7 @@
-import React, { createContext, useContext, useEffect, useState } from "react";
+import React, { createContext, useContext, useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { homeDescription } from "./domain";
-import { amount, compactMoney, currencySymbol, dateTime, greeting, shortDate, time } from "./format";
+import { amount, compactMoney, dateTime, greeting, shortDate, time } from "./format";
 import { DISPLAY_CURRENCIES, convert, moneyIn, ratesNote, total } from "./currencyConvert";
 import { Card, EmptyState, Icon, ObjectIcon, Ring, StageBadge } from "./ui";
 import { formatBusiness, formatBusinessTime } from "./businessTime";
@@ -46,6 +46,69 @@ function useDisplayCurrency() {
   };
   return [currency, choose];
 }
+// The Currency pill: "USD ▾"; its list is just the codes (USD, INR, EUR...), the chosen one ticked.
+// Arrow keys / Home / End move through the list, Enter picks, Escape or a click outside closes it.
+
+function CurrencyPicker({ value, onChange }) {
+  const [open, setOpen] = useState(false);
+  const box = useRef(null);
+  const list = useRef(null);
+  useEffect(() => {
+    if (!open) return;
+    list.current?.querySelector('[aria-selected="true"]')?.focus();
+    const away = (e) => !box.current?.contains(e.target) && setOpen(false);
+    const esc = (e) => {
+      if (e.key !== "Escape") return;
+      setOpen(false);
+      box.current?.querySelector("button")?.focus();
+    };
+    document.addEventListener("mousedown", away);
+    document.addEventListener("keydown", esc);
+    return () => {
+      document.removeEventListener("mousedown", away);
+      document.removeEventListener("keydown", esc);
+    };
+  }, [open]);
+  const move = (e) => {
+    const options = [...(list.current?.querySelectorAll("[role=option]") || [])];
+    const at = options.indexOf(document.activeElement);
+    const to = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: options.length - 1 }[e.key];
+    if (to === undefined) return;
+    e.preventDefault();
+    options[(to + options.length) % options.length]?.focus();
+  };
+  const pick = (code) => {
+    onChange(code);
+    setOpen(false);
+    box.current?.querySelector("button")?.focus();
+  };
+  return (
+    <div className="currency-picker" ref={box}>
+      <button type="button" className="currency-pill" aria-haspopup="listbox" aria-expanded={open}
+        aria-label={`Show amounts in: ${value}`} title={ratesNote(value)} onClick={() => setOpen(!open)}
+        onKeyDown={(e) => e.key === "ArrowDown" && (e.preventDefault(), setOpen(true))}>
+        <span className="currency-code">{value}</span>
+        <Icon name="down" size={14} />
+      </button>
+      {open && (
+        <div className="currency-menu">
+          <ul role="listbox" aria-label="Show amounts in" ref={list} onKeyDown={move}>
+            {DISPLAY_CURRENCIES.map((code) => (
+              <li key={code} role="none">
+                <button type="button" role="option" aria-selected={code === value} className={code === value ? "on" : ""}
+                  onClick={() => pick(code)}>
+                  <span className="currency-code">{code}</span>
+                  {code === value && <Icon name="check" size={14} />}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+}
+
 // {"USD": 15000, "INR": 200000} -> "$17K" in the dashboard's currency
 function useMoney() {
   const currency = useContext(DisplayCurrency);
@@ -541,16 +604,7 @@ export default function SellerHome({
         </div>
         <div className="home-controls">
           <PeriodPicker period={period} setPeriod={setPeriod} shown={shown} />
-          {/* one field: the whole pill is the list (no separate "Currency" label); the list is as wide as the pill */}
-          <label className="home-currency pill-select" title={ratesNote(currency)}>
-            <select value={currency} onChange={(e) => setCurrency(e.target.value)} aria-label="Show amounts in">
-              {DISPLAY_CURRENCIES.map((c) => (
-                <option key={c} value={c}>
-                  {c} ({currencySymbol(c)})
-                </option>
-              ))}
-            </select>
-          </label>
+          <CurrencyPicker value={currency} onChange={setCurrency} />
           {teamDashboard && !isAdmin && (
             <div className="home-scope" role="group" aria-label="Show records">
               <button className={scope === "team" ? "on" : ""} aria-pressed={scope === "team"} onClick={() => setScope("team")}>

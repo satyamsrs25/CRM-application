@@ -323,7 +323,7 @@ export default function TasksPage({ data, user, toggleTask, openTask, setModal, 
           </table>
           {!rows.length && <p className="table-empty">No tasks match these filters.</p>}
         </div>
-        <Pagination {...pager} />
+        <Pagination {...pager} noun="task" label="Tasks pages" />
       </section>
     </div>
   );

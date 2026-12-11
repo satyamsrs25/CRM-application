@@ -53,10 +53,10 @@ def test_a_notification_email_shows_the_link_itself_and_standard_capitals(client
     assert subject == "[SalesTrack] Lead Assigned to You"
     assert body.startswith("Hi Ravi,\n\nVikram sake assigned you a lead.\nLead: Maria Lopez\n\nOpen in SalesTrack: ")
     assert body.split("\n")[5].endswith("/#/leads/7")
-    # "Open in SalesTrack:" then the full address as a clickable link (no button)
+    # "Open in SalesTrack:" then blue clickable words naming the page (no button, no raw address in the HTML)
     link = body.split("\n")[5].split("Open in SalesTrack: ")[1]
-    assert f'<a href="{link}"' in html and f">{link}</a>" in html and link.endswith("/#/leads/7")
-    assert f'Open in SalesTrack: <a href="{link}"' in html
+    assert f'<a href="{link}"' in html and ">Click here to view the lead</a>" in html and link.endswith("/#/leads/7")
+    assert "Open in SalesTrack" not in html and f">{link}</a>" not in html  # only the blue words, no label
     assert "View URL" not in html and "background:#0176d3" not in html and "Hi Ravi," in html
     with db() as s:  # the bell keeps the text as it was written
         bell = login_as(client, 2).get("/api/notifications").json()
@@ -76,3 +76,15 @@ def test_the_welcome_email_for_a_new_user_has_a_set_password_button(client, monk
     assert "Username: neha.iyer@company.com" in body and "Set your password: " in body and "/#/set-password/" in body
     assert "Synthetic@2026" not in body and "Synthetic@2026" not in html
     assert "Set your password: <a href=" in html and "/#/set-password/" in html and "Hi Neha Iyer," in html
+
+
+def test_notification_links_name_the_page_they_open():
+    from app.mailer import link_text
+    base = "http://localhost:5173/#"
+    assert link_text(f"{base}/leads") == "Click here to view your leads"
+    assert link_text(f"{base}/leads/12") == "Click here to view the lead"
+    assert link_text(f"{base}/opportunities/3") == "Click here to view the opportunity"
+    assert link_text(f"{base}/tasks") == "Click here to view your tasks"
+    assert link_text(f"{base}/transfer-requests?request=4") == "Click here to view the request"
+    assert link_text(f"{base}/team-activity") == "Click here to view your team's activity"
+    assert link_text(f"{base}/") == "Click here to view in SalesTrack"
