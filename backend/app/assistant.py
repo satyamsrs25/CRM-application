@@ -44,7 +44,7 @@ from pydantic import BaseModel, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app import audit, local_ai, schemas
+from app import audit, llm_tracing, local_ai, schemas
 from app.assistant_reports import PERIODS, assignment_report, crm_report, deleted_leads_report
 from app.constants import (CURRENCIES, LEAD_FLOW, LEAD_SOURCE_DETAIL_MAX, LEAD_SOURCES, LEAD_STAGES, OPPORTUNITY_FLOW,
                            OPPORTUNITY_STAGES, REVISIT_REASONS, UNQUALIFIED_REASONS)
@@ -356,6 +356,73 @@ def tools_for(me) -> list[dict]:
     if os.getenv("ASSISTANT_COMPACT_TOOLS", "").strip().lower() in ("1", "true", "yes", "on"):
         tools = [compact_tool(t) for t in tools]  # about a quarter fewer tokens, for small-context model servers
     return tools
+
+
+# ---------- only the tools a question needs (open models on a CPU) ----------
+# Every model call sends the tool definitions: 36 tools are about 7,000 tokens, which a laptop CPU reads at ~25 tokens
+# a second (minutes per call). With an open model the Assistant sends the core look-up tools plus the groups the
+# question's words point to; "Show my tasks due today" sends about a fifth of them. The choice is made once per message
+# (from that message, the one before it and the tools already used in the chat), so the steps of one answer share it
+# and a local server reuses its work on them. The permission check still uses every tool the role has.
+# ASSISTANT_TOOL_ROUTING: auto (default: on for ollama / openai_compatible, off for OpenAI), on or off.
+CORE_TOOLS = {"search", "list_leads", "get_lead", "list_tasks"}
+TOOL_GROUPS = [
+    (r"opportunit|deal|pipeline|\bwon\b|\bwin|proposal|discovery|amount|revenue|clos(e|ing)",
+     {"list_opportunities", "get_opportunity", "create_opportunity", "update_opportunity", "move_opportunity_stage",
+      "mark_opportunity_won", "mark_opportunity_lost"}),
+    (r"account|compan|contact|industry|website", {"list_accounts", "get_account", "list_contacts", "create_account",
+                                                     "create_contact"}),
+    (r"report|how many|count|statistic|total|number of|summary|dashboard|analytic|this (week|month|year)|last (week|month)|"
+     r"converted|conversion|assigned|unassigned|pool|deleted|restored|performance|\brate\b",
+     {"pipeline_summary", "crm_report", "assignment_report", "deleted_leads_report"}),
+    (r"create|\badd\b|new lead|update|edit|change|move|stage|demo|nurtur|revisit|\bconvert\b|mark .*lost|unqualif|"
+     r"reopen|\bdelete\b|remove|transfer|reassign|email|phone|title",
+     {"create_lead", "update_lead", "move_lead_stage", "reschedule_demo", "cancel_demo", "convert_lead",
+      "mark_lead_lost", "mark_lead_unqualified", "reopen_lead", "delete_lead", "transfer_lead"}),
+    (r"task|follow.?up|remind|\bdue\b|overdue|complete|\bdone\b|finish|schedul|\bcall\b|meeting",
+     {"create_task", "update_task", "complete_task"}),
+    (r"\bnote|comment", {"add_note"}),
+    (r"user|owner|team|\bwho\b|assign|transfer|manager|salesperson|\bgive\b", {"list_users"}),
+]
+_focus: contextvars.ContextVar[frozenset | None] = contextvars.ContextVar("assistant_tool_focus", default=None)
+
+
+def routing_on(provider: str) -> bool:
+    value = os.getenv("ASSISTANT_TOOL_ROUTING", "auto").strip().lower()
+    if value in ("on", "true", "1", "yes"):
+        return True
+    if value in ("off", "false", "0", "no"):
+        return False
+    return provider in ("ollama", "openai_compatible")
+
+
+def _text(content) -> str:
+    if isinstance(content, list):
+        return " ".join(p.get("text", "") for p in content if isinstance(p, dict))
+    return str(content or "")
+
+
+def tool_focus(messages: list[dict]) -> frozenset:
+    """The tool names this message needs: the core look-ups, the groups its words (and the previous message's) point
+    to, and every tool already used in the chat (so "change it to Friday" after a task still has the task tools)."""
+    users = [_text(m.get("content")) for m in messages if m.get("role") == "user"][-2:]
+    words = " ".join(users).lower()
+    names = set(CORE_TOOLS)
+    for pattern, group in TOOL_GROUPS:
+        if re.search(pattern, words):
+            names |= group
+    for m in messages:
+        for c in m.get("tool_calls") or []:
+            names.add((c.get("function") or {}).get("name", ""))
+    return frozenset(names)
+
+
+def focused(tools: list[dict]) -> list[dict]:
+    """The tools sent to the model for this message (all of them when routing is off)."""
+    focus = _focus.get()
+    if not focus:
+        return tools
+    return [t for t in tools if t["function"]["name"] in focus] or tools
 
 
 def compact_tool(tool: dict) -> dict:
@@ -874,7 +941,12 @@ def call_model(messages: list[dict]) -> dict:
     cfg = settings()
     started = time.monotonic()
     try:
-        reply = call_ollama(cfg, messages) if cfg["provider"] == "ollama" else call_chat(cfg, messages)
+        # recorded in Langfuse when it is set up (app/llm_tracing.py); one record per model call of the tool loop
+        with llm_tracing.generation("assistant", model=cfg["model"], provider=cfg["provider"], input=messages,
+                                    parameters={"temperature": 0.1, "tools": not _final_answer.get()}):
+            reply = call_ollama(cfg, messages) if cfg["provider"] == "ollama" else call_chat(cfg, messages)
+            llm_tracing.output({"content": reply.get("content"),
+                                "tool_calls": [c["function"]["name"] for c in reply.get("tool_calls") or []]})
     except HTTPException as exc:
         cause = exc.__cause__.__class__.__name__ if exc.__cause__ is not None else "-"
         log.warning("ai_call provider=%s purpose=assistant outcome=failed status=%s error=%s elapsed_ms=%d",
@@ -888,7 +960,7 @@ def call_model(messages: list[dict]) -> dict:
 def call_chat(cfg: dict, messages: list[dict]) -> dict:
     """One Chat Completions call (OpenAI, or an OpenAI-compatible server)."""
     compatible = cfg["provider"] == "openai_compatible"
-    tools = tools_for(acting_user())
+    tools = focused(tools_for(acting_user()))  # only the tools this message needs (open models)
     body = {"model": cfg["model"], "messages": messages, "temperature": 0.1}
     if not _final_answer.get():  # the last step has no tools: the model must answer in words
         body["tools"] = tools
@@ -921,6 +993,7 @@ def call_chat(cfg: dict, messages: list[dict]) -> dict:
         except (ValueError, AttributeError):
             msg = res.text
         raise HTTPException(status_code=502, detail=f"AI service error: {str(msg)[:300]}")
+    llm_tracing.usage(res)
     try:
         message = res.json()["choices"][0]["message"]
     except (ValueError, KeyError, IndexError, TypeError):
@@ -989,7 +1062,7 @@ def from_ollama(message: dict, names: set[str] | None = None) -> dict:
 
 def call_ollama(cfg: dict, messages: list[dict]) -> dict:
     """One /api/chat call to the local model (with the CRM's tools). Thinking is turned off: it only slows replies."""
-    tools = tools_for(acting_user())
+    tools = focused(tools_for(acting_user()))  # only the tools this message needs (open models)
     names = tool_names(tools)
     body = {"model": cfg["model"], "messages": to_ollama(messages), "stream": False,
             "think": False, "keep_alive": os.getenv("OLLAMA_KEEP_ALIVE", "30m"),
@@ -1020,6 +1093,7 @@ def call_ollama(cfg: dict, messages: list[dict]) -> dict:
                             "is running and OLLAMA_BASE_URL in .env.") from exc
     if res.status_code >= 400:
         raise HTTPException(status_code=502, detail=local_ai.error_message(res, cfg["model"], what="assistant"))
+    llm_tracing.usage(res)
     try:
         reply = from_ollama(res.json().get("message") or {}, names)
     except (ValueError, AttributeError):
@@ -1033,6 +1107,14 @@ def call_ollama(cfg: dict, messages: list[dict]) -> dict:
 def converse(db: Session, history: list[dict]) -> dict:
     """Runs the tool loop until the model answers in words, or an action needs the user's confirmation.
     history: the conversation so far in OpenAI format (without the system message)."""
+    token = _focus.set(tool_focus(history) if routing_on(settings()["provider"]) else None)
+    try:
+        return _converse(db, history)
+    finally:
+        _focus.reset(token)
+
+
+def _converse(db: Session, history: list[dict]) -> dict:
     messages = list(history)
     links, done, used = [], [], []
     seen_calls: set[str] = set()

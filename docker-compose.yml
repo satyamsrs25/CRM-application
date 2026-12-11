@@ -72,6 +72,7 @@ services:
       ASSISTANT_PROVIDER: ${ASSISTANT_PROVIDER:-}   # openai, ollama or openai_compatible, when more than one is set
       ASSISTANT_MAX_TOOL_CHARS: ${ASSISTANT_MAX_TOOL_CHARS:-12000}   # lower (e.g. 1500) for a small-context model server
       ASSISTANT_COMPACT_TOOLS: ${ASSISTANT_COMPACT_TOOLS:-}   # true: send shorter tool definitions
+      ASSISTANT_TOOL_ROUTING: ${ASSISTANT_TOOL_ROUTING:-auto}   # auto: open models get only the tools a question needs
       # LinkedIn autofill on New Lead (Apollo People Enrichment; off until APOLLO_API_KEY is set in .env, backend only)
       APOLLO_API_KEY: ${APOLLO_API_KEY:-}
       # Login: the default Admin created on the first start, and the key that signs login tokens
@@ -104,6 +105,12 @@ services:
       LLM_JSON_SCHEMA: ${LLM_JSON_SCHEMA:-auto}
       OUTREACH_TIMEOUT_SECONDS: ${OUTREACH_TIMEOUT_SECONDS:-}   # empty: 20 s for OpenAI, the email timeout for open models
       OUTREACH_ATTEMPTS: ${OUTREACH_ATTEMPTS:-}                 # empty: 3 for OpenAI, 1 for open models
+      # AI tracing in Langfuse (off until both keys are set; see .env.example and backend/app/llm_tracing.py)
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      LANGFUSE_BASE_URL: ${LANGFUSE_BASE_URL:-https://cloud.langfuse.com}
+      LANGFUSE_CAPTURE_CONTENT: ${LANGFUSE_CAPTURE_CONTENT:-true}
+      LANGFUSE_TRACING_ENVIRONMENT: ${LANGFUSE_TRACING_ENVIRONMENT:-development}
       OPENAI_ENV_FILE: /run/secrets/ai_settings
       OPENAI_EMAIL_MODEL: ${OPENAI_EMAIL_MODEL:-gpt-4.1-mini}
       # Email campaigns: sending pace (Outlook allows 30 a minute and 2,000 external recipients a day per mailbox)

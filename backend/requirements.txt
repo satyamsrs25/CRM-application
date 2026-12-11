@@ -13,5 +13,6 @@ pytesseract  # LinkedIn screenshot OCR
 dnspython  # email campaigns: checks that a lead's email domain has a mail server (MX)
 phonenumbers==9.0.41  # contacts: country-aware phone number checks (Google's libphonenumber rules; frontend: libphonenumber-js)
 tzdata  # Activity Log: every browser time-zone name, incl. the legacy ones Chrome reports (Asia/Calcutta); slim images lack them
+langfuse>=5,<6  # optional AI tracing (app/llm_tracing.py): off until LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY are set
 # tests
 pytest

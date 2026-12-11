@@ -10,7 +10,7 @@ from typing import Literal
 import httpx
 from fastapi import HTTPException
 from dotenv import dotenv_values
-from app import local_ai
+from app import llm_tracing, local_ai
 from app.email_options import OPTIONS, option_ids
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
@@ -881,6 +881,7 @@ async def compatible_text(payload: dict, purpose: str, timeout: float | None = N
                                  "Your email is unchanged.") from None
     log.info("draft_provider provider=openai_compatible purpose=%s status=%s elapsed_ms=%d", purpose,
              response.status_code, int((time.monotonic() - started) * 1000))
+    llm_tracing.usage(response)
     if response.status_code in (401, 403):
         raise HTTPException(502, "The model server refused the request. Check LLM_API_KEY in .env.")
     if response.status_code == 404:
@@ -896,6 +897,23 @@ async def compatible_text(payload: dict, purpose: str, timeout: float | None = N
 
 async def provider_text(endpoint: str, payload: dict, key: str, local: bool, purpose: str,
                         timeout: float | None = None) -> str:
+    """Sends one request to the drafting provider and returns the model's JSON text (every email draft, campaign
+    draft, AI Outreach piece and scope check comes through here). With Langfuse set up, the call is recorded there
+    (app/llm_tracing.py): purpose names the feature."""
+    provider = mode() if local else "openai"
+    prompt = payload.get("messages") or {"instructions": payload.get("instructions"), "input": payload.get("input")}
+    options = payload.get("options") or {}
+    parameters = {"temperature": options.get("temperature", payload.get("temperature")),
+                  "max_tokens": options.get("num_predict", payload.get("max_output_tokens"))}
+    model = payload.get("model") or (open_model() if local else os.getenv("OPENAI_EMAIL_MODEL", "gpt-4.1-mini"))
+    with llm_tracing.generation(purpose, model=model, provider=provider, input=prompt, parameters=parameters):
+        text = await _provider_text(endpoint, payload, key, local, purpose, timeout)
+        llm_tracing.output(text)
+        return text
+
+
+async def _provider_text(endpoint: str, payload: dict, key: str, local: bool, purpose: str,
+                         timeout: float | None = None) -> str:
     """Sends one request to the drafting provider and returns the model's JSON text. Provider errors become short,
     safe messages; nothing from the provider's error text is shown."""
     if local and mode() == "openai_compatible":
@@ -943,6 +961,7 @@ async def provider_text(endpoint: str, payload: dict, key: str, local: bool, pur
         raise HTTPException(502, "Cannot reach the AI service. Your email is unchanged; please try again.") from None
     log.info("draft_provider provider=%s purpose=%s status=%s elapsed_ms=%d", "ollama" if local else "openai", purpose,
              response.status_code, int((time.monotonic() - started) * 1000))
+    llm_tracing.usage(response)  # token counts for Langfuse (nothing when tracing is off)
     if local and not response.is_success:
         model = payload.get("model") or local_ai.email_model()
         if response.status_code == 404:

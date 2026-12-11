@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app import assistant, assistant_store as store
+from app import assistant, assistant_store as store, llm_tracing
 from app.database import get_db
 from app.models import AssistantConversation, AssistantFile
 from app.security import acting_user, require_admin
@@ -186,6 +186,7 @@ def chat(data: ChatRequest, db: Session = Depends(get_db)):
         out = {"messages": [*history, {"role": "assistant", "content": hello}], "reply": hello, "links": [], "done": [],
                "pending": None, "suggestions": []}
     else:
+        llm_tracing.set_session(f"assistant-{data.conversation_id}" if data.conversation_id else None)
         out = assistant.converse(db, history)
     # the saved history keeps the text version of this message (images aren't stored in it)
     out["messages"] = [{**m, "content": for_history} if m.get("role") == "user" and m.get("content") is for_ai else m

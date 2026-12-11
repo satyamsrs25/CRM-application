@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.constants import LEAD_SOURCES, LEAD_STAGES, LEAD_START, OPPORTUNITY_STAGES
 from app.database import Base, SessionLocal, engine, get_db
-from app import logs, mailer, scheduler, schemas
+from app import llm_tracing, logs, mailer, scheduler, schemas
 from app.security import authenticate, ensure_default_admin, require_admin
 from app.routers import (accounts, activity, analytics, assistant, attachments, auth, campaigns, deleted_leads, emails,
                          home, lead_enrichment, lead_files, leads, opportunities, opportunity_files, saved_views,
@@ -341,6 +341,7 @@ async def lifespan(app: FastAPI):
              "reminders,campaigns" if loops else "off")
     yield
     log.info("shutdown")
+    llm_tracing.shutdown()  # send the AI traces still waiting (Langfuse, when it is set up)
     for task in loops:
         task.cancel()
 

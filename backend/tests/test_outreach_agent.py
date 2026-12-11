@@ -198,6 +198,9 @@ def test_a_stuck_model_request_is_sent_again(monkeypatch):
     monkeypatch.setattr(outreach.ai_email, "mode", lambda: "openai_compatible")
     monkeypatch.setattr(outreach.ai_email, "open_model", lambda: "qwen2.5:7b-instruct")
     monkeypatch.setattr(outreach.ai_email, "provider_text", flaky)
+    # open models are asked once by default (they can take minutes); a server known to drop requests is set to retry
+    monkeypatch.setenv("OUTREACH_ATTEMPTS", "3")
+    monkeypatch.setenv("OUTREACH_TIMEOUT_SECONDS", "20")
     reply = asyncio.run(outreach.ask_json("prompt", ("reference_line", "value_line"), "outreach", temperature=0))
     assert reply["reference_line"] == "Following up on my earlier note."
     assert calls == [20, 20]

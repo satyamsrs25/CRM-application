@@ -257,6 +257,7 @@ def test_the_instructions_are_identical_between_messages_so_servers_reuse_them(c
     reuse their work on identical instructions and tools instead of reading ~6,000 tokens again each time."""
     from datetime import datetime as real_datetime
 
+    monkeypatch.setenv("ASSISTANT_TOOL_ROUTING", "off")  # the same tools both times (routing has its own tests)
     script, sent = ollama
     script += [{"role": "assistant", "content": "You have no open leads."},
                {"role": "assistant", "content": "Still none."}]
